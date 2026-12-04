@@ -37,13 +37,13 @@ def setup():
                                 layout="packed", low_steps=[1, 3], low_band=1)
     kb, pk = os.path.join(tmp, "k.pckb"), os.path.join(tmp, "p.pckb")
     cl.keygen(_pc.Session.key_manifest(cfg, ks), kb, threads=8)
-    st = cl.pack_keygen(pk, sub=SUB)
+    st = cl.pack_keygen(pk)                                     # the chain's largest safe stride: SUB here
     assert cl.pack_key_error(pk) < 64
     info = _pc.bundle_info(pk)
     assert info["entries"] == {"pack_ksk": 1} and st["bytes"] == info["bytes"] < 4.1 * SUB * 4 * N
     s = _pc.Session.from_bundle(cfg, ks, kb, size={"packKeys": 2}, pool=32, pt_slots=8).complete_setup()
     s.add_pack_key("u", pk)
-    yield dict(s=s, cl=cl, pk=pk)
+    yield dict(s=s, cl=cl, pk=pk, cfg=cfg, ks=ks, kb=kb)
     s.close()
 
 
@@ -91,3 +91,12 @@ def test_pack_key_slots(setup):
         _pc.export_ct_many(s, [x], 16, pack="u")                # not at the bottom level
     with pytest.raises(Exception):
         _pc.export_ct_many(s, [x], 16, pack="nobody")
+
+
+def test_pack_slot_stride_floor(setup):
+    """A stride whose coefficient classes fall below the chain's pack key floor (degree 8192 here) is refused while
+    the session is sized, before the device is touched; the fixture's key and session took the chain's largest safe
+    stride by default (8 here)."""
+    with pytest.raises(Exception, match="stride 16 leaves degree 4096 below 8192"):
+        _pc.Session.from_bundle(setup["cfg"], setup["ks"], setup["kb"], size={"packKeys": 1, "packSub": 16}, pool=32,
+                                pt_slots=8)

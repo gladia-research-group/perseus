@@ -19,7 +19,7 @@ use std::io::Write;
 use std::time::Instant;
 
 mod pack;
-pub use pack::{pack_a_eval, pack_a_row, pack_row_ids};
+pub use pack::{check_pack_stride, pack_a_eval, pack_a_row, pack_max_stride, pack_row_ids};
 
 /// Seconds and sizes of one `Client::keygen`.
 #[derive(Clone, Debug, Default, serde::Serialize)]
