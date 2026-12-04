@@ -72,6 +72,8 @@ MAIN = [
     ("Sparse bootstrapping key (n64), wide error t = 165", "h = 32, 2^16", "wt165_h32_n64", "wt165_h32_n64", None, "not run"),
     ("SPRU key, wide error t = 181, generic h = 64 model", "binary h = 64, 2^16", "wt181_b64_n32", "wt181_b64_n32", "b64_ek3", "eq"),
     ("SPRU key, wide error t = 181, 63-block model", "63 binary blocks of 1024", "wt181_spru_b63", "wt181_spru_b63_r65536", "spru_ek3", "eq"),
+    ("Pack key (n32 family, stride 8), wide error t = 181", "ternary, 2^13 per class", "wt181_pack8_n32", "wt181_pack8_n32", None, "dense"),
+    ("Pack key (n64, stride 8), wide error t = 165", "ternary, 2^13 per class", "wt165_pack8_n64", "wt165_pack8_n64", None, "dense"),
     ("TFHE LWE key, n 840 / 2^-18", "binary, n 840", "tfhe_lwe_n840_s18", None, None, "no ring"),
     ("TFHE bootstrapping key", "ternary, 2^11", "tfhe_glwe", "tfhe_glwe", None, "dense"),
     ("TFHE repack columns", "ternary, 2^11", "tfhe_repack", "tfhe_repack", None, "dense"),
@@ -84,6 +86,9 @@ BEFORE = [
     ("Sparse bootstrapping key (n64), sigma 3.19", "h = 32, 2^16", "h32_n64", "h32_n64", "h32_n64", ""),
     ("SPRU key, sigma 3.19, generic h = 64 model", "binary h = 64, 2^16", "spru_b64", "spru_b64", "b64_n32", ""),
     ("SPRU key, sigma 3.19, 63-block model", "63 binary blocks of 1024", "spru_b63", "spru_b63_r65536", "spru_n32", ""),
+]
+PACK_BEFORE = [
+    ("Pack key (n32 family, stride 8), sigma 3.19", "ternary, 2^13 per class", "pack8_n32", "pack8_n32", None, "dense"),
 ]
 
 
@@ -130,6 +135,10 @@ w("\nBefore the wide-error keys (PR #44):\n")
 w(HEAD)
 for r in BEFORE:
     w(row(*r))
+w("\nThe pack key before its wide error:\n")
+w(HEAD)
+for r in PACK_BEFORE:
+    w(row(*r))
 w("""
 Notes:
 - n32sp / n32sph / n64: their Q P is below n32a4's 1733.259 bits, so every primal and rotation hybrid costs at least
@@ -141,6 +150,9 @@ Notes:
   unit-cost decoding, `hjunit`) are in the per-key table and the scans.
 - Wide-error keys: arora-gb and bkw were not run (at sigma 3.19 they cost 540 / 630 bits on h = 32 and 864 / 630 on
   the SPRU key; both grow with the error width).
+- Pack keys (`Client::pack_keygen`): one coefficient class, an RLWE sample of degree N / k = 2^13 at the default
+  stride 8, at q0 P' under the dense pack secret's class, with 8 samples (one from each of the k keys, m = 65536);
+  arora-gb gives no finite cost on them and bkw raises (no finite sample count: no result line).
 """)
 
 # ---------------------------------------------------------------- per key detail
