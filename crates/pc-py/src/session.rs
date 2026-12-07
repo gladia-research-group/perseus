@@ -164,9 +164,10 @@ pub(crate) struct Sizes {
     /// Per-user result keys (`size={"userKeys": count}`): bottom-level master -> user switching keys, filled at run
     /// time (`Session.add_user`) and used by `export_ct_many(..., user=)`.
     pub user_keys: usize,
-    /// Pack keys (`size={"packKeys": count, "packSub": stride}`, stride 8 by default): bottom-level keys to a
-    /// client's pack secret with c1 in the subring Z[X^stride], filled at run time (`Session.add_pack_key`) and used
-    /// by `export_ct_many(..., pack=)`.
+    /// Pack keys (`size={"packKeys": count, "packSub": stride}`): bottom-level keys to a client's pack secret with c1
+    /// in the subring Z[X^stride], filled at run time (`Session.add_pack_key`) and used by `export_ct_many(...,
+    /// pack=)`. Without `packSub` the stride is the chain's largest safe one (`pc_client::client::pack_max_stride`);
+    /// a stride `pc_client::client::check_pack_stride` refuses fails before setup.
     pub pack_keys: usize,
     pub pack_sub: usize,
     /// Ciphertexts per key-switching launch (`size={"kMax": k}`, default 8): the K-batching bound sizing the
@@ -1755,7 +1756,12 @@ fn args(config: &PyConfig, keys: &PyKeySource, size: Option<HashMap<String, usiz
         exp_real: g("expanded", 3072),
         seq_len: g("seqLen", 1024),
     };
-    let sizes = Sizes { pool, pt_slots, encode_threads, low_pool: g("lowPool", 0), low_rows: g("lowRows", 0), low_pool2: g("lowPool2", 0), low_rows2: g("lowRows2", 0), low_seeded: g("lowSeeded", 0), low_packed: g("lowPacked", 0) != 0, user_keys: g("userKeys", 0), pack_keys: g("packKeys", 0), pack_sub: g("packSub", 8), k_max: g("kMax", 8) };
+    let mut sizes = Sizes { pool, pt_slots, encode_threads, low_pool: g("lowPool", 0), low_rows: g("lowRows", 0), low_pool2: g("lowPool2", 0), low_rows2: g("lowRows2", 0), low_seeded: g("lowSeeded", 0), low_packed: g("lowPacked", 0) != 0, user_keys: g("userKeys", 0), pack_keys: g("packKeys", 0), pack_sub: g("packSub", 0), k_max: g("kMax", 8) };
+    if sizes.pack_keys > 0 {
+        let chain = crate::shadow::chain_of(&config.0)?;
+        sizes.pack_sub = s.get("packSub").copied().unwrap_or_else(|| pc_client::client::pack_max_stride(&chain));
+        pc_client::client::check_pack_stride(&chain, sizes.pack_sub).map_err(cerr)?;
+    }
     let cfg = config.0.clone();
     let ks = keys.clone();
     let plan = match programs {
