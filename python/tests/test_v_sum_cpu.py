@@ -1,7 +1,6 @@
 """IMPL_V_SUM: the cachemir_complex V cache summed into one state (attention._v_sum) gives the same P.V as the d_head/2
 pair buckets on the one-group tH-periodic attention (SM_PERIODIC=1), with one cached V ciphertext and one mask product
 per push; off the one-group path it refuses rather than read a summed cache as buckets."""
-import os
 import sys
 from pathlib import Path
 
@@ -11,10 +10,10 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from perseus._paths import PKG  # noqa: E402
-from perseus.impl import attention, config, fake, layout  # noqa: E402
-from perseus.impl.ops import FheOps  # noqa: E402
-from perseus.impl.rt import Rt  # noqa: E402
+from perseus._paths import PKG
+from perseus.impl import attention, config, fake, layout
+from perseus.impl.ops import FheOps
+from perseus.impl.rt import Rt
 
 
 def _rt():
