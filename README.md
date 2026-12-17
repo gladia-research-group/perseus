@@ -1,5 +1,8 @@
 > [!NOTE]
-> **News.** Perseus now supports flow matching! Gemma-2-2B and SANA-Sprint 0.6B turn a text prompt into a
+> **News.** Perseus now supports multi-GPU inference! A 128-token Llama-3-8B prefill runs fully encrypted in 29.0 s
+> on two GPUs, 1.80× faster than on one ([Two GPUs](#two-gpus)).
+>
+> Perseus now supports flow matching! Gemma-2-2B and SANA-Sprint 0.6B turn a text prompt into a
 > 768 × 768 image fully encrypted, in 267 s on one GPU, with the `perseus-t2i` command
 > ([`examples/sana`](python/perseus/examples/sana)).
 
@@ -102,9 +105,10 @@ Times exclude key generation, encryption and decryption; each model runs its def
 ## Two GPUs
 
 With `PC_REMOTE_DEVICE=1` and two visible GPUs (`REMOTE=<index>` for the scripts in `scripts/repro/`), the models
-with a two-GPU time in the table at the top split their forward pass across both. The linear layers' weights, the attention heads, the refreshes and the
-element-wise work are shared, and the copies between the GPUs overlap with compute. Each model runs with the two-GPU
-switches that are fastest for it (`TWO_GPU_ENV` in `python/perseus/examples/defaults.py`).
+with a two-GPU time in the table at the top split their forward pass across both. The linear layers' weights, the
+attention heads, the refreshes and the element-wise work are shared, and the copies between the GPUs overlap with
+compute. Each model runs with the two-GPU switches that are fastest for it (`TWO_GPU_ENV` in
+`python/perseus/examples/defaults.py`).
 
 <p align="center">
   <a href="assets/paper-tables-scaling-light.png#gh-light-mode-only"><img src="assets/paper-tables-scaling-light.png#gh-light-mode-only" alt="Scaling with the number of GPUs, seconds on 1, 2, 4 and 8 GPUs and the speedup from one GPU to two. Llama-3-8B prefill of 128 tokens, Cerium on A100 555, 351, 155, 111 (1.58×), on H100 370, 206, 92, 62 (1.80×), on B200 241, 147, 71, 43 (1.64×), Sylph on B200 87, 47, 26 (1.85×) and on RTX PRO 6000 116, 63, 36, 20 (1.84×), composed timings, Perseus on RTX PRO 6000 52.3 and 29.0 (1.80×). BERT-base on 128 tokens, Cerium on A100 66.1, 44.3, 24.6, 19.6 (1.49×), on H100 36.1, 23.9, 13.3, 10.6 (1.51×), on B200 28.3, 19.6, 10.8, 8.8 (1.44×), Perseus on RTX PRO 6000 7.22 and 4.58 (1.58×)." width="707"></a>
