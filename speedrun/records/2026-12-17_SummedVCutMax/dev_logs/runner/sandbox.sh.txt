@@ -1,0 +1,43 @@
+#!/bin/bash
+# Record 8's A/B-only stand-in for speedrun/runner/sandbox.sh (its dev_logs/harness_stand_in/sandbox.sh.txt) for a
+# container rental, with one change: --numa pins CPUs only (this container refuses set_mempolicy, so no --membind).
+# Same arguments; it runs CMD directly: an empty environment (PATH, HOME, LANG and the --setenv pairs), one GPU
+# visible, its own scratch directory as cwd and HOME, the /out paths in CMD rewritten to --out, the wall-time limit
+# and CPU pinning. NO isolation, no memory/task caps, no seccomp: NOT harness runs.
+set -euo pipefail
+GPU= OUT= TIME=3600 NUMA= ENV=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --gpu) GPU=$2; shift 2 ;;
+        --out) OUT=$2; shift 2 ;;
+        --ro|--rw) shift 2 ;;
+        --setenv) ENV+=("$2=$3"); shift 3 ;;
+        --time) TIME=$2; shift 2 ;;
+        --numa) NUMA=$2; shift 2 ;;
+        --mem|--work|--cpus|--unit) shift 2 ;;
+        --) shift; break ;;
+        *) echo "sandbox.sh (A/B stand-in): unknown option $1" >&2; exit 2 ;;
+    esac
+done
+[ -n "$GPU" ] && [ -n "$OUT" ] && [ $# -gt 0 ] || { echo "usage: sandbox.sh --gpu N --out DIR [--ro PATH]... -- CMD" >&2; exit 2; }
+mkdir -p "$OUT"
+WORK=$(mktemp -d "$(dirname "$OUT")/work-$(basename "$OUT").XXXX")
+CMD=()
+for x in "$@"; do
+    case "$x" in
+        /out) CMD+=("$OUT") ;;
+        /out/*) CMD+=("$OUT/${x#/out/}") ;;
+        *) CMD+=("$x") ;;
+    esac
+done
+[ "$GPU" = none ] && VIS="" || VIS=$GPU
+PIN=()
+[ -n "$NUMA" ] && PIN=(numactl --cpunodebind="${NUMA%%:*}")
+cd "$WORK"
+WK=()   # WuKong experiments: WK_* switches (e.g. WK_OUT_DROP) passed through to the server
+while IFS= read -r v; do WK+=("$v=${!v}"); done < <(compgen -e | grep '^WK_' || true)
+setsid env -i PATH=/usr/local/cuda/bin:/usr/bin:/bin HOME="$WORK" LANG=C.UTF-8 TMPDIR="$WORK" \
+    CUDA_VISIBLE_DEVICES="$VIS" "${ENV[@]}" ${WK[@]+"${WK[@]}"} timeout --signal=TERM --kill-after=30 "$TIME" "${PIN[@]}" "${CMD[@]}" &
+CHILD=$!
+trap 'kill -TERM -- -"$CHILD" 2>/dev/null; sleep 5; kill -KILL -- -"$CHILD" 2>/dev/null; exit 143' TERM INT
+wait "$CHILD"

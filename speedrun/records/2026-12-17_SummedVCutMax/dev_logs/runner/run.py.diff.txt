@@ -1,0 +1,11 @@
+--- a/run.py
++++ b/run.py
+@@ -169 +169,7 @@
+-    proc.wait()
++    # A/B stand-in: no systemd unit exists, so end the process here
++    proc.terminate()
++    try:
++        proc.wait(timeout=30)
++    except subprocess.TimeoutExpired:
++        proc.kill()
++        proc.wait()

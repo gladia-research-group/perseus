@@ -1,0 +1,21 @@
+{
+ "track": "decode",
+ "quality": {
+  "requests": 30,
+  "kl_mean": 2.45099129279915e-05,
+  "kl_max": 7.592306004130518e-05,
+  "kl_bar": 0.001,
+  "p": 2.152742468156856e-56,
+  "argmax_agreement": 1.0,
+  "pass": true
+ },
+ "speed": {
+  "pairs": 6,
+  "entry_s": 0.924933858460281,
+  "record_s": 0.9378649178795362,
+  "speedup": 1.0139804078892707,
+  "delta": 0.01,
+  "p": 0.00045756821779888737,
+  "new_record": true
+ }
+}
