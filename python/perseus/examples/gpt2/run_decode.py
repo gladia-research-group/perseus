@@ -178,6 +178,8 @@ def main(argv=None, results=None):
     from perseus.examples.defaults import default_plan
     if a.plan is None and not (a.fake or a.capture) and a.chain == "n32":
         a.plan = default_plan("gpt2_decode", a.tokens)
+        if "_vsum" in a.plan:      # planned on the summed V cache, as speedrun/server.py sets it
+            os.environ.setdefault("IMPL_V_SUM", "1")
 
     busy = None if a.fake else gpu_busy(a.device)
     if busy and not a.force:
