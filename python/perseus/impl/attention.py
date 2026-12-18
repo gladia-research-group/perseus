@@ -43,6 +43,17 @@ def _general(rt) -> bool:
     return bool(getattr(rt.ops, "sm_periodic_general", False))
 
 
+def _v_sum(rt) -> bool:
+    """IMPL_V_SUM=1: the cachemir_complex V cache as ONE summed state (bucket 0) instead of d_head/2 pair buckets, on
+    the one-group tH-periodic attention (SM_PERIODIC=1, not the general Gp path). Its only reader there,
+    complex_softmax_v's per == 1 branch, adds every bucket up before its one product, and the pair masks of a push
+    have disjoint slots, so sum_p (v M_p) = v (sum_p M_p): one mask product and one add per push instead of d_head/2
+    of each, one cached V ciphertext per layer instead of d_head/2. Read at call time (a served decode sets it before
+    the model records)."""
+    return (os.environ.get("IMPL_V_SUM", "0") not in ("", "0") and bool(getattr(rt.ops, "sm_periodic", False))
+            and not getattr(rt.ops, "fused_sm_den", False) and not _general(rt))
+
+
 def _key_lanes(d, cfg, kc: int) -> int:
     """The lanes the attention's lane ladders cover at kc keys: cfg.key_lanes (a power of two below t) while every key
     fits it (the keys sit on lanes 0..kc-1 and every other lane of the scores, z and P is zero, so a shorter window
@@ -425,6 +436,7 @@ class ComplexKVCache:
         self.k_buckets = []
         self.k_pend = []
         self.v_buckets = [None] * (d_head // 2)
+        self.v_summed = False          # IMPL_V_SUM: every push summed into bucket 0 (_v_sum)
         # reference-key centring: every key is pushed minus key 0, held in k_ref (token lane 0) from the first token
         self.centre = centre
         self.k_ref = None
@@ -434,6 +446,7 @@ class ComplexKVCache:
     def reset(self):
         self.k_buckets.clear(); self.k_pend.clear()
         self.v_buckets = [None] * len(self.v_buckets)
+        self.v_summed = False
         self.k_ref = None
         self.k_count = self.v_count = 0
 
@@ -456,6 +469,15 @@ def _vpair_item(d, i_re: int, i_im: int, rr: int, kv_lanes: bool):
     if kv_lanes:
         return ("v.cpc.l", i_re, i_im, rr), lambda: vpair_mask_complex(d, i_re, i_im, rr, 1.0)
     return ("v.cpc", i_re, i_im, rr), lambda: vpair_mask_complex(d, i_re, i_im, rr)
+
+
+def _vsum_item(d, c: int, rr: int, kv_lanes: bool):
+    """IMPL_V_SUM: the sum of the d_head/2 V pair selectors of a push (group c, lane rr): disjoint slots, one mask."""
+    pairs = [(((c - 2 * p) % d.d_head + d.d_head) % d.d_head, ((c - 2 * p - 1) % d.d_head + d.d_head) % d.d_head)
+             for p in range(d.d_head_real // 2)]
+    scale = 1.0 if kv_lanes else 0.5
+    tag = "v.cpc.l.sum" if kv_lanes else "v.cpc.sum"
+    return (tag, c, rr), lambda: sum(vpair_mask_complex(d, i_re, i_im, rr, scale) for i_re, i_im in pairs)
 
 
 def _kv_bts_scope():
@@ -539,6 +561,19 @@ def cache_kv_push_packed_complex(rt, kv: ComplexKVCache, P_in, q=None, rope=None
         v = ops.mult_i(v)                                  # 2 V_raw, no level
     # bucket_v_complex
     c = kv.v_count // d.t
+    if _v_sum(rt) and (kv.v_summed or kv.v_count == 0):
+        # IMPL_V_SUM: the summed pair selector, one product, one bucket (complex_softmax_v sums them anyway)
+        kv.v_summed = True
+        key, build = _vsum_item(d, c, rr, kvl)
+        tmp = rt.mult_mask(v, key, build)
+        if kv.v_buckets[0] is None:
+            kv.v_buckets[0] = ops.copy(tmp)
+        else:
+            ops.inplace_add(kv.v_buckets[0], tmp)
+        kv.v_count += 1
+        if late_pack:
+            _pack_k_pair(ops, kv, d)
+        return q_out
     keys, builds, lanes = [], [], []
     for p in range(d.d_head_real // 2):
         i_re = ((c - 2 * p) % d.d_head + d.d_head) % d.d_head
@@ -671,6 +706,8 @@ def complex_softmax_v(rt, kv: ComplexKVCache, probs, lanes: int = 0, pair: bool 
     per = sm_periodic(rt, kv.k_count)
     if pair and per != 1:
         raise ValueError("pair_heads needs tH-periodic scores of one group")
+    if kv.v_summed and (per != 1 or _general(rt)):
+        raise ValueError("IMPL_V_SUM: the summed V cache serves the one-group tH-periodic P.V only")
     if per and _general(rt):
         # SM_PERIODIC=2 (every Gp, 1 included): pair j's rotation 2j tH only matters mod Gp, so the buckets of each
         # class are summed and each class takes one product
@@ -700,7 +737,8 @@ def complex_softmax_v(rt, kv: ComplexKVCache, probs, lanes: int = 0, pair: bool 
         # one with the summed buckets; Re((V_re + i V_im)(1 - i) P) puts V P on both lanes of every pair
         vs = ops.copy(kv.v_buckets[0])
         for b in kv.v_buckets[1:n_pairs]:
-            ops.inplace_add(vs, b)
+            if b is not None:              # IMPL_V_SUM: bucket 0 holds the sum
+                ops.inplace_add(vs, b)
         if pair:
             vs = _pair_v(rt, vs)
         res = ops.mult(vs, ops.sub(probs, ops.mult_i(probs)))
@@ -1236,6 +1274,9 @@ def complex_attention_step_masks(rt, cfg: SoftmaxCfg, kc: int, pos_in_group: int
         items += _pack_items(d, it) if pair else [it]
     rr = pos_in_group
     c = (kc - 1) // d.t                     # the push's v_count // t
+    if _v_sum(rt) and sm_periodic(rt, kc) == 1:
+        items.append(_vsum_item(d, c, rr, getattr(rt.ops, "kv_lanes", False)))
+        return items
     for p in range(d.d_head_real // 2):
         i_re = ((c - 2 * p) % d.d_head + d.d_head) % d.d_head
         i_im = ((c - 2 * p - 1) % d.d_head + d.d_head) % d.d_head

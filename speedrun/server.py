@@ -35,7 +35,7 @@ SCORED = 8                                     # Decode-8's first scored positio
 # decode plan's to 1024-token windows); it runs on the alternating chain n32sp (its runtime line's CHAIN_PRESET:
 # speedrun/make_n32sp_decode_plan.sh)
 # the entry: _gnabd7 with the even EvalMod series (PC_EM_EVEN=1 on its runtime= line; the same placements and landings)
-DECODE_PLAN = "bootstrap_placements/gpt2_decode_python_n32sp_kc16r_gnabd7_z5"
+DECODE_PLAN = "bootstrap_placements/gpt2_decode_python_n32sp_kc16r_gnabd7_z5_vsum_cm4"
 # speedrun/make_prefill_plan.sh's plan with CutMax's scaled normalisers (stage 13 replanned: its PLAN_CMD.txt), on the
 # lean chain n32a4 too (PRESET=n32a4; its runtime line's CHAIN_PRESET), carried onto the attention whose window ladders
 # are one rotation per window (speedrun/make_prefill_wrot_plan.sh, PF_ATTN_WROT=3)
@@ -112,6 +112,8 @@ def main():
 
 
 def decode(a):
+    # the summed V cache (attention._v_sum): one cached V ciphertext and one mask product per layer and push
+    os.environ.setdefault("IMPL_V_SUM", "1")
     from perseus.client import contract_hash
     from perseus.serve import gpt2_decode as served
     args = types.SimpleNamespace(plan=a.plan, chain="n32", layers=None, packing="cachemir_complex",
