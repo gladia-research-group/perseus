@@ -198,10 +198,51 @@ enum Frame<'a, 'e> {
     Moving,
 }
 
+/// Rows of a weight frame: [lo, hi) ranges, sorted, disjoint.
+pub type Rows = Vec<(u32, u32)>;
+
+/// `rows` as ranges.
+pub fn ranges(mut rows: Vec<u32>) -> Rows {
+    rows.sort_unstable();
+    let mut out = Rows::new();
+    for r in rows {
+        match out.last_mut() {
+            Some(l) if r <= l.1 => l.1 = l.1.max(r + 1),
+            _ => out.push((r, r + 1)),
+        }
+    }
+    out
+}
+
+/// The ranges of `a` and `b` together.
+pub fn join_rows(a: &Rows, b: &Rows) -> Rows {
+    let mut v: Rows = a.iter().chain(b).copied().collect();
+    v.sort_unstable();
+    let mut out = Rows::new();
+    for (lo, hi) in v {
+        match out.last_mut() {
+            Some(l) if lo <= l.1 => l.1 = l.1.max(hi),
+            _ => out.push((lo, hi)),
+        }
+    }
+    out
+}
+
+/// Whether a frame holding `have` (None = every row) serves a reader of `need` (None = every row).
+fn covers(have: &Option<Rows>, need: Option<&Rows>) -> bool {
+    match (have, need) {
+        (None, _) => true,
+        (Some(_), None) => false,
+        (Some(h), Some(n)) => n.iter().all(|&(lo, hi)| h.iter().any(|&(a, b)| a <= lo && hi <= b)),
+    }
+}
+
 pub struct StreamRing<'a, 'e> {
     pub cfg: StreamRingCfg,
     n: usize,
     frames: Vec<Frame<'a, 'e>>,
+    /// per frame, the rows staged for its tag (None = all of them)
+    have: Vec<Option<Rows>>,
     hand: Event,
     events: &'e EventPool,
     pub stats: StreamStats,
@@ -222,7 +263,7 @@ impl<'a, 'e> StreamRing<'a, 'e> {
             return Err(Error::Config { knob: "host.n_in_flight", msg: format!("{} weight frames of {} rows (>= 2 frames, >= 1 row)", cfg.frames, cfg.frame_rows) });
         }
         let frames = (0..cfg.frames).map(|_| Ok(Frame::Compute(arena.alloc("stream.frame", cfg.frame_rows * n)?, None))).collect::<Result<Vec<_>>>()?;
-        Ok(StreamRing { cfg, n, frames, hand: Event::new(dev)?, events, stats: StreamStats::default() })
+        Ok(StreamRing { cfg, n, have: vec![None; frames.len()], frames, hand: Event::new(dev)?, events, stats: StreamStats::default() })
     }
 
     fn frame(&self, f: usize) -> Result<&Frame<'a, 'e>> {
@@ -243,6 +284,19 @@ impl<'a, 'e> StreamRing<'a, 'e> {
         matches!(self.frames.get(f), Some(Frame::Loading(_, t)) if *t == tag) || matches!(self.frames.get(f), Some(Frame::Compute(_, Some(t))) if *t == tag)
     }
 
+    /// `staged`, with the rows `need` among them (None = every row).
+    pub fn ready(&self, f: usize, tag: usize, need: Option<&Rows>) -> bool {
+        self.staged(f, tag) && covers(&self.have[f], need)
+    }
+
+    /// The run-order positions after `pos` whose frames can load while its block runs: the next ones, up to the first
+    /// whose frame is taken by one before it.
+    pub fn ahead(&self, pos: usize, blocks: usize) -> Vec<usize> {
+        let n = self.cfg.frames;
+        let mut used = vec![pos % n];
+        (1..n).map(|k| (pos + k) % blocks.max(1)).take_while(|&p| { let new = !used.contains(&(p % n)); used.push(p % n); new }).collect()
+    }
+
     /// Hand frame `f` to Copy behind everything compute issued so far (right after the block that read it).
     pub fn release<W: DevWord>(&mut self, ex: &Executor<'a, W>, f: usize) -> Result<()> {
         self.frame(f)?;
@@ -253,14 +307,16 @@ impl<'a, 'e> StreamRing<'a, 'e> {
         Ok(())
     }
 
-    /// Enqueue the uploads of `layout`'s linears into frame `f` (tag `tag` = the block they are for) on Copy.
-    pub fn stage<W: DevWord>(&mut self, ex: &Executor<'a, W>, f: usize, tag: usize, layout: &StreamLayout, host: &dyn StreamHost) -> Result<()> {
+    /// Enqueue the uploads of `layout`'s linears into frame `f` (tag `tag` = the block they are for) on Copy: the rows
+    /// `need` (None = every row).
+    pub fn stage<W: DevWord>(&mut self, ex: &Executor<'a, W>, f: usize, tag: usize, layout: &StreamLayout, host: &dyn StreamHost, need: Option<&Rows>) -> Result<()> {
         self.frame(f)?;
+        let held_rows = covers(&self.have[f], need);
         if layout.total as usize > self.cfg.frame_rows {
             return Err(serr(format!("a {}-row weight frame, the frames hold {} rows", layout.total, self.cfg.frame_rows)));
         }
         let (mut buf, held) = match std::mem::replace(&mut self.frames[f], Frame::Moving) {
-            Frame::Loading(r, t) if t == tag => {
+            Frame::Loading(r, t) if t == tag && held_rows => {
                 self.frames[f] = Frame::Loading(r, t);
                 return Ok(());
             }
@@ -270,7 +326,7 @@ impl<'a, 'e> StreamRing<'a, 'e> {
             Frame::Copy(b, t) => (b, t),
             Frame::Moving => return Err(serr(format!("frame {f} in an inconsistent state"))),
         };
-        if held == Some(tag) {
+        if held == Some(tag) && held_rows {
             self.stats.reuses += 1;
         } else {
             for (lin, off, rows) in &layout.linears {
@@ -278,11 +334,19 @@ impl<'a, 'e> StreamRing<'a, 'e> {
                 if src.len() != *rows as usize * self.n {
                     return Err(serr(format!("streamed linear {lin}: {} pinned floats, the frame layout says {rows} rows of {}", src.len(), self.n)));
                 }
-                // SAFETY: the pinned rows are the runtime's for its lifetime and never written after registration;
-                // the frame region [off, off + rows) N floats is inside the frame (checked against frame_rows)
-                unsafe { buf.upload_pinned_async(&ex.copy, *off as usize * self.n, src)? };
-                self.stats.bytes += (src.len() * 4) as u64;
+                let whole = [(*off, *off + *rows)];
+                for &(lo, hi) in need.map_or(&whole[..], |r| &r[..]) {
+                    let (lo, hi) = (lo.max(*off), hi.min(*off + *rows));
+                    if lo >= hi {
+                        continue;
+                    }
+                    // SAFETY: the pinned rows are the runtime's for its lifetime and never written after registration;
+                    // the frame region [lo, hi) N floats is inside the frame (checked against frame_rows)
+                    unsafe { buf.upload_pinned_range_async(&ex.copy, lo as usize * self.n, src, (lo - off) as usize * self.n, (hi - lo) as usize * self.n)? };
+                    self.stats.bytes += (hi - lo) as u64 * self.n as u64 * 4;
+                }
             }
+            self.have[f] = need.cloned();
             self.stats.stages += 1;
         }
         self.frames[f] = Frame::Loading(Ready::record(buf, &ex.copy, self.events.get()?)?, tag);

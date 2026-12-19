@@ -98,6 +98,10 @@ pub fn rule(sh: &Shadow, kind: &Kind, ins: &[CtMeta], pts: &[PtRef], sites: &[Bt
             }
             sh.realize(&ins[0]).map_err(e)?
         }
+        Kind::LevelTo(t) => {
+            one(1)?;
+            sh.level_to(&ins[0], *t).map_err(e)?
+        }
         Kind::DropTo(t) => {
             one(1)?;
             sh.drop_to_level(&ins[0], *t)

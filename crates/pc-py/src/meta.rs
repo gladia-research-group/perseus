@@ -307,13 +307,14 @@ fn level_from_planner(consumed: f64, bootstrap_level: u32) -> PyResult<u32> {
     m::level_from_planner_f64(consumed, bootstrap_level).map_err(level_err)
 }
 
-/// The Q limbs of the chain preset `preset` (`CHAIN_PRESET`; default n32: 54; n32a4: 51).
+/// The Q limbs of the chain preset `preset` (`CHAIN_PRESET`; default n32: 54; n32a4: 51), or those a ciphertext at
+/// `level` keeps.
 #[pyfunction]
-#[pyo3(signature = (preset=None))]
-fn chain_limbs(preset: Option<&str>) -> PyResult<u32> {
+#[pyo3(signature = (preset=None, level=0))]
+fn chain_limbs(preset: Option<&str>, level: u32) -> PyResult<u32> {
     let spec = pc_core::params::ChainSpec::preset(preset.unwrap_or("n32")).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
     let chain = pc_core::params::Chain::generate(&spec).map_err(|e| pyo3::exceptions::PyValueError::new_err(e.to_string()))?;
-    Ok(chain.q.len() as u32)
+    Ok(m::top_limb(ChainShape::of(&chain), level).map_err(level_err)? + 1)
 }
 
 pub fn register(mo: &Bound<'_, PyModule>) -> PyResult<()> {

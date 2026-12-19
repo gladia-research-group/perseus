@@ -128,9 +128,12 @@ def _planned(a, toks, gt, lw, cfgs, dims, store):
         pos = t + first
         tt = time.time()
         regs, info = run.token(t, rows)
+        td = time.time()
         lg = twin.post_logits(logits_of(run.fhe, [run.ct(r) for r in regs], dims, vocab)) if run.tail \
             else np.zeros(vocab)
-        r = {"pos": pos, "token_s": time.time() - tt, **info, "top1": int(np.argmax(lg)), "logits": lg}
+        # dec_s: from the end of the issue to the logits decrypted (the device's tail, then client work)
+        r = {"pos": pos, "token_s": time.time() - tt, **info, "dec_s": round(time.time() - td, 3),
+             "top1": int(np.argmax(lg)), "logits": lg}
         st = run.sess.stream_stats()
         r["pcie_gb"] = (st["bytes"] - b0) / 2**30
         b0 = st["bytes"]
@@ -141,7 +144,8 @@ def _planned(a, toks, gt, lw, cfgs, dims, store):
             for nm, err, den in run.tap_report():
                 print(f"[llama:tap] {nm}: rel {err:.3g} (max {den:.3g})", flush=True)
         line = (f"[llama] pos{pos} top1={r['top1']} token={r['token_s']:.2f}s (record {r['record_s']} patch "
-                f"{r['patch_s']} issue {r['issue_s']}) class={r['class']} staged={r['staged']} pcie={r['pcie_gb']:.2f}GB")
+                f"{r['patch_s']} issue {r['issue_s']} enc {r.get('enc_s')} dec {r['dec_s']}) class={r['class']} "
+                f"staged={r['staged']} pcie={r['pcie_gb']:.2f}GB")
         if "kl" in r:
             line += f" ref={r['ref']} rank={r['ref_rank']} KL={r['kl']:.4g} {'OK' if r['hit'] else 'MISS'}"
         print(line, flush=True)
@@ -211,7 +215,8 @@ def main(argv=None):
     hf.select(a.model)
     entry = model_entry(hf.NAME)
     from perseus._paths import resolve
-    from perseus.examples.defaults import default_windows
+    from perseus.examples.defaults import apply_env, default_windows
+    apply_env(entry.windows if entry else "llama_decode")
     a.windows = None
     if a.plan_windows:
         from perseus.impl.driver import parse_plan_windows

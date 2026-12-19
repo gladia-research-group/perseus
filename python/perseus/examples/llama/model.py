@@ -229,6 +229,10 @@ class LlamaModel(ImplModel):
                 kv.k_buckets = [enc(c) for c in pk.k_buckets]
                 kv.k_pend = [enc(c) for c in pk.k_pend]
                 kv.v_buckets = [None if c is None else enc(c) for c in pk.v_buckets]
+                if kv.v_level and hasattr(self.rt.ops.fhe, "fresh_at"):     # where the pushes keep them
+                    for c in kv.v_buckets:
+                        if c is not None:
+                            self.rt.ops.fhe.fresh_at(c, kv.v_level)
                 kv.k_ref = None if pk.k_ref is None else enc(pk.k_ref)
             else:
                 kv.k_groups = [enc(c) for c in pk.k_groups]

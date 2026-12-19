@@ -324,6 +324,74 @@ pub struct CoeffRowsDevice<'a, W: DevWord> {
     /// Terms per launch pair (<= COEFF_MAXT): small chunks keep the expanded rows (chunk x limbs x N words) in L2
     /// between the two kernels.
     pub chunk: usize,
+    /// The weight rows kept on the device (None: the caller's frames hold them).
+    pub held: Option<HeldRows<'a>>,
+}
+
+/// Where a block's streamed weights are on the host: its tag, and per linear its first row, its rows, its pinned floats.
+#[derive(Clone, Debug, Default)]
+pub struct HostRows {
+    pub tag: usize,
+    pub linears: Vec<(u32, u32, *const PinnedBuf<f32>)>,
+    /// PC_STREAM_HELD=block: per linear the first of the devices its rows are kept on and how many they are (None: every
+    /// device that reads them); else empty
+    pub homes: Vec<Option<(u8, u8)>>,
+}
+
+impl HostRows {
+    /// The linear of row `r`.
+    fn of(&self, r: u32) -> Option<usize> {
+        self.linears.iter().position(|l| (l.0..l.0 + l.1).contains(&r))
+    }
+    /// Row `r` whatever block reads it: its linear's floats and its place there.
+    pub fn key(&self, r: u32) -> Option<(usize, u32)> {
+        self.of(r).map(|i| (self.linears[i].2 as usize, r - self.linears[i].0))
+    }
+    /// The devices row `r` is kept on one of (PC_STREAM_HELD=block): the first and how many.
+    pub fn home(&self, r: u32) -> Option<(u8, u8)> {
+        self.homes.get(self.of(r)?).copied().flatten()
+    }
+}
+
+/// Weight rows (N float32 coefficients each) uploaded the first time a sum reads them, then kept.
+pub struct HeldRows<'a> {
+    pool: DBuf<'a, Compute, f32>,
+    n: usize,
+    rows: usize,
+    at: std::collections::HashMap<(usize, u32), u32>,
+}
+
+impl<'a> HeldRows<'a> {
+    pub fn bytes(n: usize, rows: usize) -> usize {
+        Arena::bytes_for::<f32>(rows.max(1) * n)
+    }
+    pub fn new(arena: &'a Arena, n: usize, rows: usize) -> Result<Self> {
+        Ok(HeldRows { pool: arena.alloc("stream.held", rows.max(1) * n)?, n, rows, at: Default::default() })
+    }
+    /// The rows held so far.
+    pub fn held(&self) -> usize {
+        self.at.len()
+    }
+    /// The device addresses of rows `rows` of `src`; those not held yet uploaded on `s`, before whatever `s` runs next.
+    pub fn get(&mut self, s: &Stream<Compute>, src: &HostRows, rows: &[u32]) -> Result<Vec<*const f32>> {
+        let mut out = Vec::with_capacity(rows.len());
+        for &r in rows {
+            let key = src.key(r).ok_or_else(|| shape("held weight rows", format!("block {} has no row {r}", src.tag)))?;
+            if let Some(&i) = self.at.get(&key) {
+                out.push(unsafe { self.pool.dptr().add(i as usize * self.n) });
+                continue;
+            }
+            let i = self.at.len();
+            if i == self.rows {
+                return Err(shape("held weight rows", format!("block {} row {r}: all {i} device rows taken (PC_STREAM_HELD)", src.tag)));
+            }
+            // SAFETY: the session's pinned weights, alive and unwritten while it runs
+            unsafe { self.pool.upload_pinned_range_async(s, i * self.n, &*(key.0 as *const PinnedBuf<f32>), key.1 as usize * self.n, self.n)? };
+            self.at.insert(key, i as u32);
+            out.push(unsafe { self.pool.dptr().add(i * self.n) });
+        }
+        Ok(out)
+    }
 }
 
 impl<'a, W: DevWord> CoeffRowsDevice<'a, W> {
@@ -338,7 +406,7 @@ impl<'a, W: DevWord> CoeffRowsDevice<'a, W> {
         }
         let mut overflow = arena.alloc("encode.coeff.overflow", 1)?;
         overflow.zero(s)?;
-        Ok(CoeffRowsDevice { scratch: arena.alloc("encode.coeff", COEFF_MAXT * max_rows * lay.n)?, max_rows, overflow, chunk: COEFF_MAXT })
+        Ok(CoeffRowsDevice { scratch: arena.alloc("encode.coeff", COEFF_MAXT * max_rows * lay.n)?, max_rows, overflow, chunk: COEFF_MAXT, held: None })
     }
 
     pub fn max_rows(&self) -> usize {

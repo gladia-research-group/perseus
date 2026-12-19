@@ -200,8 +200,8 @@ impl CcmmRt {
     /// `drop`: the output refreshes' raise drop.
     #[allow(clippy::too_many_arguments)]
     ///
-    /// `far` (`PC_REMOTE_FINISH`): the last half of every run of output refreshes on the remote refresh device.
-    /// `out_slots` (ownership, PC_OWN): output i's slot, for the remote halves left in the replica's slots too.
+    /// `far` (`PC_REMOTE_FINISH`): every run's output refreshes dealt to the devices (`output_devices`).
+    /// `out_slots` (ownership, PC_OWN): output i's slot, for the remote parts left in a replica's slots too.
     pub fn run(&mut self, cx: &mut BtsCx<'_, 'static, W, M>, route: &StcFirstRoute<'static, W, M>, bt: bool, fa: f64, fb: f64, shift: u32, merge: u32, kappa: f64, drop: u32, far: Option<&mut dyn RemoteLane<'static, W, M>>, out_slots: Option<&[u32]>) -> pc_gpu::Result<usize> {
         let mut far = far.filter(|r| crate::pcmm::remote_finish_ccmm() && r.has_finish());
         let check = far.is_some() && (pc_program::replay::remote_check() || pc_program::replay::ccmm_split_check());
@@ -362,9 +362,10 @@ impl CcmmRt {
         } else {
             NBIG
         };
-        // split: outputs n_out / 2 .. live on the remote device. One run of output refreshes whose remote part lies there
-        // refreshes them where they are (`resident`: the first remote output it takes) after the rest come back here;
-        // otherwise they all come back first
+        let devs = far.as_deref().map_or(1, |r| r.devices());
+        // split: outputs n_out / 2 .. live on the first remote device. One run of output refreshes whose part there lies
+        // among them refreshes it where it is (`resident`: the first remote output it takes) after the rest come back
+        // here; otherwise they all come back first
         let mut resident: Option<usize> = None;
         if split {
             let fr = far.as_deref_mut().ok_or_else(|| pc_gpu::Error::Shape { what: "ccmm service", msg: "no remote lane".into() })?;
@@ -379,13 +380,16 @@ impl CcmmRt {
                 }
             }
             let one_run = (0..n_out).all(|i| a_meta[g * i] == a_meta[0]);
-            let n_far = if n_out >= 2 { (n_out / 2).min(GRID_INPUTS) } else { 0 };
-            let mid = n_out - n_far;
-            if one_run && n_far > 0 && mid >= h2 {
-                if mid > h2 {
-                    fr.ccmm_far_back(&cx.ex.compute, 0, &mut self.a[h2..mid])?;
+            // the first remote device's outputs (one range)
+            let of = output_devices(n_out, devs);
+            let (r0, n1) = (of.iter().position(|&d| d == 1).unwrap_or(0), of.iter().filter(|&&d| d == 1).count());
+            if one_run && n1 > 0 && r0 >= h2 {
+                for (p0, p1) in [(h2, r0), (r0 + n1, n_out)] {
+                    if p1 > p0 {
+                        fr.ccmm_far_back(&cx.ex.compute, p0 - h2, &mut self.a[p0..p1])?;
+                    }
                 }
-                resident = Some(mid - h2);
+                resident = Some(r0 - h2);
             } else {
                 fr.ccmm_far_back(&cx.ex.compute, 0, &mut self.a[h2..n_out])?;
             }
@@ -403,42 +407,53 @@ impl CcmmRt {
             let st = self.state(cx, route, &m, drop)?;
             let outs: Vec<CtMeta> = self.a[lo..hi].iter().map(|x| x.meta).collect();
             let (nf_split, factor) = (self.nf_split, 1.0 / kappa);
-            // the run's last half on the remote device, issued first (it starts as soon as the product is done)
-            let n_far = if far.is_some() && hi - lo >= 2 { ((hi - lo) / 2).min(GRID_INPUTS) } else { 0 };
-            let mid = hi - n_far;
+            // the run's remote parts, issued first (they start as soon as the product is done)
+            let of = output_devices(hi - lo, devs);
+            let mid = lo + of.iter().filter(|&&d| d == 0).count();
+            let far_outs: Vec<usize> = (lo..hi).filter(|&i| of[i - lo] > 0).collect();
             let mut stash = Vec::new();
-            if let (Some(lane), true) = (far.as_deref_mut(), n_far > 0) {
+            if let (Some(lane), true) = (far.as_deref_mut(), !far_outs.is_empty()) {
                 if check {
-                    stash = self.a[mid..hi].iter().map(|x| Ok((x.meta, download_one(cx, x)?))).collect::<pc_gpu::Result<Vec<_>>>()?;
+                    stash = far_outs.iter().map(|&i| Ok((self.a[i].meta, download_one(cx, &self.a[i])?))).collect::<pc_gpu::Result<Vec<_>>>()?;
                 }
-                let st2 = st.clone();
-                if let Some(sl) = out_slots.filter(|sl| sl.len() >= hi && !lane.own_wanted().is_empty()) {
-                    lane.own_next(sl[mid..hi].to_vec(), shift);
-                }
-                let mut xs: Vec<&mut Ct<'static, W>> = self.a[mid..hi].iter_mut().collect();
-                match resident.filter(|_| lo == 0 && hi == n_out) {
-                    Some(first) => lane.ccmm_far_singles(&cx.ex.compute, cx.sh, first, &mut xs, &mut |c1, r1, g| sinc_boot_scaled(c1, r1, &st2, std::slice::from_mut(g), nf_split, factor))?,
-                    None => lane.stcf_singles(&cx.ex.compute, cx.sh, &mut xs, &mut |c1, r1, g| sinc_boot_scaled(c1, r1, &st2, std::slice::from_mut(g), nf_split, factor))?,
+                for d in 1..devs {
+                    let mine: Vec<usize> = (lo..hi).filter(|&i| of[i - lo] as usize == d).collect();
+                    if mine.is_empty() {
+                        continue;
+                    }
+                    let st2 = st.clone();
+                    if let Some(sl) = out_slots.filter(|sl| sl.len() >= hi && lane.own_wanted()) {
+                        lane.own_next(mine.iter().map(|&i| sl[i]).collect(), shift);
+                    }
+                    let mut xs: Vec<&mut Ct<'static, W>> = self.a.iter_mut().enumerate().filter(|(i, _)| mine.contains(i)).map(|(_, x)| x).collect();
+                    match resident.filter(|_| d == 1 && lo == 0 && hi == n_out) {
+                        Some(first) => lane.ccmm_far_singles(&cx.ex.compute, cx.sh, first, &mut xs, &mut |c1, r1, g| sinc_boot_scaled(c1, r1, &st2, std::slice::from_mut(g), nf_split, factor))?,
+                        None => lane.stcf_singles_on(d - 1, &cx.ex.compute, cx.sh, &mut xs, &mut |c1, r1, g| sinc_boot_scaled(c1, r1, &st2, std::slice::from_mut(g), nf_split, factor))?,
+                    }
                 }
             }
             sinc_boot_scaled(cx, route, &st, &mut self.a[lo..mid], nf_split, factor)
                 .map_err(|e| ctx_err(&format!("SinCBoot outputs {lo}..{mid} (operand {m:?})"), &outs, e))?;
-            if let (Some(lane), true) = (far.as_deref_mut(), n_far > 0) {
+            if let (Some(lane), true) = (far.as_deref_mut(), !far_outs.is_empty()) {
                 lane.join(&cx.ex.compute)?;
                 if check {
-                    // PC_REMOTE_CHECK: the remote half again here from its saved inputs, against what came back
-                    let got = self.a[mid..hi].iter().map(|x| Ok((x.meta, download_one(cx, x)?))).collect::<pc_gpu::Result<Vec<_>>>()?;
-                    for (x, (m_in, data)) in self.a[mid..hi].iter_mut().zip(&stash) {
+                    // PC_REMOTE_CHECK: the remote parts again here from their saved inputs, against what came back (the
+                    // whole run when they are its last outputs, as one device refreshes them; else one range each)
+                    let got = far_outs.iter().map(|&i| Ok((self.a[i].meta, download_one(cx, &self.a[i])?))).collect::<pc_gpu::Result<Vec<_>>>()?;
+                    for (&i, (m_in, data)) in far_outs.iter().zip(&stash) {
+                        let x = &mut self.a[i];
                         let rows: Vec<usize> = (0..=pc_shadow::meta::top_limb(cx.ctx.shape, m_in.level)? as usize).collect();
                         for (part, d) in data.iter().enumerate() {
                             x.buf.upload_rows(&cx.ex.compute, 0, part, &rows, d)?;
                         }
                         x.meta = *m_in;
                     }
-                    sinc_boot_scaled(cx, route, &st, &mut self.a[mid..hi], nf_split, factor)?;
-                    let want = self.a[mid..hi].iter().map(|x| Ok((x.meta, download_one(cx, x)?))).collect::<pc_gpu::Result<Vec<_>>>()?;
+                    for r in far_outs.chunk_by(|a, b| a + 1 == *b) {
+                        sinc_boot_scaled(cx, route, &st, &mut self.a[r[0]..r[0] + r.len()], nf_split, factor)?;
+                    }
+                    let want = far_outs.iter().map(|&i| Ok((self.a[i].meta, download_one(cx, &self.a[i])?))).collect::<pc_gpu::Result<Vec<_>>>()?;
                     if got != want {
-                        return Err(pc_gpu::Error::Shape { what: "ccmm service", msg: format!("remote check: SinCBoot outputs {mid}..{hi} refreshed remotely differ from the same outputs refreshed here") });
+                        return Err(pc_gpu::Error::Shape { what: "ccmm service", msg: format!("remote check: SinCBoot outputs {far_outs:?} refreshed remotely differ from the same outputs refreshed here") });
                     }
                     pc_program::replay::REMOTE_CCMM_CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -460,6 +475,38 @@ impl CcmmRt {
         self.calls += 1;
         Ok(n_out)
     }
+}
+
+/// The device that refreshes each of a run's `n` CCMM outputs on `devs` devices (0 = the session's): as even a deal as
+/// the device's batch limit allows. Two devices: the last half on the second. More: a split product (PC_CCMM_SPLIT)
+/// leaves the last half of the outputs on the first helper, so this device and that one each keep the front of their
+/// half and the others take what is left of both.
+pub(crate) fn output_devices(n: usize, devs: usize) -> Vec<u8> {
+    let mut of = vec![0u8; n];
+    if devs < 2 || n < 2 {
+        return of;
+    }
+    if devs == 2 {
+        of[n - (n / 2).min(GRID_INPUTS)..].fill(1);
+        return of;
+    }
+    let quota: Vec<usize> = pc_gpu::matmul::pcmm::even_parts(n, devs);
+    let h = n - n / 2;
+    let q1 = quota[1].min(GRID_INPUTS).min(n - h);
+    of[h..h + q1].fill(1);
+    // (what the others' batch limit leaves over stays here)
+    let mut left = (quota[0]..h).chain(h + q1..n);
+    for (d, &q) in quota.iter().enumerate().skip(2) {
+        for i in left.by_ref().take(q.min(GRID_INPUTS)) {
+            of[i] = d as u8;
+        }
+    }
+    // an output no helper took, behind this device's range: the front of the run is this device's, so swap it there
+    while let Some(i) = (0..n).rev().find(|&i| of[i] == 0).filter(|&i| of[..i].iter().any(|&d| d != 0)) {
+        let j = of.iter().position(|&d| d != 0).unwrap_or(0);
+        of.swap(i, j);
+    }
+    of
 }
 
 /// `ccmm::sinc_boot` with the StC stage-0 transform scaled by `factor` (its plaintexts: exact, no extra level).
@@ -553,17 +600,17 @@ impl<'r> FinishExec<'static, W, M> for FinishSvc<'r> {
         })
     }
 
-    fn owned(&self, f: &FinishStep) -> Vec<u32> {
+    fn owned(&self, f: &FinishStep) -> Vec<(u32, u8)> {
         if crate::tfhe::Desc::parse(&f.desc).is_some() {
             return vec![];
         }
         if let Some(d) = CcmmDesc::parse(&f.desc) {
-            // the last half of the outputs' run (one run: the operands at one metadata), as `CcmmRt::run` splits it
+            // the remote parts of the outputs' run (one run: the operands at one metadata), as `CcmmRt::run` deals it
             let n = d.n_out.min(f.outs.len());
             if !crate::pcmm::remote_finish_ccmm() || n < 2 {
                 return vec![];
             }
-            return f.outs[n - (n / 2).min(GRID_INPUTS)..n].to_vec();
+            return f.outs.iter().copied().zip(output_devices(n, crate::remote::devices())).filter(|o| o.1 > 0).collect();
         }
         self.pcmm.as_deref().map_or_else(Vec::new, |rt| crate::pcmm::owned_far(rt, f))
     }
@@ -572,6 +619,29 @@ impl<'r> FinishExec<'static, W, M> for FinishSvc<'r> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two devices: the last half remote. More: even, this device's outputs first, the first helper's among the last
+    /// half (where a split product leaves them) in one range.
+    #[test]
+    fn outputs_dealt() {
+        assert_eq!(output_devices(5, 2), [0, 0, 0, 1, 1]);
+        assert_eq!(output_devices(8, 4), [0, 0, 2, 2, 1, 1, 3, 3]);
+        assert_eq!(output_devices(4, 4), [0, 2, 1, 3]);
+        assert_eq!(output_devices(2, 4), [0, 1]);
+        for n in 0..=16 {
+            for devs in 1..=8 {
+                let of = output_devices(n, devs);
+                let here = of.iter().filter(|&&d| d == 0).count();
+                assert!(of[..here].iter().all(|&d| d == 0), "{n} {devs} {of:?}");
+                let one: Vec<usize> = (0..n).filter(|&i| of[i] == 1).collect();
+                assert!(one.windows(2).all(|w| w[0] + 1 == w[1]) && (devs < 3 || one.first().is_none_or(|&i| i >= n - n / 2)), "{n} {devs} {of:?}");
+                if devs > 2 && n <= 8 {
+                    let c: Vec<usize> = (0..devs).map(|d| of.iter().filter(|&&x| x as usize == d).count()).collect();
+                    assert!(c.iter().max().unwrap() - c.iter().min().unwrap() <= 1, "{n} {devs} {of:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn desc() {

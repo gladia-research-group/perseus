@@ -302,6 +302,15 @@ pub trait GroupOffload<'a, W: DevWord, M: DevStrategy<W>> {
     fn check(&self) -> bool {
         false
     }
+    /// The devices this linear runs on, this one included (the offload side may be several).
+    fn devices(&self) -> usize {
+        2
+    }
+    /// Joint, with several helpers: every input at the split (`xs`, all back here, this device ordered after them)
+    /// sent to the helpers that did not stage it. Nothing with one helper (its own half is kept there).
+    fn joint_exchange(&mut self, _here: &Stream<Compute>, _xs: &[Ct<'a, W>]) -> Result<()> {
+        Ok(())
+    }
     /// How many of `total` finish groups (the last ones) go to the other device: by default the last half.
     fn far(&self, total: usize) -> usize {
         total / 2
@@ -1159,6 +1168,55 @@ pub fn finish_groups(drops: &[u32], batch: usize, batch_drops: bool) -> Result<V
     Ok(out)
 }
 
+/// `n` items over `parts` devices as evenly as they go, the larger shares first (two devices: ceil(n / 2), floor(n / 2)).
+pub fn even_parts(n: usize, parts: usize) -> Vec<usize> {
+    let d = parts.max(1);
+    (0..d).map(|i| n / d + usize::from(i < n % d)).collect()
+}
+
+/// `finish_groups_split` over `devices` devices: every drop class's outputs dealt evenly, a class's remainder to the
+/// devices with the fewest outputs so far, each device's share chunked into groups of `batch`. Returns the groups
+/// (this device's first, then each helper's) and how many groups each helper has (one helper: `finish_groups_split`).
+pub fn finish_groups_parts(drops: &[u32], batch: usize, batch_drops: bool, devices: usize) -> Result<(Vec<Vec<usize>>, Vec<usize>)> {
+    if devices <= 2 {
+        let (g, n) = finish_groups_split(drops, batch, batch_drops)?;
+        return Ok((g, vec![n]));
+    }
+    let whole = finish_groups(drops, batch, batch_drops)?;
+    let b = batch.max(1);
+    let uniform = drops.windows(2).all(|w| w[0] == w[1]);
+    if !(uniform || (b > 1 && batch_drops)) {
+        // one output per group, in order
+        let p = even_parts(whole.len(), devices);
+        return Ok((whole, p[1..].to_vec()));
+    }
+    let mut classes: Vec<(u32, Vec<usize>)> = Vec::new();
+    for (m, &d) in drops.iter().enumerate() {
+        match classes.iter_mut().find(|c| c.0 == d) {
+            Some(c) => c.1.push(m),
+            None => classes.push((d, vec![m])),
+        }
+    }
+    let mut per: Vec<Vec<Vec<usize>>> = vec![Vec::new(); devices];
+    let mut load = vec![0usize; devices];
+    for (_, ms) in &classes {
+        let mut take = vec![ms.len() / devices; devices];
+        let mut order: Vec<usize> = (0..devices).collect();
+        order.sort_by_key(|&d| (load[d], d));
+        for &d in &order[..ms.len() % devices] {
+            take[d] += 1;
+        }
+        let mut at = 0;
+        for d in 0..devices {
+            per[d].extend(ms[at..at + take[d]].chunks(b).map(|c| c.to_vec()));
+            load[d] += take[d];
+            at += take[d];
+        }
+    }
+    let far = per[1..].iter().map(Vec::len).collect();
+    Ok((per.into_iter().flatten().collect(), far))
+}
+
 /// `finish_groups` for a finish split across two devices: each drop class's outputs halved (the first ceil half here,
 /// the rest on the other device), each half chunked into groups of `batch`, every group of this device before every
 /// group of the other. Returns the groups and how many of them (the last ones) go to the other device. Halving every
@@ -1585,8 +1643,8 @@ pub fn linear_joint<'r, 'a, 'lt, W: DevWord, M: DevStrategy<W>>(
     // inputs: the other device stages the last half (kept there, copied back), this one the first, then the first half
     // goes over: both hold every input at the split
     let n_in = ins.len();
-    let s_far = n_in / 2;
-    let s_here = n_in - s_far;
+    let s_here = even_parts(n_in, off.devices())[0];
+    let s_far = n_in - s_here;
     let check = off.check();
     let stash_far_in: Option<Vec<(CtMeta, Vec<[Vec<W>; 2]>)>> = if check && s_far > 0 {
         Some(ins[s_here..].iter().map(|x| download_members(cx, x).map(|d| (x.meta, d))).collect::<Result<_>>()?)
@@ -1605,6 +1663,7 @@ pub fn linear_joint<'r, 'a, 'lt, W: DevWord, M: DevStrategy<W>>(
     // other device's reads of these inputs are covered by the join after the far finishes.
     if s_far > 0 {
         off.join(&cx.ex.compute)?;
+        off.joint_exchange(&cx.ex.compute, ins)?;
     }
     let nf_out = ins[0].meta.nf / lin.w_scale;
     // the far outputs on the other device (product, finishes) while this one does its own
@@ -1715,6 +1774,35 @@ impl PcmmCalib {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parts_over_devices() {
+        assert_eq!(even_parts(7, 2), [4, 3]);
+        assert_eq!(even_parts(7, 4), [2, 2, 2, 1]);
+        assert_eq!(even_parts(2, 4), [1, 1, 0, 0]);
+        // every output in exactly one group, a class never mixed into another's, shares within one output of even
+        for (drops, batch) in [(vec![3; 16], 4), (vec![3; 5], 2), ([vec![3; 6], vec![5; 9], vec![0; 2]].concat(), 2), (vec![1, 2, 3], 1)] {
+            for devices in 2..=5 {
+                let (g, far) = finish_groups_parts(&drops, batch, true, devices).unwrap();
+                assert_eq!(far.len(), devices - 1);
+                let mut all: Vec<usize> = g.iter().flatten().copied().collect();
+                all.sort_unstable();
+                assert_eq!(all, (0..drops.len()).collect::<Vec<_>>());
+                assert!(g.iter().all(|m| m.len() <= batch && m.iter().all(|&x| drops[x] == drops[m[0]])));
+                if devices == 2 {
+                    assert_eq!((g, far[0]), finish_groups_split(&drops, batch, true).unwrap());
+                } else {
+                    let mut at = g.len() - far.iter().sum::<usize>();
+                    let mut n = vec![g[..at].iter().map(Vec::len).sum::<usize>()];
+                    for &f in &far {
+                        n.push(g[at..at + f].iter().map(Vec::len).sum());
+                        at += f;
+                    }
+                    assert!(n.iter().max().unwrap() - n.iter().min().unwrap() <= 1, "{drops:?} {devices}: {n:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn groups() {

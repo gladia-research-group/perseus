@@ -14,6 +14,9 @@ pub mod program;
 pub mod bind;
 #[cfg(feature = "gpu")]
 pub mod kv;
+pub mod lanes;
+#[cfg(feature = "gpu")]
+pub mod fleet;
 #[cfg(feature = "gpu")]
 pub mod replay;
 #[cfg(feature = "gpu")]

@@ -340,7 +340,8 @@ class CapFhe(FakeFhe):
 
     def inner_bootstrap(self, ct):
         """Refresh in place on the auto-routed slot count; returns the route's args for the graph."""
-        s = self.auto_route(ct)
+        # a deliberate refresh under a raise variant (PF_SM_R_RAISE, SM_NUM_RAISE, CapFhe.raise_drop) is a dense one
+        s = 0 if int(getattr(self, "raise_drop", 0) or 0) else self.auto_route(ct)
         if s and self._sparse_exact and not CapCt.novec:       # a sparse route returns the s-periodic projection
             x = np.asarray(ct.vec).reshape(-1, s)
             # an input s-periodic to rounding (1e-9 of its largest value) is kept bit for bit
@@ -411,6 +412,16 @@ class CapFhe(FakeFhe):
         a.meta = self.shadow.drop_to_level(a.meta, int(level)).out
         out = self.new_var(a)
         self.record("level_reduce", [nin], out, [lin], a, args={"target": int(level)})
+
+    def level_to(self, a, level):
+        """drop_to_level onto `level`'s own scale (one level of the way pays for it)."""
+        if a.level >= int(level):
+            return
+        lin, nin = a.level, self.var(a)
+        a.meta = self.shadow.level_to(a.meta, int(level)).out
+        out = f"{nin}_lv"                  # takes no count: the names a plan holds stay
+        a.name, a.gen = out, self.gen
+        self.record("level_reduce", [nin], out, [lin], a, args={"target": int(level), "own_scale": True})
 
     def record_external_bootstrap(self, a, inputs, input_levels, landing=None, desc=None):
         """A refresh computed outside the recorded primitives (the PCMM / CCMM finishes): `desc` names it. It lands

@@ -210,7 +210,10 @@ pub(crate) struct PlanSpec {
     /// device weight frames (>= 2)
     pub stream_frames: usize,
     /// pinned KV units: (units, live rows per unit, device pages); None = KV through the registers
-    pub kv: Option<(usize, usize, usize)>,
+    pub kv: Option<(Vec<usize>, Vec<usize>)>,
+    /// PC_KV_HOMES: per KV unit, (the helper that keeps it, 0 = this device; its live rows): a unit a helper keeps has a
+    /// one-row page here (both, under PC_REPLICA_CHECK) and its page in that helper's replica lane. Empty: none.
+    pub kv_home: Vec<(u8, usize)>,
 }
 
 /// The streamed linears: row counts (bind's frame layout) and, once `Session.stream_weights` uploaded them, their
@@ -268,6 +271,8 @@ pub(crate) struct Planned {
     pub side: Option<SideLane<'static, W>>,
     /// the remote refresh device (`PC_REMOTE_DEVICE`): the second half of every refresh batch runs there
     pub remote: Option<crate::remote::RemoteDev>,
+    /// the helper devices after the first (`fleet::Fleet`)
+    pub helpers: Vec<crate::remote::RemoteDev>,
     /// streamed weights: the device expander, the weight frames, the pinned rows, the blocks' run order
     pub coeff: Option<pc_gpu::encode_dev::CoeffRowsDevice<'static, W>>,
     pub ring: Option<pc_program::residency::StreamRing<'static, 'static>>,
@@ -277,6 +282,8 @@ pub(crate) struct Planned {
     /// frame layouts by id; the ids in run order (`Session.stream_order`)
     pub tag_layouts: Vec<pc_program::bind::StreamLayout>,
     pub stream_order: Vec<usize>,
+    /// per (frame id, device): the frame rows that device's sums have read so far (`Replayer::stream_rows`)
+    pub stream_need: std::collections::HashMap<(usize, usize), pc_program::residency::Rows>,
     /// pinned KV units
     pub kv: Option<pc_program::kv::PinnedKv<'static, 'static, W>>,
     /// events of the ring / KV uploads: after them (they borrow it)
@@ -779,6 +786,59 @@ fn stream_needs(ps: &PlanSpec) -> PyResult<(usize, usize)> {
         return Err(crate::ConfigError::new_err(format!("Session(stream_frames={}): >= 2 weight frames", ps.stream_frames)));
     }
     Ok((rows, frame))
+}
+
+/// PC_STREAM_HELD: the streamed weight rows this device and each helper have room to keep (None: weight frames).
+fn held_rows(ps: &PlanSpec) -> PyResult<Option<(usize, usize)>> {
+    let devs = crate::remote::devices();
+    if pc_program::replica::held_share(devs).is_none() {
+        return Ok(None);
+    }
+    let reg = StreamReg { rows: ps.streams.clone(), pinned: HashMap::new() };
+    let mut seen: Vec<pc_program::bind::StreamLayout> = vec![];
+    let mut blocks: Vec<(u32, bool)> = vec![];
+    for p in &ps.programs {
+        let l = pc_program::bind::stream_layout(p, &reg).map_err(PyValueError::new_err)?;
+        if l.total > 0 && !seen.contains(&l) {
+            blocks.push((l.total, pc_program::replica::mostly_sums(p)));
+            seen.push(l);
+        }
+    }
+    if pc_program::replica::held_block() {
+        // every row the sums read once, whichever blocks read it: on its block's devices alike, else on every device
+        let mut read: std::collections::BTreeMap<&str, std::collections::BTreeSet<u32>> = Default::default();
+        for (p, pts) in ps.programs.iter().flat_map(|p| p.ops.iter().flat_map(|o| o.members()).filter_map(move |m| match &m.kind {
+            pc_program::program::Kind::CoeffSum { pts, .. } => Some((p, pts)),
+            _ => None,
+        })) {
+            let name = |&id: &u32| p.pt_refs.get(id as usize).map(|r| r.name.as_str());
+            for (lin, r) in pts.iter().filter_map(name).filter_map(pc_program::bind::split_stream) {
+                read.entry(lin).or_default().insert(r);
+            }
+        }
+        let mut blocks: std::collections::BTreeMap<(&str, u8, u8), usize> = Default::default();
+        let mut all = 0usize;
+        for (lin, rows) in &read {
+            match pc_program::replica::block_home(lin, devs) {
+                Some((first, n)) => *blocks.entry((lin.split('.').next().unwrap_or(lin), first, n)).or_default() += rows.len(),
+                None => all += rows.len(),
+            }
+        }
+        let mut held = vec![all; devs.max(1)];
+        for ((_, first, n), rows) in blocks {
+            let part = if n == 1 { rows } else { rows.div_ceil(n as usize) + pc_program::replica::HELD_SPARE as usize + 32 };
+            held[first as usize..(first + n) as usize].iter_mut().for_each(|x| *x += part);
+        }
+        return Ok(Some((held[0], held[1..].iter().copied().max().unwrap_or(0))));
+    }
+    pc_program::replica::pool_rooms(&blocks, devs);
+    let (mut here, mut there) = (0usize, 0usize);
+    for (rows, _) in blocks {
+        let room = pc_program::replica::held_room(rows, devs);
+        here += room[0] as usize;
+        there += room[1] as usize;
+    }
+    Ok(Some((here, if devs > 1 { there } else { 0 })))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -1410,10 +1470,9 @@ fn setup(cfg: &pc_config::Config, ks: &PyKeySource, origin: &Origin, sizes: Size
         let (coeff_rows, frame_rows) = stream_needs(ps)?;
         if coeff_rows > 0 {
             mp.reserve("encode.coeff", pc_gpu::encode_dev::CoeffRowsDevice::<W>::bytes(&lay, coeff_rows));
-            mp.reserve("stream", pc_program::residency::StreamRing::bytes(n, &pc_program::residency::StreamRingCfg { frames: ps.stream_frames, frame_rows }));
         }
-        if let Some((_, _, pages)) = ps.kv {
-            mp.reserve("kv", pc_program::kv::PinnedKv::<W>::bytes(&lay, pages));
+        if let Some((rows, pages)) = &ps.kv {
+            mp.reserve("kv", pc_program::kv::PinnedKv::<W>::bytes(&lay, rows, pages));
         }
         // the side lane: a second executor's workspaces and op layer
         let side_bytes = mp.ks_work + mp.bconv_work + mp.scratch + KsWork::<W>::regen_bytes(&lay, chain.dnum());
@@ -1423,6 +1482,25 @@ fn setup(cfg: &pc_config::Config, ks: &PyKeySource, origin: &Origin, sizes: Size
             cp.reserve(mp, chain.q.len(), n)?;
         }
         mp.reserve("slack", 256 << 20);
+        // the weights last: kept (PC_STREAM_HELD), they can take what the rest leaves
+        if coeff_rows > 0 {
+            if pc_program::replica::held_auto() {
+                pc_program::replica::set_auto_share(1.0);
+                // 1 GB stays for what the driver takes beside the arena (graphs, events)
+                let free = device.mem_info().map_err(|x| e(x.into()))?.0.saturating_sub(mp.total() + (1 << 30));
+                if let Some((rows, _)) = held_rows(ps)? {
+                    // the share is of every block's rows, each block's rounded up to 32
+                    let even = 1.0 / crate::remote::devices() as f64;
+                    let all = pc_gpu::encode_dev::HeldRows::bytes(n, rows) as f64 / even;
+                    let round = pc_gpu::encode_dev::HeldRows::bytes(n, 32 * ps.programs.len());
+                    pc_program::replica::set_auto_share((free.saturating_sub(round) as f64 / all).min(even));
+                }
+            }
+            mp.reserve("stream", match held_rows(ps)? {
+                Some((rows, _)) => pc_gpu::encode_dev::HeldRows::bytes(n, rows),
+                None => pc_program::residency::StreamRing::bytes(n, &pc_program::residency::StreamRingCfg { frames: ps.stream_frames, frame_rows }),
+            });
+        }
     }
     let mem_report = mplan.report();
     let arena = Box::new(mplan.allocate(&device).map_err(e)?);
@@ -1553,7 +1631,7 @@ fn setup(cfg: &pc_config::Config, ks: &PyKeySource, origin: &Origin, sizes: Size
             let shadows: Vec<Shadow> = ps.shadows.iter().map(|c| Shadow::new(c.clone(), Some(tables.clone()))).collect();
             let sh0 = shadows.first().cloned().ok_or_else(|| PyValueError::new_err("Session(programs=[]): no program"))?;
             let rplans = crate::routes::RoutePlans { splan: &splan, dplan: &dplan, sb_cfgs: &sb_cfgs, cplans: &cplans };
-            let crate::routes::RouteSet { dense, plain, sparse, classic } = crate::routes::build(a, &device, &ex.compute, &ctx, &keys, stage, &rplans)?;
+            let crate::routes::RouteSet { dense, plain, sparse, classic, .. } = crate::routes::build(a, &device, &ex.compute, &ctx, &keys, stage, &rplans)?;
             let mut spru_secret = None;
             let spru = match &spru_cfg {
                 Some(c) => {
@@ -1585,7 +1663,7 @@ fn setup(cfg: &pc_config::Config, ks: &PyKeySource, origin: &Origin, sizes: Size
             }
             let _ = &needs;
             // the PCMM keys are made here, from the host secret (the driver drops it after setup)
-            let mut remote_pcmm: Option<crate::pcmm::RemotePcmmSpec> = None;
+            let mut remote_pcmm: Vec<Option<crate::pcmm::RemotePcmmSpec>> = vec![];
             let pc = match pcmm {
                 Some(pp) => {
                     if dense.is_none() {
@@ -1600,7 +1678,7 @@ fn setup(cfg: &pc_config::Config, ks: &PyKeySource, origin: &Origin, sizes: Size
                         }
                     };
                     // PC_JOINT_LINEAR: the remote device's share (its engine is built with the remote device below)
-                    remote_pcmm = pp.remote_spec(&pk);
+                    remote_pcmm = (0..crate::remote::helpers()?.len()).map(|h| pp.remote_spec(&pk, h)).collect();
                     Some(crate::pcmm::PcmmRt::build(pp, a, &device, &ex.compute, &ctx, pk, tp.elapsed().as_secs_f64())?)
                 }
                 None => None,
@@ -1650,18 +1728,24 @@ fn setup(cfg: &pc_config::Config, ks: &PyKeySource, origin: &Origin, sizes: Size
             };
             let replayer = Replayer::new(ReplayCfg { use_graphs: ps.use_graphs, check_meta: ps.check_meta, graphs_per_block: 2 });
             let (coeff_rows, frame_rows) = stream_needs(&ps)?;
-            let stream_events = Box::new(EventPool::new(&device, ps.stream_frames + ps.kv.map_or(0, |k| k.2) + 16).map_err(|x| e(x.into()))?);
+            let held = held_rows(&ps)?;
+            let stream_events = Box::new(EventPool::new(&device, ps.stream_frames + ps.kv.as_ref().map_or(0, |k| k.1.iter().max().map_or(0, |m| m + 1)) + 16).map_err(|x| e(x.into()))?);
             // SAFETY: boxed and declared after `ring` / `kv` in Planned, so it outlives their borrows
             let sev: &'static EventPool = unsafe { &*(stream_events.as_ref() as *const EventPool) };
             let (coeff, ring) = if coeff_rows > 0 {
-                let c = pc_gpu::encode_dev::CoeffRowsDevice::new(a, &ex.compute, lay, coeff_rows).map_err(e)?;
+                let mut c = pc_gpu::encode_dev::CoeffRowsDevice::new(a, &ex.compute, lay, coeff_rows).map_err(e)?;
+                if let Some((rows, _)) = held {
+                    c.held = Some(pc_gpu::encode_dev::HeldRows::new(a, n, rows).map_err(e)?);
+                    (Some(c), None)
+                } else {
                 let r = pc_program::residency::StreamRing::new(a, &device, n, pc_program::residency::StreamRingCfg { frames: ps.stream_frames, frame_rows }, sev).map_err(|x| PyRuntimeError::new_err(x.to_string()))?;
                 (Some(c), Some(r))
+                }
             } else {
                 (None, None)
             };
-            let kv = match ps.kv {
-                Some((units, rows, pages)) => Some(pc_program::kv::PinnedKv::new(a, &device, lay, units, rows, pages, sev).map_err(|x| PyRuntimeError::new_err(x.to_string()))?),
+            let kv = match ps.kv.clone() {
+                Some((rows, pages)) => Some(pc_program::kv::PinnedKv::new(a, &device, lay, rows, pages, sev).map_err(|x| PyRuntimeError::new_err(x.to_string()))?),
                 None => None,
             };
             let streams = StreamReg { rows: ps.streams.clone(), pinned: HashMap::new() };
@@ -1677,15 +1761,34 @@ fn setup(cfg: &pc_config::Config, ks: &PyKeySource, origin: &Origin, sizes: Size
                 Some(SideLane { ex: sx, ops: sops, ev, fork, join })
             };
             // PC_REMOTE_DEVICE: a second device for the refresh batches (its own copy of the keys and the routes)
+            let mut remote_pcmm = remote_pcmm.into_iter();
+            // device d (1: the remote, 2..: the helpers in order) keeps the KV units homed there (PC_KV_HOMES)
+            let rspec = |d: u8| (pc_program::lanes::mode() > 0).then(|| crate::remote::ReplicaSpec { n_slab: slab.slots.len(), held_words: held_words(&ps, &lay, chain.dnum(), k_max), group_bytes, pt_span: pc_program::replica::pt_mirror().then(|| pts.span()), stream: (coeff_rows > 0 && pc_program::replica::sums()).then_some((coeff_rows, frame_rows, ps.stream_frames, held.map_or(0, |h| h.1))), kv: ps.kv_home.iter().enumerate().filter(|(_, h)| h.0 == d).map(|(u, h)| (u, h.1)).collect() });
             let remote = match crate::remote::requested()? {
                 Some(ord) => {
                     let rplans = crate::routes::RoutePlans { splan: &splan, dplan: &dplan, sb_cfgs: &sb_cfgs, cplans: &cplans };
-                    let rspec = (pc_program::replica::mode() > 0).then(|| crate::remote::ReplicaSpec { n_slab: slab.slots.len(), held_words: held_words(&ps, &lay, chain.dnum(), k_max), group_bytes, pt_span: pc_program::replica::pt_mirror().then(|| pts.span()) });
-                    Some(crate::remote::RemoteDev::build(ord, &device, &keys, &ex.compute, &chain, k_max, layout, &spec, &extra, &levels, ocfg, &rplans, side.as_ref().map_or(0, |sl| sl.ev.len()), remote_pcmm.take(), rspec, remote_ccmm.take())?)
+                    Some(crate::remote::RemoteDev::build(ord, &device, &keys, &ex.compute, &chain, k_max, layout, &spec, &extra, &levels, ocfg, &rplans, side.as_ref().map_or(0, |sl| sl.ev.len()), remote_pcmm.next().flatten(), rspec(1), remote_ccmm.take(), spru.as_ref().filter(|_| crate::remote::spru_on()))?)
                 }
                 None => None,
             };
-            Some(Planned { bounds: vec![], pcmm: pc, ccmm: cc, tfhe: tf, fbs: fb, shadows: vec![], replayer, slab, regs, work, dense, plain, sparse, classic, spru, spru_secret, spec: ps, group_bytes, stats: PlannedStats::default(), side, remote, coeff, ring, streams, stream_tag: vec![], tag_layouts: vec![], stream_order: vec![], kv, stream_events })
+            // further helpers (PC_REMOTE_DEVICE=1,2,3): keys, routes, their share of the joint linears, a replica lane
+            let mut helpers: Vec<crate::remote::RemoteDev> = vec![];
+            for (hi, &ord) in crate::remote::helpers()?.iter().enumerate().skip(1) {
+                let rplans = crate::routes::RoutePlans { splan: &splan, dplan: &dplan, sb_cfgs: &sb_cfgs, cplans: &cplans };
+                helpers.push(crate::remote::RemoteDev::build(ord, &device, &keys, &ex.compute, &chain, k_max, layout, &spec, &extra, &levels, ocfg, &rplans, side.as_ref().map_or(0, |sl| sl.ev.len()), remote_pcmm.next().flatten(), rspec(hi as u8 + 1), None, spru.as_ref().filter(|_| crate::remote::spru_on()))?);
+            }
+            // the replicas copy between helpers too
+            let all: Vec<&crate::remote::RemoteDev> = remote.iter().chain(&helpers).collect();
+            for (i, x) in all.iter().enumerate() {
+                for y in all.iter().skip(i + 1) {
+                    if x.device.ordinal() != y.device.ordinal() {
+                        let p = (x.device.enable_peer(&y.device).map_err(|z| e(z.into()))?, y.device.enable_peer(&x.device).map_err(|z| e(z.into()))?);
+                        eprintln!("[remote] devices {} and {}: peer access {}/{}", x.device.ordinal(), y.device.ordinal(), p.0, p.1);
+                    }
+                }
+            }
+            device.make_current().map_err(|x| e(x.into()))?;
+            Some(Planned { bounds: vec![], pcmm: pc, ccmm: cc, tfhe: tf, fbs: fb, shadows: vec![], replayer, slab, regs, work, dense, plain, sparse, classic, spru, spru_secret, spec: ps, group_bytes, stats: PlannedStats::default(), side, remote, helpers, coeff, ring, streams, stream_tag: vec![], tag_layouts: vec![], stream_order: vec![], stream_need: Default::default(), kv, stream_events })
         }
     };
     ex.compute.sync().map_err(|x| e(x.into()))?;
@@ -1746,7 +1849,7 @@ pub(crate) struct Args {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn args(config: &PyConfig, keys: &PyKeySource, size: Option<HashMap<String, usize>>, pool: usize, pt_slots: usize, encode_threads: usize, programs: Option<Vec<PyRef<'_, crate::program::PyProgram>>>, regs: usize, pt_rows: usize, dyn_rot: Vec<i64>, stc_cache: usize, pcmm: Option<Vec<crate::pcmm::LinSpec>>, pcmm_cf: u32, check_meta: bool, ccmm: bool, streams: Option<BTreeMap<String, usize>>, stream_frames: usize, kv: Option<(usize, usize, usize)>, reg_levels: Vec<u32>, pt_levels: Vec<u32>, tfhe: Option<usize>) -> PyResult<Args> {
+fn args(config: &PyConfig, keys: &PyKeySource, size: Option<HashMap<String, usize>>, pool: usize, pt_slots: usize, encode_threads: usize, programs: Option<Vec<PyRef<'_, crate::program::PyProgram>>>, regs: usize, pt_rows: usize, dyn_rot: Vec<i64>, stc_cache: usize, pcmm: Option<Vec<crate::pcmm::LinSpec>>, pcmm_cf: u32, check_meta: bool, ccmm: bool, streams: Option<BTreeMap<String, usize>>, stream_frames: usize, kv: Option<(Vec<usize>, Vec<usize>)>, reg_levels: Vec<u32>, pt_levels: Vec<u32>, tfhe: Option<usize>, kv_home: Vec<u8>) -> PyResult<Args> {
     let s = size.unwrap_or_default();
     let g = |k: &str, d: usize| s.get(k).copied().unwrap_or(d);
     let geometry = Geometry {
@@ -1781,7 +1884,20 @@ fn args(config: &PyConfig, keys: &PyKeySource, size: Option<HashMap<String, usiz
                 check_meta,
                 streams: streams.unwrap_or_default(),
                 stream_frames,
-                kv,
+                kv_home: match &kv {
+                    Some((rows, _)) if kv_home.iter().any(|&h| h > 0) => {
+                        if kv_home.len() != rows.len() {
+                            return Err(PyValueError::new_err(format!("Session(kv_home=...): {} homes for {} KV units", kv_home.len(), rows.len())));
+                        }
+                        kv_home.iter().zip(rows).map(|(&h, &r)| (h, r)).collect()
+                    }
+                    _ => vec![],
+                },
+                // a unit a helper keeps: one row here (the check reruns the helpers' steps here: the whole state)
+                kv: kv.map(|(rows, pages)| {
+                    let mirror = pc_program::replay::replica_check();
+                    (rows.iter().enumerate().map(|(u, &r)| if !mirror && kv_home.get(u).is_some_and(|&h| h > 0) { 1 } else { r }).collect(), pages)
+                }),
             })
         }
     };
@@ -1845,12 +1961,12 @@ impl PySession {
     ///
     /// Streamed weights: `streams` {linear: rows} declares the linears the programs' `CoeffSum`s read
     /// (float32 coefficient rows, uploaded with `stream_weights`); `stream_frames` device weight frames rotate over
-    /// the blocks in `stream_order`. `kv` (units, rows, device pages): the K/V states in pinned host pages
-    /// (`Program.run(kv_in=, kv_out=)`), `pages` device pages (unit u in page u % pages).
-    #[pyo3(signature = (config, keys, size=None, pool=256, pt_slots=256, encode_threads=4, debug_refresh=false, programs=None, regs=0, pt_rows=0, dyn_rot=Vec::new(), stc_cache=8, pcmm=None, pcmm_cf=6, check_meta=false, ccmm=false, streams=None, stream_frames=2, kv=None, reg_levels=Vec::new(), pt_levels=Vec::new(), tfhe=None))]
+    /// the blocks in `stream_order`. `kv` (rows per unit, device page per unit): the K/V states in pinned host pages
+    /// (`Program.run(kv_in=, kv_out=)`), several sharing a device page.
+    #[pyo3(signature = (config, keys, size=None, pool=256, pt_slots=256, encode_threads=4, debug_refresh=false, programs=None, regs=0, pt_rows=0, dyn_rot=Vec::new(), stc_cache=8, pcmm=None, pcmm_cf=6, check_meta=false, ccmm=false, streams=None, stream_frames=2, kv=None, reg_levels=Vec::new(), pt_levels=Vec::new(), tfhe=None, kv_home=Vec::new()))]
     #[allow(clippy::too_many_arguments)]
-    fn new(py: Python<'_>, config: &PyConfig, keys: &PyKeySource, size: Option<HashMap<String, usize>>, pool: usize, pt_slots: usize, encode_threads: usize, debug_refresh: bool, programs: Option<Vec<PyRef<'_, crate::program::PyProgram>>>, regs: usize, pt_rows: usize, dyn_rot: Vec<i64>, stc_cache: usize, pcmm: Option<Vec<crate::pcmm::LinSpec>>, pcmm_cf: u32, check_meta: bool, ccmm: bool, streams: Option<BTreeMap<String, usize>>, stream_frames: usize, kv: Option<(usize, usize, usize)>, reg_levels: Vec<u32>, pt_levels: Vec<u32>, tfhe: Option<usize>) -> PyResult<Self> {
-        let x = args(config, keys, size, pool, pt_slots, encode_threads, programs, regs, pt_rows, dyn_rot, stc_cache, pcmm, pcmm_cf, check_meta, ccmm, streams, stream_frames, kv, reg_levels, pt_levels, tfhe)?;
+    fn new(py: Python<'_>, config: &PyConfig, keys: &PyKeySource, size: Option<HashMap<String, usize>>, pool: usize, pt_slots: usize, encode_threads: usize, debug_refresh: bool, programs: Option<Vec<PyRef<'_, crate::program::PyProgram>>>, regs: usize, pt_rows: usize, dyn_rot: Vec<i64>, stc_cache: usize, pcmm: Option<Vec<crate::pcmm::LinSpec>>, pcmm_cf: u32, check_meta: bool, ccmm: bool, streams: Option<BTreeMap<String, usize>>, stream_frames: usize, kv: Option<(Vec<usize>, Vec<usize>)>, reg_levels: Vec<u32>, pt_levels: Vec<u32>, tfhe: Option<usize>, kv_home: Vec<u8>) -> PyResult<Self> {
+        let x = args(config, keys, size, pool, pt_slots, encode_threads, programs, regs, pt_rows, dyn_rot, stc_cache, pcmm, pcmm_cf, check_meta, ccmm, streams, stream_frames, kv, reg_levels, pt_levels, tfhe, kv_home)?;
         let dev = nogil(py, || setup(&x.cfg, &x.ks, &Origin::Generate, x.sizes, x.geometry, debug_refresh, x.plan, x.pp, x.cp, x.tp))?;
         Ok(PySession { dev: Rc::new(dev), fhe: None })
     }
@@ -1861,10 +1977,10 @@ impl PySession {
     /// decryption raises. The bundle must answer this session's `key_manifest` (same keys, chain, plan contract).
     /// `debug_secret` (tests only): the client's secret, making a debug session that can also decrypt.
     #[staticmethod]
-    #[pyo3(signature = (config, keys, bundle, size=None, pool=256, pt_slots=256, encode_threads=4, debug_refresh=false, programs=None, regs=0, pt_rows=0, dyn_rot=Vec::new(), stc_cache=8, pcmm=None, pcmm_cf=6, check_meta=false, ccmm=false, streams=None, stream_frames=2, kv=None, reg_levels=Vec::new(), pt_levels=Vec::new(), debug_secret=None, tfhe=None))]
+    #[pyo3(signature = (config, keys, bundle, size=None, pool=256, pt_slots=256, encode_threads=4, debug_refresh=false, programs=None, regs=0, pt_rows=0, dyn_rot=Vec::new(), stc_cache=8, pcmm=None, pcmm_cf=6, check_meta=false, ccmm=false, streams=None, stream_frames=2, kv=None, reg_levels=Vec::new(), pt_levels=Vec::new(), debug_secret=None, tfhe=None, kv_home=Vec::new()))]
     #[allow(clippy::too_many_arguments)]
-    fn from_bundle(py: Python<'_>, config: &PyConfig, keys: &PyKeySource, bundle: std::path::PathBuf, size: Option<HashMap<String, usize>>, pool: usize, pt_slots: usize, encode_threads: usize, debug_refresh: bool, programs: Option<Vec<PyRef<'_, crate::program::PyProgram>>>, regs: usize, pt_rows: usize, dyn_rot: Vec<i64>, stc_cache: usize, pcmm: Option<Vec<crate::pcmm::LinSpec>>, pcmm_cf: u32, check_meta: bool, ccmm: bool, streams: Option<BTreeMap<String, usize>>, stream_frames: usize, kv: Option<(usize, usize, usize)>, reg_levels: Vec<u32>, pt_levels: Vec<u32>, debug_secret: Option<Vec<u8>>, tfhe: Option<usize>) -> PyResult<Self> {
-        let x = args(config, keys, size, pool, pt_slots, encode_threads, programs, regs, pt_rows, dyn_rot, stc_cache, pcmm, pcmm_cf, check_meta, ccmm, streams, stream_frames, kv, reg_levels, pt_levels, tfhe)?;
+    fn from_bundle(py: Python<'_>, config: &PyConfig, keys: &PyKeySource, bundle: std::path::PathBuf, size: Option<HashMap<String, usize>>, pool: usize, pt_slots: usize, encode_threads: usize, debug_refresh: bool, programs: Option<Vec<PyRef<'_, crate::program::PyProgram>>>, regs: usize, pt_rows: usize, dyn_rot: Vec<i64>, stc_cache: usize, pcmm: Option<Vec<crate::pcmm::LinSpec>>, pcmm_cf: u32, check_meta: bool, ccmm: bool, streams: Option<BTreeMap<String, usize>>, stream_frames: usize, kv: Option<(Vec<usize>, Vec<usize>)>, reg_levels: Vec<u32>, pt_levels: Vec<u32>, debug_secret: Option<Vec<u8>>, tfhe: Option<usize>, kv_home: Vec<u8>) -> PyResult<Self> {
+        let x = args(config, keys, size, pool, pt_slots, encode_threads, programs, regs, pt_rows, dyn_rot, stc_cache, pcmm, pcmm_cf, check_meta, ccmm, streams, stream_frames, kv, reg_levels, pt_levels, tfhe, kv_home)?;
         let origin = match debug_secret {
             Some(sec) => Origin::DebugBundle(bundle, sec),
             None => Origin::Bundle(bundle),
@@ -1883,10 +1999,10 @@ impl PySession {
     /// switching key (role + rows), the SPRU material, the PCMM shapes, CCMM, a public key; the chain's params hash
     /// and the plan contract. No device.
     #[staticmethod]
-    #[pyo3(signature = (config, keys, size=None, pool=256, pt_slots=256, encode_threads=4, programs=None, regs=0, pt_rows=0, dyn_rot=Vec::new(), stc_cache=8, pcmm=None, pcmm_cf=6, check_meta=false, ccmm=false, streams=None, stream_frames=2, kv=None, reg_levels=Vec::new(), pt_levels=Vec::new(), tfhe=None))]
+    #[pyo3(signature = (config, keys, size=None, pool=256, pt_slots=256, encode_threads=4, programs=None, regs=0, pt_rows=0, dyn_rot=Vec::new(), stc_cache=8, pcmm=None, pcmm_cf=6, check_meta=false, ccmm=false, streams=None, stream_frames=2, kv=None, reg_levels=Vec::new(), pt_levels=Vec::new(), tfhe=None, kv_home=Vec::new()))]
     #[allow(clippy::too_many_arguments)]
-    fn key_manifest(config: &PyConfig, keys: &PyKeySource, size: Option<HashMap<String, usize>>, pool: usize, pt_slots: usize, encode_threads: usize, programs: Option<Vec<PyRef<'_, crate::program::PyProgram>>>, regs: usize, pt_rows: usize, dyn_rot: Vec<i64>, stc_cache: usize, pcmm: Option<Vec<crate::pcmm::LinSpec>>, pcmm_cf: u32, check_meta: bool, ccmm: bool, streams: Option<BTreeMap<String, usize>>, stream_frames: usize, kv: Option<(usize, usize, usize)>, reg_levels: Vec<u32>, pt_levels: Vec<u32>, tfhe: Option<usize>) -> PyResult<String> {
-        let x = args(config, keys, size, pool, pt_slots, encode_threads, programs, regs, pt_rows, dyn_rot, stc_cache, pcmm, pcmm_cf, check_meta, ccmm, streams, stream_frames, kv, reg_levels, pt_levels, tfhe)?;
+    fn key_manifest(config: &PyConfig, keys: &PyKeySource, size: Option<HashMap<String, usize>>, pool: usize, pt_slots: usize, encode_threads: usize, programs: Option<Vec<PyRef<'_, crate::program::PyProgram>>>, regs: usize, pt_rows: usize, dyn_rot: Vec<i64>, stc_cache: usize, pcmm: Option<Vec<crate::pcmm::LinSpec>>, pcmm_cf: u32, check_meta: bool, ccmm: bool, streams: Option<BTreeMap<String, usize>>, stream_frames: usize, kv: Option<(Vec<usize>, Vec<usize>)>, reg_levels: Vec<u32>, pt_levels: Vec<u32>, tfhe: Option<usize>, kv_home: Vec<u8>) -> PyResult<String> {
+        let x = args(config, keys, size, pool, pt_slots, encode_threads, programs, regs, pt_rows, dyn_rot, stc_cache, pcmm, pcmm_cf, check_meta, ccmm, streams, stream_frames, kv, reg_levels, pt_levels, tfhe, kv_home)?;
         let chain = crate::shadow::chain_of(&x.cfg)?;
         let nd = key_needs(&x.cfg, &x.ks, &chain, &x.plan, &x.pp, &x.cp)?;
         manifest(&x.cfg, &chain, &nd, &x.pp, x.cp.is_some())?.to_json().map_err(cerr)
@@ -2043,8 +2159,8 @@ impl PySession {
         let dev = if pinned { Some(&self.dev.device) } else { None };
         nogil(py, || pc.upload(&ex.compute, name, planes, dev))?;
         // PC_JOINT_LINEAR: the remote device's planes of a joint linear's far outputs
-        if let Some(fp) = pc.joint_far_planes(name, planes)? {
-            if let Some(rd) = pl.remote.as_mut() {
+        for (h, rd) in pl.remote.iter_mut().chain(pl.helpers.iter_mut()).enumerate() {
+            if let Some(fp) = pc.joint_far_planes(name, planes, h)? {
                 rd.pcmm_upload(name, &fp)?;
             }
         }
@@ -2179,6 +2295,12 @@ impl PySession {
             d.set_item("cold", r.stats.cold)?;
             d.set_item("frames", r.cfg.frames)?;
             d.set_item("frame_rows", r.cfg.frame_rows)?;
+        } else if let Some(h) = pl.coeff.as_ref().and_then(|c| c.held.as_ref()) {
+            // PC_STREAM_HELD: the rows uploaded (once each) to this device
+            for k in ["stages", "reuses", "cold", "frames", "frame_rows"] {
+                d.set_item(k, 0)?;
+            }
+            d.set_item("bytes", h.held() * self.dev.ctx.lay.n * 4)?;
         }
         d.set_item("pinned_bytes", pl.streams.pinned.values().map(|b| b.len() * 4).sum::<usize>())?;
         if let Some(c) = pl.coeff.as_ref() {
@@ -2293,6 +2415,18 @@ impl PySession {
         let mut st = self.dev.st.borrow_mut();
         let State { planned, ex, .. } = &mut *st;
         let pl = planned.as_mut().ok_or_else(|| PyRuntimeError::new_err("not a planned session"))?;
+        // PC_KV_HOMES: a unit a helper keeps goes into its page there (and here too under PC_REPLICA_CHECK)
+        let home = pl.spec.kv_home.get(u).map_or(0, |h| h.0);
+        if home > 0 {
+            let d = home as usize;
+            let r = if d == 1 { pl.remote.as_mut() } else { pl.helpers.get_mut(d - 2) };
+            let r = r.ok_or_else(|| PyRuntimeError::new_err(format!("kv_put: unit {u} is kept on helper {d}, which the session does not have")))?;
+            ex.compute.sync().map_err(|x| PyRuntimeError::new_err(x.to_string()))?;
+            r.kv_put(u, ct.ct_ref(), &self.dev.device)?;
+            if !pc_program::replay::replica_check() {
+                return Ok(());
+            }
+        }
         let kv = pl.kv.as_mut().ok_or_else(|| PyRuntimeError::new_err("Session has no pinned KV (kv=)"))?;
         let r = (|| -> pc_program::Result<()> {
             kv.join(ex, u)?;
@@ -2405,8 +2539,8 @@ impl PySession {
     /// Freeze the arena (a later device allocation panics) and enable the op surface. Returns the session.
     fn complete_setup(slf: PyRefMut<'_, Self>) -> PyRefMut<'_, Self> {
         slf.dev.arena().freeze();
-        if let Some(r) = slf.dev.st.borrow().planned.as_ref().and_then(|p| p.remote.as_ref()) {
-            r.freeze();
+        if let Some(p) = slf.dev.st.borrow().planned.as_ref() {
+            p.remote.iter().chain(&p.helpers).for_each(|r| r.freeze());
         }
         slf.dev.frozen.set(true);
         slf

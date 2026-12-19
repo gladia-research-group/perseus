@@ -290,3 +290,53 @@ fn runtime_shadow_lands_built_sparse_b_routes() {
     let budget = pc_program::compile::sparse_level_budget(&c).unwrap();
     assert_eq!(classic.cfg.bts.landings[&128], pc_shadow::route::multi_stage_landing(budget, 2));
 }
+
+/// A refresh recorded on the dense route under a raise variant (SM_NUM_RAISE, KV_PUSH_RAISE) compiles to that variant
+/// at every built drop, the one where the sparse route lands too (FIDESLIB_BTS_RAISE_DROP=256:1) included.
+#[test]
+fn recorded_dense_raise_stays_dense() {
+    use pc_program::compile::RouteEnv;
+    use pc_shadow::route::{Landing, Route};
+    use pc_shadow::CtMeta;
+    let mut c = cfg();
+    for (k, v) in [
+        ("FIDESLIB_BTS_SPARSE_B", "1"),
+        ("FIDESLIB_BTS_SPARSE_B_MAX", "1024"),
+        ("SPARSE_BTS_SLOTS", "256,1"),
+        ("SPARSE_LEVEL_BUDGET", "3,3"),
+        ("FIDESLIB_BTS_REAL", "1"),
+        ("FIDESLIB_CTS_ALT_BUDGET", "5"),
+        ("PC_BTS_MERGE_S2D", "1"),
+        ("PC_BTS_STC_PS", "6"),
+        ("PC_BTS_EM_TABLE", "47:2"),
+        ("PC_BTS_SB_EM_TABLE", "w14"),
+        ("FIDESLIB_BTS_STC_FIRST_CF", "13"),
+        ("FIDESLIB_BTS_STC_FIRST", "2"),
+        ("FIDESLIB_BTS_STC_FIRST_ROUTES", "dense"),
+        ("FIDESLIB_BTS_RAISE_DROP", "256:1"),
+        ("FIDESLIB_BTS_RAISE_DROPS", "1,2,3,4,5"),
+        ("CHAIN_PRESET", "n32sph"),
+    ] {
+        c.set_env(k, Some(v)).unwrap();
+    }
+    let sh = pc_program::compile::runtime_shadow(&c, &PlanConfig::default(), Some(24)).unwrap();
+    let mut env = RouteEnv::from_config(&c).unwrap();
+    env.built = vec![256, 1];
+    let input = CtMeta::new(40, 1);
+    let lands = |r: &Route| sh.bootstrap(&input, r).unwrap().out.level - sh.unit();
+    let sparse = lands(&env.base(256));
+    let shipped = lands(&Route { stc_first: false, ..env.base(0) });
+    let mut shared = 0;
+    for d in 0..=5 {
+        let mut want = Route { raise_drop: d, ..env.base(0) };
+        let cap = Landing { level: lands(&want), deg: 2 };
+        if cap.level == shipped {
+            want = Route { stc_first: false, ..env.base(0) }; // the shipped order keeps its precedence where it lands
+        }
+        assert_eq!(env.route_for_landing(&sh, &input, cap, Some(0)), Some(want), "drop {d}");
+        shared += u32::from(cap.level == sparse);
+    }
+    assert_eq!(shared, 1);
+    let r = env.route_for_landing(&sh, &input, Landing { level: sparse, deg: 2 }, Some(256)).unwrap();
+    assert_eq!(r.slots, 256);
+}

@@ -113,7 +113,8 @@ const REMOTE_PASSES: usize = 3;
 /// The schedule of `b` (its current dynamic steps) for one compute + one side lane (+ the remote refresh device).
 pub fn plan<W: DevWord>(b: &Bound<'_, W>, side_ok: &dyn Fn(&Step) -> bool, live: &dyn Fn(u32) -> f64, remote: Option<&RemotePlan<'_>>) -> Sched {
     let n = b.steps.len();
-    let dynamic: &BTreeSet<u32> = &b.dynamic;
+    let none = BTreeSet::new();
+    let dynamic: &BTreeSet<u32> = if b.free_args { &none } else { &b.dynamic };
     let costs: Vec<f64> = b.steps.iter().map(|s| cost(s, &b.step_lists)).collect();
     // data dependencies (read after write through slots, in program order), earliest finish, longest tail
     let mut writer: Vec<Option<usize>> = vec![None; b.n_slots.max(1) + 1];
@@ -153,7 +154,7 @@ pub fn plan<W: DevWord>(b: &Bound<'_, W>, side_ok: &dyn Fn(&Step) -> bool, live:
         .map(|i| {
             let unit = b.unit_of.get(i).filter(|&&u| u != NONE).map(|&u| &b.units[u as usize]);
             let gathers = unit.is_some_and(|u| !matches!(u.kind, UnitKind::MultPtAdd { .. } | UnitKind::MultPtAddChain { .. } | UnitKind::Affine { .. } | UnitKind::MultIAdd { .. }));
-            gathers || dynamic.contains(&(i as u32)) || pinned(&b.steps[i], side_ok)
+            gathers || b.dynamic.contains(&(i as u32)) || pinned(&b.steps[i], side_ok)
         })
         .collect();
     let mut lane: Vec<u8> = (0..n).map(|i| if forced[i] || fin[i] + tail[i] >= total_cp - 1e-6 { 0 } else { 1 }).collect();
@@ -398,7 +399,7 @@ fn dump<W: DevWord>(dir: &str, b: &Bound<'_, W>, lane: &[u8], wait: &[[u32; 4]],
         let row = serde_json::json!({"i": i, "op": kind, "name": b.names.get(st.var as usize).cloned().unwrap_or_default(), "lvl": st.meta.level, "deg": st.meta.deg, "lane": lane[i], "r": r, "w": w,
             "wait": wait[i].iter().map(|&w| if w == NONE { -1 } else { w as i64 }).collect::<Vec<_>>(),
             "wait_out": wait_out[i].iter().map(|&w| if w == NONE { -1 } else { w as i64 }).collect::<Vec<_>>(), "cost": costs[i], "forced": forced[i], "preds": preds[i], "unit": unit,
-            "dyn": b.dynamic.contains(&(i as u32))});
+            "dyn": b.cuts(i)});
         out.push_str(&row.to_string());
         out.push('\n');
     }

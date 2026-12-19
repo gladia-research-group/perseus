@@ -49,6 +49,8 @@ def arch():
 
 def load_model(dtype="float32", device="cuda"):
     import torch
+    if os.environ.get("PERSEUS_DEVICE") == "cpu":
+        device = "cpu"
     from transformers import AutoModelForCausalLM
     m = AutoModelForCausalLM.from_pretrained(NAME, dtype=getattr(torch, dtype), attn_implementation="eager")
     return m.to(device).eval()

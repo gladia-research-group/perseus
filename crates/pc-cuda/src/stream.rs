@@ -199,6 +199,22 @@ impl Event {
         // SAFETY: live handle
         check(unsafe { ffi::cudaEventSynchronize(self.raw) }, "cudaEventSynchronize")
     }
+    /// Whether the recorded work completed, without blocking (cudaEventQuery; the not-ready status is cleared from the
+    /// last-error slot the launchers read).
+    pub fn done(&self) -> Result<bool> {
+        if self.host {
+            return Ok(true);
+        }
+        // SAFETY: live handle
+        match unsafe { ffi::cudaEventQuery(self.raw) } {
+            ffi::ERR_NOT_READY => {
+                // SAFETY: reads and clears the calling thread's last error
+                unsafe { ffi::cudaGetLastError() };
+                Ok(false)
+            }
+            e => check(e, "cudaEventQuery").map(|_| true),
+        }
+    }
     /// Milliseconds from `self` to `later` (both timing events, both recorded and completed).
     pub fn elapsed_ms(&self, later: &Event) -> Result<f32> {
         if self.host {

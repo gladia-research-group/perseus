@@ -16,7 +16,7 @@ use pc_cuda::{launch_result, Compute, Event, GraphExec, Stream};
 use pc_gpu::bts::staged::{BtsCall, Phase, StagedRef};
 use pc_gpu::bts::stc_first::{nf_key, StcFirstRoute};
 use pc_gpu::matmul::ccmm::{self as ccmm_eng, Ccmm};
-use pc_gpu::matmul::pcmm::{GroupOffload, Pcmm, PcmmLinear, PcmmShape};
+use pc_gpu::matmul::pcmm::{even_parts, GroupOffload, Pcmm, PcmmLinear, PcmmShape};
 use pc_gpu::limbs::MonomialTable;
 use pc_gpu::bts::{batch, BtsCx, BtsRoute, BtsWork, RouteKind, Staged, StcHigh};
 use pc_gpu::encode_dev::CoeffRowsDevice;
@@ -63,8 +63,8 @@ pub use pc_gpu::graph::CaptureLock;
 pub trait FinishExec<'a, W: DevWord, M: DevStrategy<W>> {
     fn finish(&mut self, cx: &mut BtsCx<'_, 'a, W, M>, f: &FinishStep, slots: &mut [Ct<'a, W>], remote: Option<&mut dyn RemoteLane<'a, W, M>>) -> Result<()>;
     /// Ownership (PC_OWN): the output slots of `f` this service refreshes on a remote device (with one) and can leave in
-    /// the replica's slots there too (`RemoteLane::own_next`); the replay copies over any it did not.
-    fn owned(&self, _f: &FinishStep) -> Vec<u32> {
+    /// the replica's slots there too (`RemoteLane::own_next`), and that device; the replay copies over any it did not.
+    fn owned(&self, _f: &FinishStep) -> Vec<(u32, u8)> {
         vec![]
     }
 }
@@ -107,6 +107,10 @@ pub struct Rt<'r, 'a, W: DevWord, M: DevStrategy<W>> {
     pub coeff: Option<&'r mut CoeffRowsDevice<'a, W>>,
     /// A second device for refresh batches (`RemoteLane`); None = one device.
     pub remote: Option<&'r mut dyn RemoteLane<'a, W, M>>,
+    /// Called between an eager block's launches with how many of its steps are issued, of how many: host copies spread
+    /// over the block (`KvStore::trickle`); and, before a group of this device where the plan has it, how much of the
+    /// link's idle time passes until the next one (`ReplicaSched::pace`).
+    pub between: Option<&'r mut dyn FnMut(&Executor<'a, W>, usize, usize, Option<f32>) -> Result<()>>,
 }
 
 /// A second device that refreshes part of a refresh batch (`UnitKind::Refresh` of K >= 2): `issue` sends the
@@ -117,6 +121,17 @@ pub struct Rt<'r, 'a, W: DevWord, M: DevStrategy<W>> {
 pub trait RemoteLane<'a, W: DevWord, M: DevStrategy<W>> {
     /// Whether the remote device holds route family `kind`.
     fn has(&self, kind: RouteKind) -> bool;
+    /// The devices a split runs on, this one included (more than 2: `fleet::Fleet`).
+    fn devices(&self) -> usize {
+        2
+    }
+    /// The next PCMM finish's far groups per helper, in group order (`finish_groups_parts`); one helper takes them all.
+    fn far_parts(&mut self, _groups: &[usize]) {}
+    /// Joint, with several helpers: `xs` (every input at the split, this device's memory) to the helpers that did not
+    /// stage them.
+    fn joint_exchange(&mut self, _here: &Stream<Compute>, _xs: &[Ct<'a, W>]) -> pc_gpu::Result<()> {
+        Ok(())
+    }
     /// Issue the remote half: `xs[c]` refreshed into `outs[c]` (this device's memory) on route `route`, ordered after
     /// everything issued on `here` so far.
     fn issue(&mut self, here: &Stream<Compute>, sh: &Shadow, kind: RouteKind, route: &pc_shadow::Route, xs: &[&Ct<'a, W>], outs: &mut [&mut Ct<'a, W>]) -> pc_gpu::Result<()>;
@@ -192,6 +207,10 @@ pub trait RemoteLane<'a, W: DevWord, M: DevStrategy<W>> {
     /// refreshes.
     fn stcf_singles(&mut self, _here: &Stream<Compute>, _sh: &Shadow, _xs: &mut [&mut Ct<'a, W>], _f: &mut StcfFn<'_, 'a, W, M>) -> pc_gpu::Result<()> {
         Err(pc_gpu::Error::Mem { knob: "remote finish", value: 0, msg: "this remote lane runs no finish refreshes".into() })
+    }
+    /// `stcf_singles` on helper `h` (0 = the first).
+    fn stcf_singles_on(&mut self, _h: usize, here: &Stream<Compute>, sh: &Shadow, xs: &mut [&mut Ct<'a, W>], f: &mut StcfFn<'_, 'a, W, M>) -> pc_gpu::Result<()> {
+        self.stcf_singles(here, sh, xs, f)
     }
     /// Split CCMM products (PC_CCMM_SPLIT): whether the remote device holds a CCMM engine of its own.
     fn ccmm_split_on(&self) -> bool {
@@ -275,7 +294,8 @@ pub trait RemoteLane<'a, W: DevWord, M: DevStrategy<W>> {
     fn lane_sync(&mut self) -> pc_gpu::Result<()> {
         Err(no_lane())
     }
-    /// The replica lane (`replica`, PC_REPLICA): whether the remote device holds this block's second binding.
+    /// The replica lanes (`replica`, PC_REPLICA; `d`: the device, 1 = the first helper): whether every remote device
+    /// holds this block's second binding.
     fn replica_on(&self) -> bool {
         false
     }
@@ -284,19 +304,23 @@ pub trait RemoteLane<'a, W: DevWord, M: DevStrategy<W>> {
         false
     }
     /// Whether the replica holds a copy of plaintext `p` of the block (the plaintext mirror, PC_REPLICA_PT).
+    /// Whether every replica runs streamed-weight sums (`StepOp::CoeffSum`: an expander and weight frames of its own).
+    fn replica_sums(&self) -> bool {
+        false
+    }
     fn replica_pt(&self, _p: u32) -> bool {
         false
     }
     /// Set the metadata of the replica's slot `s` (an owned output: this device's slot's after the step).
-    fn replica_set_meta(&mut self, _s: u32, _meta: CtMeta) -> Result<()> {
+    fn replica_set_meta(&mut self, _d: u8, _s: u32, _meta: CtMeta) -> Result<()> {
         Err(no_replica())
     }
     /// Ownership (PC_OWN): the slots the replica's plan expects the step about to run (a finish, a split refresh batch)
-    /// to leave in the replica's slots too; `own_take` after the step returns those it did.
-    fn own_begin(&mut self, _slots: &[u32]) {}
-    /// The slots expected since `own_begin` (empty: no ownership for this step).
-    fn own_wanted(&self) -> &[u32] {
-        &[]
+    /// to leave in a replica's slots too, and that device; `own_take` after the step returns those it did.
+    fn own_begin(&mut self, _slots: &[(u32, u8)]) {}
+    /// Whether slots are expected since `own_begin` (no: no ownership for this step).
+    fn own_wanted(&self) -> bool {
+        false
     }
     /// The next remote service call's outputs, in their order there: the slot each lands in here, and the power of
     /// two (exponent, 0 = none) this device multiplies them by afterwards (the replica's copies take it too).
@@ -307,38 +331,42 @@ pub trait RemoteLane<'a, W: DevWord, M: DevStrategy<W>> {
     }
     /// Fork the replica's stream from `here` (a region's start): what it issues next comes after everything issued
     /// on `here` so far.
-    fn replica_fork(&mut self, _here: &Stream<Compute>) -> Result<()> {
+    fn replica_fork(&mut self, _d: u8, _here: &Stream<Compute>) -> Result<()> {
         Err(no_replica())
     }
     /// Order `here` after everything issued on the replica's stream (a region's end).
-    fn replica_join(&mut self, _here: &Stream<Compute>) -> Result<()> {
+    fn replica_join(&mut self, _d: u8, _here: &Stream<Compute>) -> Result<()> {
         Err(no_replica())
     }
-    /// Order the replica's stream after `ev` (an event of this device).
-    fn replica_wait(&mut self, _ev: &Event) -> Result<()> {
+    /// PC_KV_VHOMES: every replica's kept states into their pages, on its stream after the block, and `here` after them
+    /// (the next block's copies into the replica's slab wait for them).
+    fn replica_keep(&mut self, _here: &Stream<Compute>) -> Result<()> {
+        Ok(())
+    }
+    /// Order the replica's stream after `ev` (an event of another device).
+    fn replica_wait(&mut self, _d: u8, _ev: &Event) -> Result<()> {
         Err(no_replica())
     }
     /// PC_TL (diagnostic): a timestamp kernel on the replica's stream writing `buf[idx]` (mapped host memory).
-    fn replica_stamp(&mut self, _buf: *mut u64, _idx: i32) -> Result<()> {
+    fn replica_stamp(&mut self, _d: u8, _buf: *mut u64, _idx: i32) -> Result<()> {
         Ok(())
     }
-    /// PC_REPLICA_DMA: fork both copy streams (this device's, the replica's) from `here` (a region's first early copy:
+    /// PC_REPLICA_DMA: fork every copy stream (this device's, the replicas') from `here` (a region's first early copy:
     /// what they issue next comes after everything issued on `here` so far).
     fn dma_fork(&mut self, _here: &Stream<Compute>) -> Result<()> {
         Err(no_replica())
     }
-    /// Order `here` after everything issued on both copy streams (a region's end).
+    /// Order `here` after everything issued on every copy stream (a region's end).
     fn dma_join(&mut self, _here: &Stream<Compute>) -> Result<()> {
         Err(no_replica())
     }
-    /// Order device `to`'s copy stream after `ev` (an event of either device).
+    /// Order device `to`'s copy stream after `ev` (an event of any device).
     fn dma_wait(&mut self, _to: u8, _ev: &Event) -> Result<()> {
         Err(no_replica())
     }
-    /// Copy `c` of the replica plan on device `to`'s copy stream (DMA over the bus): `here_slot` (this device's slot `s`)
-    /// into the replica's slot `s` (`to` 1), or the replica's slot `s` into it (`to` 0), metadata included; then copy
-    /// `c`'s event there.
-    fn dma_copy(&mut self, _c: usize, _to: u8, _s: u32, _here_slot: &mut Ct<'a, W>) -> Result<()> {
+    /// Copy `c` of the replica plan on device `to`'s copy stream (DMA over the bus): device `from`'s slot `s` into device
+    /// `to`'s (0: `here_slot`, this device's), metadata included; then copy `c`'s event there.
+    fn dma_copy(&mut self, _c: usize, _from: u8, _to: u8, _s: u32, _here_slot: &mut Ct<'a, W>) -> Result<()> {
         Err(no_replica())
     }
     /// Copy `c`'s event (recorded by `dma_copy` on device `to`).
@@ -347,23 +375,25 @@ pub trait RemoteLane<'a, W: DevWord, M: DevStrategy<W>> {
     }
     /// Copy `src` (this device's slot `s`, metadata included) into the replica's slot `s`, on the replica's stream.
     /// The replica's slot `s` for writing from this device (a peer write on this device's stream).
-    fn replica_slot_ptr(&mut self, _s: u32) -> Option<*mut Ct<'a, W>> {
+    fn replica_slot_ptr(&mut self, _d: u8, _s: u32) -> Option<*mut Ct<'a, W>> {
         None
     }
-    fn replica_copy_in(&mut self, _s: u32, _src: &Ct<'a, W>) -> Result<()> {
+    fn replica_copy_in(&mut self, _d: u8, _s: u32, _src: &Ct<'a, W>) -> Result<()> {
         Err(no_replica())
     }
     /// The replica's slot `s` (a copy back reads it on this device's stream, after its producer's event).
-    fn replica_slot(&self, _s: u32) -> Option<&Ct<'a, W>> {
+    fn replica_slot(&self, _d: u8, _s: u32) -> Option<&Ct<'a, W>> {
         None
     }
+    /// `Bound::regroup` of every replica's binding.
+    fn replica_regroup(&mut self, _parts: &[Unit]) {}
     /// Issue step `i` (or the unit (index, end) it starts) of the replica's binding on the replica's stream, then
     /// record step `signal`'s event there (`i`'s, or a unit issued step by step: its first step's, after its last).
-    fn replica_issue(&mut self, _sh: &Shadow, _source: KskSource, _i: usize, _unit: Option<(u32, usize)>, _signal: Option<usize>) -> Result<()> {
+    fn replica_issue(&mut self, _d: u8, _sh: &Shadow, _source: KskSource, _i: usize, _unit: Option<(u32, usize)>, _signal: Option<usize>) -> Result<()> {
         Err(no_replica())
     }
     /// Step `i`'s event on the replica's stream (recorded by `replica_issue` with `signal`).
-    fn replica_event(&self, _i: usize) -> Option<&Event> {
+    fn replica_event(&self, _d: u8, _i: usize) -> Option<&Event> {
         None
     }
     /// The remote op layer's constant ring around a capture, as this device's (`ConstRing::lease_begin` / `lease_end`
@@ -419,12 +449,18 @@ impl<'x, 'a, W: DevWord, M: DevStrategy<W>> GroupOffload<'a, W, M> for FarGroups
     fn checked(&mut self) {
         REMOTE_FIN_CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    fn devices(&self) -> usize {
+        self.lane.devices()
+    }
+    fn joint_exchange(&mut self, here: &Stream<Compute>, xs: &[Ct<'a, W>]) -> pc_gpu::Result<()> {
+        self.lane.joint_exchange(here, xs)
+    }
     fn far(&self, total: usize) -> usize {
-        self.n_far.unwrap_or(total / 2)
+        self.n_far.unwrap_or(total - even_parts(total, self.lane.devices())[0])
     }
     fn stc_far(&self, n: usize) -> usize {
         if stc_split() && self.lane.has_finish() {
-            n / 2
+            n - even_parts(n, self.lane.devices())[0]
         } else {
             0
         }
@@ -466,25 +502,12 @@ impl<'x, 'a, W: DevWord, M: DevStrategy<W>> GroupOffload<'a, W, M> for FarGroups
     }
 }
 
-/// A remote-device switch that is on unless set to `0` / `off` (unset, empty, `1`, `on` = on; anything else is
-/// reported and means off).
-pub fn default_on(var: &str) -> bool {
-    match std::env::var(var).as_deref().map(str::trim) {
-        Err(_) | Ok("") | Ok("1") | Ok("on") => true,
-        Ok("0") | Ok("off") => false,
-        Ok(v) => {
-            eprintln!("[remote] {var}={v}: not 1 / on or 0 / off; off");
-            false
-        }
-    }
-}
-
 /// With the finish split: every PCMM linear's last half of inputs takes its StC-first input stage on the remote refresh
 /// device, back at the split (small) before the product. `PC_STC_SPLIT`: on by default (faster on every model
 /// measured), `0` / `off` = off.
 pub fn stc_split() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| default_on("PC_STC_SPLIT"))
+    *V.get_or_init(|| crate::lanes::default_on("PC_STC_SPLIT"))
 }
 
 /// PCMM inputs whose StC-first stage ran on the remote device (process total).
@@ -496,7 +519,7 @@ pub static REMOTE_CCMM_OPERANDS: std::sync::atomic::AtomicU64 = std::sync::atomi
 /// `PC_CCMM_OPERAND_SPLIT`: on by default (faster on Llama and Gemma), `0` / `off` = off.
 pub fn ccmm_operand_split() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| default_on("PC_CCMM_OPERAND_SPLIT"))
+    *V.get_or_init(|| crate::lanes::default_on("PC_CCMM_OPERAND_SPLIT"))
 }
 
 fn no_split() -> pc_gpu::Error {
@@ -509,7 +532,7 @@ fn no_split() -> pc_gpu::Error {
 /// it is.
 pub fn ccmm_split() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| default_on("PC_CCMM_SPLIT"))
+    *V.get_or_init(|| crate::lanes::default_on("PC_CCMM_SPLIT"))
 }
 
 /// PC_CCMM_SPLIT_CHECK=1 (diagnostic, graphs off): the CCMM service's word checks of PC_REMOTE_CHECK alone (remote
@@ -636,6 +659,11 @@ pub struct RemoteReplica<'r, 'a, W: DevWord> {
     /// this device's side uses the asynchronous lane's copy-back stream and events (`RemoteAsync::cb`, `cb_ev`,
     /// `cb_join`, `fork`: a replica block runs no asynchronous lane)
     pub dma: Option<(&'r Stream<Compute>, &'r [Event], &'r Event)>,
+    /// the replica's streamed-weight expander (`StepOp::CoeffSum`; its frames: `b.stream_base`), None = no sums there
+    pub coeff: Option<&'r mut pc_gpu::encode_dev::CoeffRowsDevice<'a, W>>,
+    /// PC_KV_VHOMES: (slot, page) of the states this replica writes and keeps (`Bound::slot_keep`): each slot into its
+    /// page on the replica's stream once the block has been issued (`RemoteLane::replica_keep`)
+    pub keep: Vec<(u32, *mut Ct<'a, W>)>,
 }
 
 /// Replica steps and copies run (process totals): steps, copies onto the replica, copies back.
@@ -646,6 +674,13 @@ pub static REPLICA_COPIES_BACK: std::sync::atomic::AtomicU64 = std::sync::atomic
 pub static REPLICA_CHECKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Refreshes (singles, pairs) the replica's plan ran on the remote device (PC_REPLICA_BTS).
 pub static REPLICA_BTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// PC_REPLICA_PLAN_ONLY=1 (diagnostic, with PC_REPLICA_DUMP / PC_REPLICA_LOG): every block is scheduled and none runs
+/// (the outputs take their compiled metadata; what they decrypt to means nothing).
+fn plan_only() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PC_REPLICA_PLAN_ONLY").is_ok_and(|v| v.trim() == "1"))
+}
 
 /// PC_REPLICA_CHECK=1 (diagnostic, graphs off): every block with a replica plan runs twice from the same inputs, on
 /// this device alone and with the replica lane, every output word and metadata compared.
@@ -662,6 +697,67 @@ fn sync_both(here: &pc_cuda::Device, there: &pc_cuda::Device) -> Result<()> {
     here.make_current()?;
     here.synchronize()?;
     Ok(())
+}
+
+/// PC_REPLICA_CHECK=graph (diagnostic): as `1`, with the second run the block's captured graphs.
+fn graph_check() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PC_REPLICA_CHECK").is_ok_and(|v| v == "graph"))
+}
+
+/// A ciphertext's live words per part and its metadata, on the host.
+fn ct_words<'a, W: DevWord, M: DevStrategy<W>>(rt: &Rt<'_, 'a, W, M>, x: &Ct<'a, W>) -> Result<(Vec<Vec<W>>, CtMeta)> {
+    let top = pc_shadow::meta::top_limb(rt.ctx.shape, x.meta.level).map_err(|e| rerr("replica check", e.to_string()))? as usize;
+    let rows: Vec<usize> = (0..=top).collect();
+    Ok(((0..2).map(|p| x.buf.download_rows(&rt.ex.compute, 0, p, &rows)).collect::<std::result::Result<_, _>>()?, x.meta))
+}
+
+/// PC_WORD_LOG=<file> (diagnostic, eager): a hash of every block input's (`<name`) and output's words and metadata, one
+/// line each in issue order, appended: two runs with one key seed agree word for word where their lines do.
+/// PC_WORD_STEPS_LOG=1: every step's output too (`=name`; one device, no schedule).
+fn log_words<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: &Bound<'a, W>, what: &[(&str, u32)]) -> Result<()> {
+    use std::io::Write;
+    let Some(path) = std::env::var_os("PC_WORD_LOG") else { return Ok(()) };
+    rt.ex.compute.sync()?;
+    let mut t = String::new();
+    for (name, sl) in what {
+        let Some(x) = b.slots.get(*sl as usize) else { continue };
+        let (d, m) = ct_words(rt, x)?;
+        let h = d.iter().flatten().fold(0xcbf29ce484222325u64, |h, w| (h ^ w.to_u64()).wrapping_mul(0x100000001b3));
+        t.push_str(&format!("{} {name} {h:016x} {} {} {:016x}\n", b.label, m.level, m.deg, m.nf.to_bits()));
+    }
+    let f = std::fs::OpenOptions::new().create(true).append(true).open(&path);
+    f.and_then(|mut f| f.write_all(t.as_bytes())).map_err(|e| rerr("PC_WORD_LOG", e.to_string()))
+}
+
+fn log_steps() -> bool {
+    std::env::var("PC_WORD_STEPS_LOG").is_ok_and(|v| v.trim() == "1")
+}
+
+/// The block's outputs computed on this device alone; its inputs are put back after it and the slots it wrote zeroed.
+fn run_alone<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: &mut Bound<'a, W>, info: &mut RunInfo) -> Result<Vec<(Vec<Vec<W>>, CtMeta)>> {
+    rt.ex.compute.sync()?;
+    let ins: Vec<(u32, (Vec<Vec<W>>, CtMeta))> = b.inputs.iter().map(|(_, sl, _)| Ok((*sl, ct_words(rt, &b.slots[*sl as usize])?))).collect::<Result<_>>()?;
+    issue(rt, b, false, info, None, None)?;
+    rt.ex.compute.sync()?;
+    let want = b.outputs.iter().map(|(_, sl, _)| ct_words(rt, &b.slots[*sl as usize])).collect::<Result<_>>()?;
+    let mut written: Vec<u32> = b.steps.iter().flat_map(|st| schedule::rw(b, st).1).filter(|&sl| (sl as usize) < b.slots.len() && !ins.iter().any(|(i, _)| *i == sl)).collect();
+    written.sort_unstable();
+    written.dedup();
+    for sl in written {
+        b.slots[sl as usize].buf.buf.zero(&rt.ex.compute).map_err(pc_gpu::Error::from)?;
+    }
+    for (sl, (data, m)) in &ins {
+        let x = &mut b.slots[*sl as usize];
+        let top = pc_shadow::meta::top_limb(rt.ctx.shape, m.level).map_err(|e| rerr("replica check", e.to_string()))? as usize;
+        let rows: Vec<usize> = (0..=top).collect();
+        for (part, d) in data.iter().enumerate() {
+            x.buf.upload_rows(&rt.ex.compute, 0, part, &rows, d)?;
+        }
+        x.meta = *m;
+    }
+    rt.ex.compute.sync()?;
+    Ok(want)
 }
 
 fn replica_sync() -> bool {
@@ -760,6 +856,95 @@ pub fn remote_check() -> bool {
 }
 
 impl<'r, 'a, W: DevWord, M: DevStrategy<W>> Remote<'r, 'a, W, M> {
+    /// Inputs at the split of this device's memory (`parts`: first index, ciphertexts) into the remote PCMM inputs.
+    pub(crate) fn joint_inputs_at(&mut self, here: &Stream<Compute>, parts: &[(usize, &[Ct<'a, W>])]) -> pc_gpu::Result<()> {
+        if self.pcmm.as_ref().is_none_or(|p| parts.iter().any(|(at, xs)| at + xs.len() > p.ins.len())) {
+            return Err(no_joint());
+        }
+        here.record(self.fork)?;
+        self.on_remote(|me| {
+            let s = &me.ex.compute;
+            s.wait(me.fork)?;
+            let p = me.pcmm.as_mut().ok_or_else(no_joint)?;
+            for (at, xs) in parts {
+                for (c, x) in xs.iter().enumerate() {
+                    let dst = &mut p.ins[at + c];
+                    // SAFETY: the remote stream waits for `fork`, recorded on `here` after the inputs' stage
+                    unsafe { batch::put_peer(me.ctx, s, dst, me.there, 0, x, me.here)? };
+                    dst.buf.k = 1;
+                    dst.meta = x.meta;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Ownership: the slots this device's replica is to receive in the step about to run.
+    pub(crate) fn own_expect(&mut self, want: Vec<u32>) {
+        self.own = OwnState { want, next: None, done: vec![] };
+    }
+
+    /// PC_REPLICA_DMA: copy `c` of the plan, `src` (memory of `src_dev`) into the replica's slot `s`, on its copy stream.
+    pub(crate) fn dma_in(&mut self, c: usize, s: u32, src: &Ct<'a, W>, src_dev: &pc_cuda::Device) -> Result<()> {
+        let (ctx, here, there) = (self.ctx, self.here, self.there);
+        let rp = self.replica.as_mut().ok_or_else(no_replica)?;
+        let (rstream, rev, _) = rp.dma.ok_or_else(|| rerr(&rp.b.label, "PC_REPLICA_DMA without the replica's copy stream"))?;
+        let label = rp.b.label.clone();
+        let rslot = rp.b.slots.get_mut(s as usize).ok_or_else(|| rerr(&label, format!("replica slot {s}")))?;
+        let ev = rev.get(c).ok_or_else(|| rerr(&label, format!("copy {c}: {} copy events on the replica device", rev.len())))?;
+        there.make_current()?;
+        // SAFETY: the copy stream waits for the version's producer and the replica's accesses of the old content (the
+        // plan's waits, issued before); nothing writes either slot before the copy's event
+        let r = (|| -> Result<()> {
+            unsafe { copy_ct_dma(ctx, rstream, rslot, there, src, src_dev)? };
+            rstream.record(ev)?;
+            Ok(())
+        })();
+        here.make_current()?;
+        r?;
+        REPLICA_COPIES_IN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if replica_sync() {
+            sync_both(here, there)?;
+        }
+        Ok(())
+    }
+
+    /// PC_REPLICA_DMA: copy `c` of the plan, `src` (memory of `src_dev`) into this device's `here_slot`, on this device's
+    /// copy-back stream (the asynchronous lane's).
+    pub(crate) fn dma_back(&mut self, c: usize, here_slot: &mut Ct<'a, W>, src: &Ct<'a, W>, src_dev: &pc_cuda::Device) -> Result<()> {
+        let lane = self.lane.as_ref().ok_or_else(|| rerr("", "PC_REPLICA_DMA without the asynchronous lane's copy-back stream"))?;
+        let ev = lane.cb_ev.get(c).ok_or_else(|| rerr("", format!("copy {c}: {} copy events on this device", lane.cb_ev.len())))?;
+        // SAFETY: as `dma_in`, on this device's copy-back stream
+        unsafe { copy_ct_dma(self.ctx, lane.cb, here_slot, self.here, src, src_dev)? };
+        lane.cb.record(ev)?;
+        REPLICA_COPIES_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if replica_sync() {
+            sync_both(self.here, self.there)?;
+        }
+        Ok(())
+    }
+
+    /// The replica's copy stream after `ev` (None: this device has no replica lane with one).
+    pub(crate) fn dma_after(&mut self, ev: &Event) -> Result<()> {
+        let (rs, _, _) = self.replica.as_ref().and_then(|rp| rp.dma).ok_or_else(|| rerr("", "PC_REPLICA_DMA without the replica's copy stream"))?;
+        self.there.make_current()?;
+        let r = rs.wait(ev);
+        self.here.make_current()?;
+        r?;
+        Ok(())
+    }
+
+    /// `here` after everything issued on the replica's copy stream.
+    pub(crate) fn dma_joined(&mut self, here: &Stream<Compute>) -> Result<()> {
+        let (rs, _, rj) = self.replica.as_ref().and_then(|rp| rp.dma).ok_or_else(|| rerr("", "PC_REPLICA_DMA without the replica's copy stream"))?;
+        self.there.make_current()?;
+        let r = rs.record(rj);
+        self.here.make_current()?;
+        r?;
+        here.wait(rj)?;
+        Ok(())
+    }
+
     /// `f` with the remote device current, this one current again afterwards whatever happened.
     fn on_remote<T>(&mut self, f: impl FnOnce(&mut Self) -> pc_gpu::Result<T>) -> pc_gpu::Result<T> {
         self.there.make_current()?;
@@ -944,6 +1129,10 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Remote<'r, 
         self.replica.is_some()
     }
 
+    fn replica_sums(&self) -> bool {
+        self.replica.as_ref().is_some_and(|rp| rp.coeff.is_some() && (!rp.b.stream_base.is_null() || !rp.b.stream_src.linears.is_empty()))
+    }
+
     fn replica_pt(&self, p: u32) -> bool {
         self.replica.as_ref().and_then(|rp| rp.b.pts.get(p as usize)).is_some_and(|bp| !bp.stream && !bp.rows.is_null() && bp.meta.is_some())
     }
@@ -952,19 +1141,19 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Remote<'r, 
         self.replica.is_some() && self.routes.get(kind).is_some()
     }
 
-    fn replica_set_meta(&mut self, s: u32, meta: CtMeta) -> Result<()> {
+    fn replica_set_meta(&mut self, _d: u8, s: u32, meta: CtMeta) -> Result<()> {
         let rp = self.replica.as_mut().ok_or_else(no_replica)?;
         let label = rp.b.label.clone();
         rp.b.slots.get_mut(s as usize).ok_or_else(|| rerr(&label, format!("replica slot {s}")))?.meta = meta;
         Ok(())
     }
 
-    fn own_begin(&mut self, slots: &[u32]) {
-        self.own = OwnState { want: slots.to_vec(), next: None, done: vec![] };
+    fn own_begin(&mut self, slots: &[(u32, u8)]) {
+        self.own_expect(slots.iter().map(|o| o.0).collect());
     }
 
-    fn own_wanted(&self) -> &[u32] {
-        &self.own.want
+    fn own_wanted(&self) -> bool {
+        !self.own.want.is_empty()
     }
 
     fn own_next(&mut self, slots: Vec<u32>, shift: u32) {
@@ -979,7 +1168,7 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Remote<'r, 
         std::mem::take(&mut self.own.done)
     }
 
-    fn replica_fork(&mut self, here: &Stream<Compute>) -> Result<()> {
+    fn replica_fork(&mut self, _d: u8, here: &Stream<Compute>) -> Result<()> {
         let rp = self.replica.as_mut().ok_or_else(no_replica)?;
         here.record(rp.fork)?;
         rp.owners = (None, None);
@@ -993,7 +1182,32 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Remote<'r, 
         r
     }
 
-    fn replica_join(&mut self, here: &Stream<Compute>) -> Result<()> {
+    fn replica_keep(&mut self, here: &Stream<Compute>) -> Result<()> {
+        let Some(rp) = self.replica.as_mut() else { return Ok(()) };
+        if rp.keep.is_empty() {
+            return Ok(());
+        }
+        self.there.make_current()?;
+        let ctx = self.ctx;
+        let r = (|| -> Result<()> {
+            let rp = self.replica.as_mut().ok_or_else(no_replica)?;
+            for &(slot, page) in &rp.keep {
+                let src = rp.b.slots.get(slot as usize).ok_or_else(|| rerr(&rp.b.label, format!("PC_KV_VHOMES: kept slot {slot}")))?;
+                // SAFETY: the page lives in the replica lane for the session's life; nothing else touches it during the
+                // run (the block reads it only through the slot it was copied into before the run)
+                copy_ct(ctx, &rp.ex.compute, unsafe { &mut *page }, src)?;
+            }
+            rp.ex.compute.record(rp.join)?;
+            Ok(())
+        })();
+        self.here.make_current()?;
+        r?;
+        let rp = self.replica.as_ref().ok_or_else(no_replica)?;
+        here.wait(rp.join)?;
+        Ok(())
+    }
+
+    fn replica_join(&mut self, _d: u8, here: &Stream<Compute>) -> Result<()> {
         self.there.make_current()?;
         let r = (|| -> Result<()> {
             let rp = self.replica.as_mut().ok_or_else(no_replica)?;
@@ -1007,7 +1221,7 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Remote<'r, 
         Ok(())
     }
 
-    fn replica_wait(&mut self, ev: &Event) -> Result<()> {
+    fn replica_wait(&mut self, _d: u8, ev: &Event) -> Result<()> {
         self.there.make_current()?;
         let r = (|| -> Result<()> {
             let rp = self.replica.as_mut().ok_or_else(no_replica)?;
@@ -1018,7 +1232,7 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Remote<'r, 
         r
     }
 
-    fn replica_stamp(&mut self, buf: *mut u64, idx: i32) -> Result<()> {
+    fn replica_stamp(&mut self, _d: u8, buf: *mut u64, idx: i32) -> Result<()> {
         self.there.make_current()?;
         let r = (|| -> Result<()> {
             let rp = self.replica.as_mut().ok_or_else(no_replica)?;
@@ -1033,7 +1247,7 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Remote<'r, 
         r
     }
 
-    fn replica_copy_in(&mut self, s: u32, src: &Ct<'a, W>) -> Result<()> {
+    fn replica_copy_in(&mut self, _d: u8, s: u32, src: &Ct<'a, W>) -> Result<()> {
         let ctx = self.ctx;
         self.there.make_current()?;
         let r = (|| -> Result<()> {
@@ -1051,15 +1265,21 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Remote<'r, 
         r
     }
 
-    fn replica_slot(&self, s: u32) -> Option<&Ct<'a, W>> {
+    fn replica_regroup(&mut self, parts: &[Unit]) {
+        if let Some(rp) = self.replica.as_mut() {
+            rp.b.regroup(parts);
+        }
+    }
+
+    fn replica_slot(&self, _d: u8, s: u32) -> Option<&Ct<'a, W>> {
         self.replica.as_ref().and_then(|rp| rp.b.slots.get(s as usize))
     }
 
-    fn replica_slot_ptr(&mut self, s: u32) -> Option<*mut Ct<'a, W>> {
+    fn replica_slot_ptr(&mut self, _d: u8, s: u32) -> Option<*mut Ct<'a, W>> {
         self.replica.as_mut().and_then(|rp| rp.b.slots.get_mut(s as usize)).map(|c| c as *mut Ct<'a, W>)
     }
 
-    fn replica_issue(&mut self, sh: &Shadow, source: KskSource, i: usize, unit: Option<(u32, usize)>, signal: Option<usize>) -> Result<()> {
+    fn replica_issue(&mut self, _d: u8, sh: &Shadow, source: KskSource, i: usize, unit: Option<(u32, usize)>, signal: Option<usize>) -> Result<()> {
         if replica_sync() {
             sync_both(self.here, self.there)?;
         }
@@ -1083,10 +1303,10 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Remote<'r, 
                 let RemoteReplica { ex, ops, b, ev, work: rw, .. } = rp;
                 let rw = rw.as_deref_mut().ok_or_else(no_replica)?;
                 {
-                    let mut rt = Rt { ctx, ex: &mut **ex, sh, ks, ops: &mut **ops, work: rw, routes, source, locks: &[], finish: None, side: None, coeff: None, remote: None };
-                    let Bound { label, slots, tmp, gather, held, steps, groups, relin, step_lists, units, pts, finishes, coeff_sums, mult_sums, stream_base, .. } = &mut **b;
+                    let mut rt = Rt { ctx, ex: &mut **ex, sh, ks, ops: &mut **ops, work: rw, routes, source, locks: &[], finish: None, side: None, coeff: None, remote: None, between: None };
+                    let Bound { label, slots, tmp, gather, held, steps, groups, relin, step_lists, units, pts, finishes, coeff_sums, mult_sums, stream_base, stream_src, .. } = &mut **b;
                     let tmp = tmp.as_mut().ok_or_else(|| rerr(label, "replica: no scratch slot"))?;
-                    let t = Tables { groups, relin: *relin, lists: step_lists, pts, finishes, coeff_sums, mult_sums, stream_base: *stream_base };
+                    let t = Tables { groups, relin: *relin, lists: step_lists, pts, finishes, coeff_sums, mult_sums, stream_base: *stream_base, stream_src };
                     let mut fused = 0usize;
                     let (mut o0, mut o1) = (None, None);
                     match unit {
@@ -1127,10 +1347,10 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Remote<'r, 
                 ex.compute.record(h0)?;
                 rex.compute.wait(h0)?;
                 {
-                    let mut rt = Rt { ctx, ex: &mut **rex, sh, ks, ops: &mut **rops, work: &mut **work, routes, source, locks: &[], finish: None, side: None, coeff: None, remote: None };
-                    let Bound { label, slots, tmp, gather, held, steps, groups, relin, step_lists, units, pts, finishes, coeff_sums, mult_sums, stream_base, .. } = &mut **b;
+                    let mut rt = Rt { ctx, ex: &mut **rex, sh, ks, ops: &mut **rops, work: &mut **work, routes, source, locks: &[], finish: None, side: None, coeff: None, remote: None, between: None };
+                    let Bound { label, slots, tmp, gather, held, steps, groups, relin, step_lists, units, pts, finishes, coeff_sums, mult_sums, stream_base, stream_src, .. } = &mut **b;
                     let tmp = tmp.as_mut().ok_or_else(|| rerr(label, "replica: no scratch slot"))?;
-                    let t = Tables { groups, relin: *relin, lists: step_lists, pts, finishes, coeff_sums, mult_sums, stream_base: *stream_base };
+                    let t = Tables { groups, relin: *relin, lists: step_lists, pts, finishes, coeff_sums, mult_sums, stream_base: *stream_base, stream_src };
                     let mut fused = 0usize;
                     let (mut o0, mut o1) = (None, None);
                     match unit {
@@ -1153,11 +1373,11 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Remote<'r, 
                 REPLICA_BTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return Ok(());
             }
-            let RemoteReplica { ex, ops, b, ev, owners, .. } = rp;
-            let mut rt = Rt { ctx, ex: &mut **ex, sh, ks, ops: &mut **ops, work: &mut **work, routes, source, locks: &[], finish: None, side: None, coeff: None, remote: None };
-            let Bound { label, slots, tmp, gather, held, steps, groups, relin, step_lists, units, pts, finishes, coeff_sums, mult_sums, stream_base, .. } = &mut **b;
+            let RemoteReplica { ex, ops, b, ev, owners, coeff, .. } = rp;
+            let mut rt = Rt { ctx, ex: &mut **ex, sh, ks, ops: &mut **ops, work: &mut **work, routes, source, locks: &[], finish: None, side: None, coeff: coeff.as_deref_mut(), remote: None, between: None };
+            let Bound { label, slots, tmp, gather, held, steps, groups, relin, step_lists, units, pts, finishes, coeff_sums, mult_sums, stream_base, stream_src, .. } = &mut **b;
             let tmp = tmp.as_mut().ok_or_else(|| rerr(label, "replica: no scratch slot"))?;
-            let t = Tables { groups, relin: *relin, lists: step_lists, pts, finishes, coeff_sums, mult_sums, stream_base: *stream_base };
+            let t = Tables { groups, relin: *relin, lists: step_lists, pts, finishes, coeff_sums, mult_sums, stream_base: *stream_base, stream_src };
             let mut fused = 0usize;
             match unit {
                 // a unit the replica's slots do not fit runs step by step (as `issue_range` does here)
@@ -1225,33 +1445,22 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Remote<'r, 
         r
     }
 
-    fn replica_event(&self, i: usize) -> Option<&Event> {
+    fn replica_event(&self, _d: u8, i: usize) -> Option<&Event> {
         self.replica.as_ref().and_then(|rp| rp.ev.get(i))
     }
 
     fn dma_fork(&mut self, here: &Stream<Compute>) -> Result<()> {
-        let lane = self.lane.as_ref().ok_or_else(|| rerr("", "PC_REPLICA_DMA without the asynchronous lane's copy-back stream"))?;
-        let (rs, _, _) = self.replica.as_ref().and_then(|rp| rp.dma).ok_or_else(|| rerr("", "PC_REPLICA_DMA without the replica's copy stream"))?;
-        here.record(lane.fork)?;
-        lane.cb.wait(lane.fork)?;
-        self.there.make_current()?;
-        let r = rs.wait(lane.fork);
-        self.here.make_current()?;
-        r?;
-        Ok(())
+        let (cb, fork) = self.lane.as_ref().map(|l| (l.cb, l.fork)).ok_or_else(|| rerr("", "PC_REPLICA_DMA without the asynchronous lane's copy-back stream"))?;
+        here.record(fork)?;
+        cb.wait(fork)?;
+        self.dma_after(fork)
     }
 
     fn dma_join(&mut self, here: &Stream<Compute>) -> Result<()> {
         let lane = self.lane.as_ref().ok_or_else(|| rerr("", "PC_REPLICA_DMA without the asynchronous lane's copy-back stream"))?;
-        let (rs, _, rj) = self.replica.as_ref().and_then(|rp| rp.dma).ok_or_else(|| rerr("", "PC_REPLICA_DMA without the replica's copy stream"))?;
         lane.cb.record(lane.cb_join)?;
         here.wait(lane.cb_join)?;
-        self.there.make_current()?;
-        let r = rs.record(rj);
-        self.here.make_current()?;
-        r?;
-        here.wait(rj)?;
-        Ok(())
+        self.dma_joined(here)
     }
 
     fn dma_wait(&mut self, to: u8, ev: &Event) -> Result<()> {
@@ -1260,46 +1469,18 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Remote<'r, 
             lane.cb.wait(ev)?;
             return Ok(());
         }
-        let (rs, _, _) = self.replica.as_ref().and_then(|rp| rp.dma).ok_or_else(|| rerr("", "PC_REPLICA_DMA without the replica's copy stream"))?;
-        self.there.make_current()?;
-        let r = rs.wait(ev);
-        self.here.make_current()?;
-        r?;
-        Ok(())
+        self.dma_after(ev)
     }
 
-    fn dma_copy(&mut self, c: usize, to: u8, s: u32, here_slot: &mut Ct<'a, W>) -> Result<()> {
-        let ctx = self.ctx;
+    fn dma_copy(&mut self, c: usize, _from: u8, to: u8, s: u32, here_slot: &mut Ct<'a, W>) -> Result<()> {
         let (here, there) = (self.here, self.there);
-        let rp = self.replica.as_mut().ok_or_else(no_replica)?;
-        let (rstream, rev, _) = rp.dma.ok_or_else(|| rerr(&rp.b.label, "PC_REPLICA_DMA without the replica's copy stream"))?;
-        let label = rp.b.label.clone();
-        let rslot = rp.b.slots.get_mut(s as usize).ok_or_else(|| rerr(&label, format!("replica slot {s}")))?;
-        if to == 1 {
-            let ev = rev.get(c).ok_or_else(|| rerr(&label, format!("copy {c}: {} copy events on the replica device", rev.len())))?;
-            there.make_current()?;
-            // SAFETY: the copy stream waits for the version's producer and the replica's accesses of the old content
-            // (the plan's waits, issued before); nothing writes either slot before the copy's event
-            let r = (|| -> Result<()> {
-                unsafe { copy_ct_dma(ctx, rstream, rslot, there, here_slot, here)? };
-                rstream.record(ev)?;
-                Ok(())
-            })();
-            here.make_current()?;
-            r?;
-            REPLICA_COPIES_IN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if to > 0 {
+            self.dma_in(c, s, here_slot, here)
         } else {
-            let lane = self.lane.as_ref().ok_or_else(|| rerr(&label, "PC_REPLICA_DMA without the asynchronous lane's copy-back stream"))?;
-            let ev = lane.cb_ev.get(c).ok_or_else(|| rerr(&label, format!("copy {c}: {} copy events on this device", lane.cb_ev.len())))?;
-            // SAFETY: as above, on this device's copy-back stream
-            unsafe { copy_ct_dma(ctx, lane.cb, here_slot, here, rslot, there)? };
-            lane.cb.record(ev)?;
-            REPLICA_COPIES_BACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let src: *const Ct<'a, W> = self.replica_slot(1, s).ok_or_else(no_replica)?;
+            // SAFETY: the replica's slot outlives the call and is not written during it
+            self.dma_back(c, here_slot, unsafe { &*src }, there)
         }
-        if replica_sync() {
-            sync_both(self.here, self.there)?;
-        }
-        Ok(())
     }
 
     fn dma_event(&self, c: usize, to: u8) -> Option<&Event> {
@@ -1467,27 +1648,7 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Remote<'r, 
     }
 
     fn joint_inputs(&mut self, here: &Stream<Compute>, xs: &[Ct<'a, W>]) -> pc_gpu::Result<()> {
-        if self.pcmm.as_ref().is_none_or(|p| xs.len() > p.ins.len()) {
-            return Err(no_joint());
-        }
-        here.record(self.fork)?;
-        self.there.make_current()?;
-        let res = (|| -> pc_gpu::Result<()> {
-            let s = &self.ex.compute;
-            s.wait(self.fork)?;
-            let p = self.pcmm.as_mut().ok_or_else(no_joint)?;
-            for (c, x) in xs.iter().enumerate() {
-                // SAFETY: the remote stream waits for `fork`, recorded on `here` after the inputs' stage
-                unsafe { batch::put_peer(self.ctx, s, &mut p.ins[c], self.there, 0, x, self.here)? };
-                p.ins[c].buf.k = 1;
-                p.ins[c].meta = x.meta;
-            }
-            Ok(())
-        })();
-        let back = self.here.make_current();
-        res?;
-        back?;
-        Ok(())
+        self.joint_inputs_at(here, &[(0, xs)])
     }
 
     fn joint_far(&mut self, here: &Stream<Compute>, sh: &Shadow, lin: &PcmmLinear, sub: &PcmmShape, call: &BtsCall<'_, 'a, W, M>, nf_out: f64, groups: &[Vec<usize>], drops: &[u32], outs: &mut [Ct<'a, W>]) -> pc_gpu::Result<()> {
@@ -2088,6 +2249,8 @@ pub struct Replayer {
     pub stats: ReplayStats,
     /// Use the runtime's side lane (`Rt::side`) when it has one.
     pub side_lane: bool,
+    /// The next runs place their blocks and run nothing (`Program.place`).
+    pub place_only: bool,
     /// Lane schedules by block label, for the dynamic-step set they were made for.
     scheds: std::collections::HashMap<String, (Vec<u32>, Sched)>,
     /// Labels of the blocks whose graph did not fit in device memory (instantiation out of memory): with graphs on,
@@ -2097,6 +2260,14 @@ pub struct Replayer {
     eager_marked: std::collections::HashSet<String>,
     /// Per block label: the dynamic-step set of its last run and whether that run put anything on the replica lane.
     replica_last: std::collections::HashMap<String, (Vec<u32>, bool)>,
+    /// per block label: the dynamic inputs its schedule holds for, and the weight rows each device's sums read
+    stream_rows: std::collections::HashMap<String, (Vec<u32>, Vec<crate::residency::Rows>)>,
+    /// PC_STREAM_HELD: the device keeping each streamed weight row (block tag, frame row).
+    homes: std::collections::HashMap<(usize, u32), u8>,
+    /// PC_HELD_LOG=1 (diagnostic): the weight rows each device keeps so far (as its held store keys them)
+    held_seen: std::collections::HashSet<((usize, u32), u8)>,
+    /// PC_STREAM_HELD=block: the device each named step ran on in the last block that had it
+    ran: std::collections::HashMap<String, u8>,
     /// PC_SEG_TIMING (diagnostic): timing events of this device (set by the driver before a run), one recorded on
     /// compute before each item of a graph replay (a segment or a dynamic step) and one after the last; `seg_kinds` /
     /// `seg_host_us` the items replayed (step index, or usize::MAX for a graph segment) and their host issue times.
@@ -2118,6 +2289,47 @@ pub struct Tl {
     pub on: bool,
     /// the step being issued (remote stamps are booked to it)
     pub cur: u32,
+    /// PC_TL=<prefix>*: the runs traced so far, (block label, its first mark)
+    pub runs: Vec<(String, usize)>,
+}
+
+/// PC_TL=<prefix>* (diagnostic): the trace of whole tokens, the devices never synchronized for it: every block whose
+/// label has the prefix, its steps' stamps and the host's clock at the stages of `Program.run` (device code 8).
+pub fn tl_prefix() -> Option<&'static str> {
+    static V: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    V.get_or_init(|| std::env::var("PC_TL").ok().and_then(|v| v.strip_suffix('*').map(str::to_string))).as_deref()
+}
+
+/// A stamp on `raw`, a stream of the current device, at stage `k` (device code `code`).
+pub fn tl_stream(k: u32, code: u8, raw: *mut std::ffi::c_void) {
+    if tl_prefix().is_none() {
+        return;
+    }
+    TL.with(|t| {
+        if let Some(tl) = t.borrow_mut().as_mut().filter(|tl| !tl.runs.is_empty() && tl.n < tl.cap) {
+            // SAFETY: mapped portable host memory of `cap` words; a live stream of the current device
+            if unsafe { pc_kernels::pc_stamp(tl.buf, tl.n as i32, raw) } == 0 {
+                tl.marks.push((k, code, tl.n as u32));
+                tl.n += 1;
+            }
+        }
+    });
+}
+
+/// The host's clock at stage `k` of a block's run.
+pub fn tl_stage(k: u32) {
+    if tl_prefix().is_none() {
+        return;
+    }
+    TL.with(|t| {
+        if let Some(tl) = t.borrow_mut().as_mut().filter(|tl| !tl.runs.is_empty() && tl.n < tl.cap) {
+            let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_nanos() as u64);
+            // SAFETY: mapped host memory of `cap` words
+            unsafe { tl.buf.add(tl.n).write_volatile(ns) };
+            tl.marks.push((k, 8, tl.n as u32));
+            tl.n += 1;
+        }
+    });
 }
 
 thread_local! {
@@ -2147,30 +2359,38 @@ fn tl_active() -> bool {
     *V.get_or_init(|| std::env::var("PC_TL").is_ok_and(|v| !v.is_empty()))
 }
 
-/// PC_TL: after step `i` (or the unit it starts) of `label`, on lane `lane` (0 this device, 4 the replica).
-fn tl_mark<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, i: usize, lane: u8, fork: bool) -> Result<()> {
+/// PC_TL: after step `i` (or the unit it starts) on device `d` (0 this one, 1.. the replicas). Device codes: 0 here,
+/// 1 the first replica, 10 + d the others; a region's fork 2, 3 and 20 + d.
+fn tl_mark<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, i: usize, d: u8, fork: bool) -> Result<()> {
     TL.with(|t| -> Result<()> {
         let mut g = t.borrow_mut();
-        let Some(tl) = g.as_mut().filter(|tl| tl.on && tl.n < tl.cap) else { return Ok(()) };
-        match lane {
-            0 => {
-                // SAFETY: mapped portable host memory of `cap` words
-                let e = unsafe { pc_kernels::pc_stamp(tl.buf, tl.n as i32, rt.ex.compute.raw() as *mut std::ffi::c_void) };
-                if e != 0 {
-                    return Err(rerr("PC_TL", format!("stamp launch: CUDA error {e}")));
-                }
-                tl.marks.push((i as u32, if fork { 2 } else { 0 }, tl.n as u32));
-                tl.n += 1;
+        let Some(tl) = g.as_mut().filter(|tl| tl.on && tl.n + 1 < tl.cap) else { return Ok(()) };
+        if d == 0 {
+            // SAFETY: mapped portable host memory of `cap` words
+            let e = unsafe { pc_kernels::pc_stamp(tl.buf, tl.n as i32, rt.ex.compute.raw() as *mut std::ffi::c_void) };
+            if e != 0 {
+                return Err(rerr("PC_TL", format!("stamp launch: CUDA error {e}")));
             }
-            4 => {
-                if let Some(rm) = rt.remote.as_deref_mut() {
-                    rm.replica_stamp(tl.buf, tl.n as i32)?;
-                    tl.marks.push((i as u32, if fork { 3 } else { 1 }, tl.n as u32));
-                    tl.n += 1;
-                }
-            }
-            _ => {}
+        } else if let Some(rm) = rt.remote.as_deref_mut() {
+            rm.replica_stamp(d, tl.buf, tl.n as i32)?;
+        } else {
+            return Ok(());
         }
+        // the host's clock once the step is issued (code 9): a launch that lands right after it found the device idle
+        {
+            let ns = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_nanos() as u64);
+            // SAFETY: mapped host memory of `cap` words, this one no stamp's
+            unsafe { tl.buf.add(tl.n + 1).write_volatile(ns) };
+            tl.marks.push((i as u32, 9, tl.n as u32 + 1));
+        }
+        let code = match (d, fork) {
+            (0 | 1, false) => d,
+            (0 | 1, true) => 2 + d,
+            (_, false) => 10 + d,
+            (_, true) => 20 + d,
+        };
+        tl.marks.push((i as u32, code, tl.n as u32));
+        tl.n += 2;
         Ok(())
     })
 }
@@ -2244,6 +2464,7 @@ struct Tables<'t, 'a> {
     coeff_sums: &'t [CoeffSumStep],
     mult_sums: &'t [Vec<u32>],
     stream_base: *const f32,
+    stream_src: &'t pc_gpu::encode_dev::HostRows,
 }
 
 fn pt<'t>(block: &str, pts: &'t [BoundPt], i: u32) -> Result<Pt<'t>> {
@@ -2257,6 +2478,20 @@ fn pt<'t>(block: &str, pts: &'t [BoundPt], i: u32) -> Result<Pt<'t>> {
 fn group<'t, 'a>(block: &str, groups: &'t [KeyGroup<'a>], g: u32) -> Result<&'t KeyGroup<'a>> {
     groups.get(g as usize).ok_or_else(|| rerr(block, format!("key group {g} out of range")))
 }
+
+/// PC_BTS_REIM: a lone complex StC-first refresh as two real ones, Re z and Im z: `1` = the second on the remote device
+/// (with PC_REMOTE_DEVICE), `local` = both on this device (correctness without a second one), unset / `0` = off.
+fn reim_mode() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("PC_BTS_REIM").as_deref().map(str::trim) {
+        Ok("1") | Ok("on") => 1,
+        Ok("local") => 2,
+        _ => 0,
+    })
+}
+
+/// Complex refreshes run as two real halves (process total).
+pub static REIM_SPLITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Issue one step. `slots` is the bound slot array (raw: an op reads one or two slots and writes another; bind
 /// checked that only the declared in-place pairs alias).
@@ -2282,16 +2517,17 @@ fn exec_step<'a, W: DevWord, M: DevStrategy<W>>(block: &str, rt: &mut Rt<'_, 'a,
         if cs.ins.iter().chain(std::iter::once(&st.out)).any(|&s| s as usize >= n_slots) || cs.ins.contains(&st.out) {
             return Err(rerr(block, format!("coeff_sum {c}: slots outside the {n_slots} bound slots, or the output among the terms")));
         }
-        if t.stream_base.is_null() {
-            return Err(rerr(block, "coeff_sum before the block's weight frame was staged (residency::StreamRing::adopt)"));
-        }
         let crd = rt.coeff.as_deref_mut().ok_or_else(|| rerr(block, format!("coeff_sum {c}: the runtime has no CoeffRowsDevice (Rt::coeff)")))?;
         let n = ctx.lay.n;
         // SAFETY: bind checked the slots (< n_slots, output not a term); the output is the only mutable reference
         let o: &mut Ct<'a, W> = unsafe { &mut *slots.add(st.out as usize) };
         let cts: Vec<&Ct<'a, W>> = cs.ins.iter().map(|&s| unsafe { &*slots.add(s as usize) }).collect();
-        // SAFETY: the frame holds `Bound::streams.total` rows of N floats (StreamRing sized it); bind checked rows
-        let rows: Vec<*const f32> = cs.rows.iter().map(|&r| unsafe { t.stream_base.add(r as usize * n) }).collect();
+        let rows: Vec<*const f32> = match crd.held.as_mut() {
+            Some(h) => h.get(&rt.ex.compute, t.stream_src, &cs.rows)?,
+            None if t.stream_base.is_null() => return Err(rerr(block, "coeff_sum before the block's weight frame was staged (residency::StreamRing::adopt)")),
+            // SAFETY: the frame holds `Bound::streams.total` rows of N floats (StreamRing sized it); bind checked rows
+            None => cs.rows.iter().map(|&r| unsafe { t.stream_base.add(r as usize * n) }).collect(),
+        };
         crd.sum(ctx, &rt.ex.compute, sh, o, &cts, &rows)?;
         return Ok(());
     }
@@ -2429,6 +2665,7 @@ fn exec_step<'a, W: DevWord, M: DevStrategy<W>>(block: &str, rt: &mut Rt<'_, 'a,
                 rt.ops.realize_to(ctx, rt.ex, sh, o, at(st.a))?
             }
         }
+        StepOp::LevelTo(l) => rt.ops.level_to(ctx, rt.ex, sh, o, at(st.a), *l)?,
         StepOp::DropTo(l) => {
             if !st.inplace {
                 copy_ct(ctx, &rt.ex.compute, o, at(st.a))?;
@@ -2444,6 +2681,40 @@ fn exec_step<'a, W: DevWord, M: DevStrategy<W>>(block: &str, rt: &mut Rt<'_, 'a,
                 copy_ct(ctx, &rt.ex.compute, o, at(st.a))?;
             }
             let r = rt.routes.get(*kind).ok_or_else(|| rerr(block, format!("route {kind:?} not held")))?;
+            if reim_mode() != 0 && *kind == RouteKind::StcFirst && !route.real && route.iterations <= 1 && o.k() == 1 {
+                let half = pc_shadow::Route { real: true, ..*route };
+                let far = reim_mode() == 1 && rt.remote.as_deref().is_some_and(|l| l.has(*kind));
+                // both halves must land where the complex refresh does: the plan's metadata is unchanged
+                let same = match (r.landing(sh, &o.meta, route), r.landing(sh, &o.meta, &half)) {
+                    (Ok(a), Ok(b)) => a.level == b.level && a.deg == b.deg && a.nf.to_bits() == b.nf.to_bits(),
+                    _ => false,
+                };
+                if same && (far || reim_mode() == 2) {
+                    // z = Re z + i Im z: y = i z has Re y = -Im z, so z = re(z) - i re(y)
+                    rt.ops.mult_i(ctx, rt.ex, sh, one(&mut *tmp), &[&*o])?;
+                    if far {
+                        let lane = rt.remote.as_deref_mut().ok_or_else(|| rerr(block, "no remote lane"))?;
+                        let y: *mut Ct<'a, W> = &mut *tmp;
+                        // SAFETY: the remote lane reads its input and writes its output on one stream, in that order;
+                        // nothing here touches `tmp` before `join`
+                        unsafe { lane.issue(&rt.ex.compute, sh, *kind, &half, &[&*y], &mut [&mut *y])? };
+                    }
+                    let mut cx = BtsCx { ctx, ex: &mut *rt.ex, sh, ks: rt.ks, ops: &mut *rt.ops, work: &mut *rt.work };
+                    r.run(&mut cx, one(&mut *o), &half)?;
+                    if far {
+                        rt.ex.join_aux()?;
+                        let lane = rt.remote.as_deref_mut().ok_or_else(|| rerr(block, "no remote lane"))?;
+                        lane.join(&rt.ex.compute)?;
+                    } else {
+                        let mut cx = BtsCx { ctx, ex: &mut *rt.ex, sh, ks: rt.ks, ops: &mut *rt.ops, work: &mut *rt.work };
+                        r.run(&mut cx, one(&mut *tmp), &half)?;
+                    }
+                    rt.ops.mult_i_inplace(ctx, rt.ex, sh, one(&mut *tmp))?;
+                    rt.ops.sub_inplace(ctx, rt.ex, sh, one(o), &[&*tmp])?;
+                    REIM_SPLITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    return Ok(());
+                }
+            }
             let mut cx = BtsCx { ctx, ex: &mut *rt.ex, sh, ks: rt.ks, ops: &mut *rt.ops, work: &mut *rt.work };
             r.run(&mut cx, one(o), route)?
         }
@@ -2534,7 +2805,7 @@ fn prof_class(op: &StepOp, n: usize, outs: impl Fn(u32) -> (usize, String)) -> (
         StepOp::Rotate { .. } | StepOp::RotateSum { .. } | StepOp::Conjugate { .. } => ("rot".into(), n),
         StepOp::Mult | StepOp::Square | StepOp::MultRescale { .. } | StepOp::MultSum { .. } => ("ctct".into(), n),
         StepOp::MultPt(_) | StepOp::AddPt(_) | StepOp::AddConst(_) | StepOp::MultConst(_) => ("pt".into(), n),
-        StepOp::Rescale | StepOp::DropTo(_) => ("rescale".into(), n),
+        StepOp::Rescale | StepOp::DropTo(_) | StepOp::LevelTo(_) => ("rescale".into(), n),
         StepOp::CoeffSum { .. } => ("coeffsum".into(), n),
         _ => ("add".into(), n),
     }
@@ -2598,9 +2869,10 @@ fn issue_range<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: 
     let mut forked = false;
     // the remote lane (schedule lane 2): forked at the start of every region that has a remote step, joined at its end
     let mut rforked = false;
-    // the replica lane (lane 4 of a replica plan): forked at the start of every region that has a replica step
+    // the replica lanes (lane 4 of a replica plan; a bit per device): each forked at the start of every region that has
+    // a step of it
     let rsched = sched.and_then(|s| s.replica.as_ref()).filter(|_| rt.remote.as_ref().is_some_and(|r| r.replica_on()));
-    let mut rrforked = false;
+    let mut rrforked = 0u32;
     // PC_REPLICA_DMA: both copy streams forked for the current region
     let mut dforked = false;
     let mut region_start = true;
@@ -2612,27 +2884,66 @@ fn issue_range<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: 
     // a fused product is never written: the metadata check and the step hooks see the pair step by step
     // PC_REPLICA_CHECK=units: the hooks see the fused units as units
     let stepwise = check || (hook.is_some() && !std::env::var("PC_REPLICA_CHECK").is_ok_and(|v| v == "units"));
-    for i in lo..hi {
-        let in_unit = i < unit_end;
+    // PC_ISSUE_ORDER=sim: the plan's groups and early copies in its order (a range of the block: those in it)
+    let n = b.steps.len();
+    let sim = rsched.filter(|rs| !rs.order.is_empty());
+    let seq: Vec<(usize, bool)> = match sim {
+        Some(rs) => {
+            let here = |x: &&(u32, u32)| (lo..hi).contains(&rs.pos(x.0));
+            rs.order.iter().filter(here).flat_map(|&(a, e)| (a as usize..(e as usize).max(a as usize + 1)).map(move |i| (i, i == a as usize))).collect()
+        }
+        None => (lo..hi).map(|i| (i, false)).collect(),
+    };
+    if sim.is_some() && seq.iter().filter(|x| x.0 < n).count() != hi - lo {
+        return Err(rerr(&b.label, format!("issue order: a group across the end of steps {lo}..{hi}")));
+    }
+    let of = seq.len();
+    let pace: Vec<f32> = match sim.filter(|rs| rt.between.is_some() && rs.pace.len() == rs.order.len()) {
+        Some(rs) => {
+            let here = |x: &(&(u32, u32), &f32)| (lo..hi).contains(&rs.pos(x.0 .0));
+            rs.order.iter().zip(&rs.pace).filter(here).flat_map(|(&(a, e), &p)| (a as usize..(e as usize).max(a as usize + 1)).map(move |i| if i == a as usize { p } else { -1.0 })).collect()
+        }
+        None => vec![],
+    };
+    for (at, (i, first)) in seq.into_iter().enumerate() {
+        if let Some(f) = rt.between.as_deref_mut() {
+            let idle = pace.get(at).copied().filter(|&p| p >= 0.0);
+            if at % 8 == 0 || idle.is_some() {
+                f(rt.ex, at, of, idle)?;
+            }
+        }
+        let copy = (i >= n).then(|| i - n);
+        let i = if copy.is_some() { rsched.map_or(0, |rs| rs.pos(i as u32)) } else { i };
+        if first && copy.is_none() {
+            // out of program order, no unit issued before covers this group
+            unit_end = i;
+        }
+        let in_unit = copy.is_none() && i < unit_end;
+        // where the region's forks look from: its first step issued, or (out of program order) its first
+        let from = if sim.is_some() { b.region_start(i, lo) } else { i };
         // the replica plan's copies (and the region's fork) before anything reads this step's slots: the unit choice
         // below reads their metadata
         if let (false, Some(rs), Some(s)) = (in_unit, rsched, sched) {
-            if !b.dynamic.contains(&(i as u32)) {
-                if region_start && !rrforked {
-                    let end = b.dynamic.range(i as u32..).next().map_or(hi, |&d| (d as usize).min(hi));
-                    if s.lane[i..end].contains(&4) {
-                        rt.remote.as_deref_mut().ok_or_else(no_replica)?.replica_fork(&rt.ex.compute)?;
-                        rrforked = true;
+            if !b.cuts(i) {
+                if region_start && rrforked == 0 {
+                    let end = b.next_cut(i, hi);
+                    if s.lane[from..end].contains(&4) {
+                        rrforked = rs.used(from, end);
+                        for d in bits(rrforked) {
+                            rt.remote.as_deref_mut().ok_or_else(no_replica)?.replica_fork(d, &rt.ex.compute)?;
+                        }
                         if tl_active() {
-                            // PC_TL: the region's fork on both devices (device codes 2 / 3: before step i)
+                            // PC_TL: the region's fork on every device (before step i)
                             tl_mark(rt, i, 0, true)?;
-                            tl_mark(rt, i, 4, true)?;
+                            for d in bits(rrforked) {
+                                tl_mark(rt, i, d, true)?;
+                            }
                         }
                     }
                 }
                 if region_start && !dforked {
-                    let end = b.dynamic.range(i as u32..).next().map_or(hi, |&d| (d as usize).min(hi));
-                    if rs.early.get(i..end).is_some_and(|v| v.iter().any(|c| !c.is_empty())) {
+                    let end = b.next_cut(i, hi);
+                    if rs.copying(from, end) {
                         rt.remote.as_deref_mut().ok_or_else(no_replica)?.dma_fork(&rt.ex.compute)?;
                         dforked = true;
                     }
@@ -2641,7 +2952,15 @@ fn issue_range<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: 
         }
         // PC_REPLICA_DMA: the copies issued just before this step (each right after the last of its waits), on the
         // receiver's copy stream
-        if let Some(rs) = rsched {
+        if let (Some(rs), Some(c)) = (rsched, copy) {
+            if !dforked {
+                rt.remote.as_deref_mut().ok_or_else(no_replica)?.dma_fork(&rt.ex.compute)?;
+                dforked = true;
+            }
+            issue_early(rt, b, rs, c, lo)?;
+            continue;
+        }
+        if let Some(rs) = rsched.filter(|_| sim.is_none()) {
             if rs.early.get(i).is_some_and(|c| !c.is_empty()) {
                 if !dforked {
                     rt.remote.as_deref_mut().ok_or_else(no_replica)?.dma_fork(&rt.ex.compute)?;
@@ -2653,7 +2972,7 @@ fn issue_range<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: 
             }
         }
         if let (false, Some(rs), Some(_)) = (in_unit, rsched, sched) {
-            if !b.dynamic.contains(&(i as u32)) {
+            if !b.cuts(i) {
                 replica_copies(rt, b, rs, i, lo)?;
             }
         }
@@ -2677,7 +2996,12 @@ fn issue_range<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: 
             }
             unit
         };
-        let dynamic = b.dynamic.contains(&(i as u32));
+        let dynamic = b.cuts(i);
+        if let (false, false, Some(rs)) = (in_unit, dynamic, rsched) {
+            if rs.dup[i] != 0 {
+                replica_besides(rt, b, rs, i, unit, lo)?;
+            }
+        }
         let lane = sched.map_or(0, |s| s.lane[i]);
         if dynamic && forked {
             join_side(rt)?;
@@ -2694,9 +3018,8 @@ fn issue_range<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: 
             if i > lo {
                 replica_copies(rt, b, rs, i, lo)?;
             }
-            if rrforked {
-                rt.remote.as_deref_mut().ok_or_else(no_replica)?.replica_join(&rt.ex.compute)?;
-                rrforked = false;
+            for d in bits(std::mem::take(&mut rrforked)) {
+                rt.remote.as_deref_mut().ok_or_else(no_replica)?.replica_join(d, &rt.ex.compute)?;
             }
             if dforked {
                 rt.remote.as_deref_mut().ok_or_else(no_replica)?.dma_join(&rt.ex.compute)?;
@@ -2707,8 +3030,8 @@ fn issue_range<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: 
             if region_start && !dynamic {
                 // a region with remote steps: the remote lane starts after everything before the region (its steps
                 // then wait only for the events of what they read and overwrite)
-                let end = b.dynamic.range(i as u32..).next().map_or(hi, |&d| (d as usize).min(hi));
-                if s.lane[i..end].contains(&2) {
+                let end = b.next_cut(i, hi);
+                if s.lane[from..end].contains(&2) {
                     rt.remote.as_deref_mut().ok_or_else(|| rerr(&b.label, "remote lane step without a remote device"))?.lane_fork(&rt.ex.compute)?;
                     rforked = true;
                 }
@@ -2786,7 +3109,7 @@ fn issue_range<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: 
                 }
             }
             {
-                let Bound { label, slots, tmp, gather, held, steps, groups, relin, step_lists, units, unit_of, pts, finishes, coeff_sums, mult_sums, stream_base, names, .. } = &mut *b;
+                let Bound { label, slots, tmp, gather, held, steps, groups, relin, step_lists, units, unit_of, pts, finishes, coeff_sums, mult_sums, stream_base, stream_src, names, .. } = &mut *b;
                 let tmp = tmp.as_mut().ok_or_else(|| rerr(label, "no scratch slot"))?;
                 if tl_active() {
                     TL.with(|t| {
@@ -2814,10 +3137,10 @@ fn issue_range<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: 
                             (None, Some((ulo, uhi))) => (i + 1 == uhi && rs.signal[ulo]).then_some(ulo),
                             _ => rs.signal[i].then_some(i),
                         };
-                        rm.replica_issue(sh, source, i, unit, signal)
+                        rm.replica_issue(rs.dev[i], sh, source, i, unit, signal)
                     }
                     _ => {
-                        let t = Tables { groups, relin: *relin, lists: step_lists, pts, finishes, coeff_sums, mult_sums, stream_base: *stream_base };
+                        let t = Tables { groups, relin: *relin, lists: step_lists, pts, finishes, coeff_sums, mult_sums, stream_base: *stream_base, stream_src };
                         exec_at(label, rt, &t, units, steps, slots, tmp, gather, held, i, unit, (&mut ks_owner, &mut held_owner), lane == 0, &mut info.fused)
                     }
                 };
@@ -2857,7 +3180,7 @@ fn issue_range<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: 
                 unit_end = e;
             }
             if tl_active() {
-                tl_mark(rt, i, if lane == 4 { 4 } else { 0 }, false)?;
+                tl_mark(rt, i, if lane == 4 { rsched.map_or(1, |rs| rs.dev[i]) } else { 0 }, false)?;
             }
         }
         if let (Some(rs), 0) = (rsched, lane) {
@@ -2877,19 +3200,19 @@ fn issue_range<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: 
             if let Some(k) = key.filter(|&k| lazy_own && rs.own.get(k).is_some_and(|o| !o.is_empty())) {
                 let rm = rt.remote.as_deref_mut().ok_or_else(no_replica)?;
                 let done = rm.own_take();
-                for &sl in &rs.own[k] {
+                for &(sl, d) in &rs.own[k] {
                     let src: *const Ct<'a, W> = b.slots.get(sl as usize).ok_or_else(|| rerr(&b.label, format!("slot {sl}")))?;
                     if done.contains(&sl) {
                         OWN_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     } else {
-                        let dst = rm.replica_slot_ptr(sl).ok_or_else(|| rerr(&b.label, format!("replica slot {sl}")))?;
+                        let dst = rm.replica_slot_ptr(d, sl).ok_or_else(|| rerr(&b.label, format!("replica slot {sl}")))?;
                         // SAFETY: this device's slot (valid: its service copied it back) into the replica's, whose last
                         // reader there the step waited for (the plan's write-after-read wait of an owned write)
                         copy_ct(rt.ctx, &rt.ex.compute, unsafe { &mut *dst }, unsafe { &*src })?;
                         OWN_COPIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     // SAFETY: as above
-                    rm.replica_set_meta(sl, unsafe { (*src).meta })?;
+                    rm.replica_set_meta(d, sl, unsafe { (*src).meta })?;
                 }
             }
             if let Some(k) = key.filter(|&k| rs.signal[k]) {
@@ -2903,28 +3226,28 @@ fn issue_range<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: 
                 let ev: *const Event = rt.side.as_deref().and_then(|sd| sd.ev.get(k)).ok_or_else(|| rerr(&b.label, format!("step {k}: no side event")))?;
                 let rm = rt.remote.as_deref_mut().ok_or_else(no_replica)?;
                 let done = rm.own_take();
-                let mut waited = false;
-                for &sl in &rs.own[k] {
+                let mut waited = 0u32;
+                for &(sl, d) in &rs.own[k] {
                     let src: *const Ct<'a, W> = b.slots.get(sl as usize).ok_or_else(|| rerr(&b.label, format!("slot {sl}")))?;
                     if done.contains(&sl) {
                         OWN_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     } else {
-                        if !waited {
-                            if !rrforked {
-                                // a region without replica steps: forked here, joined at its end like any
-                                rm.replica_fork(&rt.ex.compute)?;
-                                rrforked = true;
+                        if waited & (1 << d) == 0 {
+                            if rrforked & (1 << d) == 0 {
+                                // a region without steps of this replica: forked here, joined at its end like any
+                                rm.replica_fork(d, &rt.ex.compute)?;
+                                rrforked |= 1 << d;
                             }
                             // SAFETY: the side lane's events live as long as the run
-                            rm.replica_wait(unsafe { &*ev })?;
-                            waited = true;
+                            rm.replica_wait(d, unsafe { &*ev })?;
+                            waited |= 1 << d;
                         }
                         // SAFETY: this device's slot, read by the copy; nothing writes it during the call
-                        rm.replica_copy_in(sl, unsafe { &*src })?;
+                        rm.replica_copy_in(d, sl, unsafe { &*src })?;
                         OWN_COPIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     }
                     // SAFETY: as above
-                    rm.replica_set_meta(sl, unsafe { (*src).meta })?;
+                    rm.replica_set_meta(d, sl, unsafe { (*src).meta })?;
                 }
             }
         }
@@ -2977,20 +3300,82 @@ fn issue_range<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: 
         rt.remote.as_deref_mut().ok_or_else(|| rerr(&b.label, "remote lane step without a remote device"))?.lane_join(&rt.ex.compute)?;
     }
     if let Some(rs) = rsched {
-        if hi < b.steps.len() && b.dynamic.contains(&(hi as u32)) {
+        if hi < b.steps.len() && b.cuts(hi) {
             // a segment ending at a dynamic step: that step's copies back belong to this segment
             replica_copies(rt, b, rs, hi, lo)?;
         }
-        if rrforked {
-            rt.remote.as_deref_mut().ok_or_else(no_replica)?.replica_join(&rt.ex.compute)?;
+        for d in bits(rrforked) {
+            rt.remote.as_deref_mut().ok_or_else(no_replica)?.replica_join(d, &rt.ex.compute)?;
         }
         if dforked {
             rt.remote.as_deref_mut().ok_or_else(no_replica)?.dma_join(&rt.ex.compute)?;
         }
         if hi == b.steps.len() {
             // the block's outputs whose version is on the replica only (joined above: no waits)
-            for &(slot, _) in &rs.out_copies {
-                replica_copy_back(rt, b, slot)?;
+            for &(slot, _, d) in &rs.out_copies {
+                replica_copy_back(rt, b, d, slot)?;
+            }
+            // PC_KV_VHOMES: the states the replicas keep, into their pages there
+            if !b.slot_keep.is_empty() {
+                rt.remote.as_deref_mut().ok_or_else(no_replica)?.replica_keep(&rt.ex.compute)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The set bits of `m`, in order.
+fn bits(m: u32) -> impl Iterator<Item = u8> {
+    (0..32u8).filter(move |d| m & (1 << d) != 0)
+}
+
+/// Device `d`'s stream after the events of `evs` (ids of the plan: steps, steps beside their device, copies).
+fn replica_waits<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: &Bound<'a, W>, rs: &crate::replica::ReplicaSched, evs: &[u32], d: u8) -> Result<()> {
+    for &p in evs {
+        let ev = plan_event(rt, b, rs, p)?;
+        // SAFETY: the side lane's, the replicas' and the copies' events live as long as the run
+        if d > 0 {
+            rt.remote.as_deref_mut().ok_or_else(no_replica)?.replica_wait(d, unsafe { &*ev })?;
+        } else {
+            rt.ex.compute.wait(unsafe { &*ev })?;
+        }
+    }
+    Ok(())
+}
+
+/// The event of id `q` of the replica plan: a copy's (on its receiver), a helper's of a step it runs (its own or beside
+/// the step's device), or this device's (on compute, the side lane's event array).
+fn plan_event<'a, W: DevWord, M: DevStrategy<W>>(rt: &Rt<'_, 'a, W, M>, b: &Bound<'a, W>, rs: &crate::replica::ReplicaSched, q: u32) -> Result<*const Event> {
+    let n = b.steps.len() as u32;
+    let ev: *const Event = if let Some((i, e)) = crate::replica::dup_of(q) {
+        rt.remote.as_deref().and_then(|rm| rm.replica_event(e, i as usize)).ok_or_else(|| rerr(&b.label, format!("replica step {i}: no event on device {e}")))?
+    } else if q >= n {
+        let c = (q - n) as usize;
+        let to = rs.xc.get(c).map(|y| y.to).ok_or_else(|| rerr(&b.label, format!("copy {c}")))?;
+        rt.remote.as_deref().and_then(|rm| rm.dma_event(c, to)).ok_or_else(|| rerr(&b.label, format!("copy {c}: no event")))?
+    } else if rs.on_replica(q as usize) {
+        rt.remote.as_deref().and_then(|rm| rm.replica_event(rs.dev[q as usize], q as usize)).ok_or_else(|| rerr(&b.label, format!("replica step {q}: no event")))?
+    } else {
+        rt.side.as_deref().and_then(|sd| sd.ev.get(q as usize)).ok_or_else(|| rerr(&b.label, format!("step {q}: no side event")))?
+    };
+    Ok(ev)
+}
+
+/// PC_REPLICA_DUP: step `i` (the unit it starts) on the helpers that run it beside its device, each on its own copies.
+fn replica_besides<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: &Bound<'a, W>, rs: &crate::replica::ReplicaSched, i: usize, unit: Option<(u32, usize)>, lo: usize) -> Result<()> {
+    let end = b.unit_of.get(i).filter(|&&u| u != NONE).map_or(i + 1, |&u| b.units[u as usize].hi as usize);
+    for d in bits(u32::from(rs.dup[i])) {
+        let evs: Vec<u32> = rs.dup_wait.get(&(i as u32, d)).into_iter().flatten().copied().filter(|&q| rs.pos(q) >= lo).collect();
+        replica_waits(rt, b, rs, &evs, d)?;
+        let signal = rs.dup_signal.contains(&crate::replica::dup_id(i as u32, d)).then_some(i);
+        let (sh, source) = (rt.sh, rt.source);
+        let rm = rt.remote.as_deref_mut().ok_or_else(no_replica)?;
+        if unit.is_some() || end == i + 1 {
+            rm.replica_issue(d, sh, source, i, unit, signal)?;
+        } else {
+            // a unit issued step by step here: so there too, its event after the last step
+            for j in i..end {
+                rm.replica_issue(d, sh, source, j, None, signal.filter(|_| j + 1 == end))?;
             }
         }
     }
@@ -3001,45 +3386,23 @@ fn issue_range<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: 
 /// waits for (write after read), then its copies, each after its producer's event (events of steps before `lo` are
 /// ordered already: an earlier segment, joined).
 fn replica_copies<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: &mut Bound<'a, W>, rs: &crate::replica::ReplicaSched, i: usize, lo: usize) -> Result<()> {
-    let on_rep = rs.on_replica(i);
+    let d = rs.dev.get(i).copied().unwrap_or(0);
     let n = b.steps.len() as u32;
     // steps before `i` and copies issued at or before it (PC_REPLICA_DMA), from this range on
-    let evs: Vec<u32> = rs.wait[i].iter().copied().chain(rs.copies[i].iter().map(|&(_, p)| p)).filter(|&p| p != NONE && rs.pos(p) >= lo && if p < n { (p as usize) < i } else { rs.pos(p) <= i }).collect();
-    for p in evs {
-        if p >= n {
-            // an early copy's event (on its receiver)
-            let c = (p - n) as usize;
-            let to = rs.xc.get(c).map(|x| x.to).ok_or_else(|| rerr(&b.label, format!("copy {c}")))?;
-            let rm = rt.remote.as_deref_mut().ok_or_else(no_replica)?;
-            let ev: *const Event = rm.dma_event(c, to).ok_or_else(|| rerr(&b.label, format!("copy {c}: no event")))?;
-            // SAFETY: the copy events live as long as the run
-            if on_rep {
-                rm.replica_wait(unsafe { &*ev })?;
-            } else {
-                rt.ex.compute.wait(unsafe { &*ev })?;
-            }
+    let evs: Vec<u32> = rs.wait[i].iter().copied().chain(rs.copies[i].iter().map(|c| c.1)).filter(|&p| p != NONE && rs.pos(p) >= lo && if p < n || crate::replica::dup_of(p).is_some() { rs.pos(p) < i } else { rs.pos(p) <= i }).collect();
+    replica_waits(rt, b, rs, &evs, d)?;
+    for &(slot, _, from) in &rs.copies[i] {
+        if d == 0 {
+            replica_copy_back(rt, b, from, slot)?;
             continue;
         }
-        if on_rep {
-            // a step of this device (its event on compute, the side lane's event array)
-            let side = rt.side.as_deref().ok_or_else(|| rerr(&b.label, "replica plan without the side lane's events"))?;
-            let ev: *const Event = side.ev.get(p as usize).ok_or_else(|| rerr(&b.label, format!("step {p}: {} side events", side.ev.len())))?;
-            // SAFETY: the side lane's events live as long as the run (the borrow ends before the remote is used)
-            rt.remote.as_deref_mut().ok_or_else(no_replica)?.replica_wait(unsafe { &*ev })?;
-        } else {
-            let rm = rt.remote.as_deref().ok_or_else(no_replica)?;
-            let ev = rm.replica_event(p as usize).ok_or_else(|| rerr(&b.label, format!("replica step {p}: no event")))?;
-            rt.ex.compute.wait(ev)?;
+        let src: *const Ct<'a, W> = match from {
+            0 => b.slots.get(slot as usize),
+            _ => rt.remote.as_deref().and_then(|rm| rm.replica_slot(from, slot)),
         }
-    }
-    for &(slot, _) in &rs.copies[i] {
-        if on_rep {
-            let src: *const Ct<'a, W> = b.slots.get(slot as usize).ok_or_else(|| rerr(&b.label, format!("slot {slot}")))?;
-            // SAFETY: this device's slot, read by the copy; nothing writes it during the call
-            rt.remote.as_deref_mut().ok_or_else(no_replica)?.replica_copy_in(slot, unsafe { &*src })?;
-        } else {
-            replica_copy_back(rt, b, slot)?;
-        }
+        .ok_or_else(|| rerr(&b.label, format!("slot {slot} of device {from}")))?;
+        // SAFETY: another device's slot, read by the copy; nothing writes it during the call
+        rt.remote.as_deref_mut().ok_or_else(no_replica)?.replica_copy_in(d, slot, unsafe { &*src })?;
     }
     Ok(())
 }
@@ -3053,27 +3416,19 @@ fn issue_early<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: 
         if rs.pos(q) < lo {
             continue;
         }
-        let ev: *const Event = if q >= n {
-            let qc = (q - n) as usize;
-            let to = rs.xc.get(qc).map(|y| y.to).ok_or_else(|| rerr(&b.label, format!("copy {qc}")))?;
-            rt.remote.as_deref().and_then(|rm| rm.dma_event(qc, to)).ok_or_else(|| rerr(&b.label, format!("copy {qc}: no event")))?
-        } else if rs.on_replica(q as usize) {
-            rt.remote.as_deref().and_then(|rm| rm.replica_event(q as usize)).ok_or_else(|| rerr(&b.label, format!("replica step {q}: no event")))?
-        } else {
-            rt.side.as_deref().and_then(|sd| sd.ev.get(q as usize)).ok_or_else(|| rerr(&b.label, format!("step {q}: no side event")))?
-        };
+        let ev = plan_event(rt, b, rs, q)?;
         // SAFETY: the events live as long as the run
         rt.remote.as_deref_mut().ok_or_else(no_replica)?.dma_wait(x.to, unsafe { &*ev })?;
     }
     let label = b.label.clone();
     let slot = b.slots.get_mut(x.slot as usize).ok_or_else(|| rerr(&label, format!("slot {}", x.slot)))?;
-    rt.remote.as_deref_mut().ok_or_else(no_replica)?.dma_copy(c, x.to, x.slot, slot)
+    rt.remote.as_deref_mut().ok_or_else(no_replica)?.dma_copy(c, x.from, x.to, x.slot, slot)
 }
 
-/// The replica's slot `slot` copied back into this device's, on compute (ordered by the caller).
-fn replica_copy_back<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: &mut Bound<'a, W>, slot: u32) -> Result<()> {
+/// Replica `d`'s slot `slot` copied back into this device's, on compute (ordered by the caller).
+fn replica_copy_back<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: &mut Bound<'a, W>, d: u8, slot: u32) -> Result<()> {
     let rm = rt.remote.as_deref().ok_or_else(no_replica)?;
-    let src: *const Ct<'a, W> = rm.replica_slot(slot).ok_or_else(|| rerr(&b.label, format!("replica slot {slot}")))?;
+    let src: *const Ct<'a, W> = rm.replica_slot(d, slot).ok_or_else(|| rerr(&b.label, format!("replica slot {slot}")))?;
     let label = b.label.clone();
     let dst = b.slots.get_mut(slot as usize).ok_or_else(|| rerr(&label, format!("slot {slot}")))?;
     // SAFETY: the replica's slot outlives the call; its producer was ordered before this copy
@@ -3219,7 +3574,7 @@ fn remote_refresh<'a, W: DevWord, M: DevStrategy<W>>(block: &str, rt: &mut Rt<'_
 /// A step that leaves the key-switching workspaces and the gather buffers alone (element-wise ops and rescales).
 fn quiet(op: &StepOp) -> bool {
     use StepOp::*;
-    matches!(op, Add | Sub | AddPt(_) | MultPt(_) | AddConst(_) | MultConst(_) | Negate | MultI | Rescale | DropTo(_))
+    matches!(op, Add | Sub | AddPt(_) | MultPt(_) | AddConst(_) | MultConst(_) | Negate | MultI | Rescale | DropTo(_) | LevelTo(_))
 }
 
 /// Whether unit `u` can issue as one batch on the operands its slots hold: a K-batched product or refresh runs one
@@ -3467,11 +3822,11 @@ fn exec_unit<'a, W: DevWord, M: DevStrategy<W>>(
             rt.ops.mult_i_add(rt.ctx, rt.ex, rt.sh, out, a, y, *sub, *product_first)?;
         }
         UnitKind::Refresh { route, kind } if xs.len() >= 2 && rt.remote.as_ref().is_some_and(|rm| rm.has(*kind)) => {
-            // split across two devices: the first ceil(K/2) members gathered and refreshed here, the rest on the
-            // remote device at the same time (forked from compute, joined back before the members are read)
+            // split across the devices: the first ceil(K/D) members gathered and refreshed here, the rest on the
+            // remote ones at the same time (forked from compute, joined back before the members are read)
             let r = rt.routes.get(*kind).ok_or_else(|| rerr(block, format!("route {kind:?} not held")))?;
             let k = xs.len();
-            let h = k - k / 2;
+            let h = even_parts(k, rt.remote.as_deref().map_or(2, |rm| rm.devices()))[0];
             for (c, x) in xs[..h].iter().enumerate() {
                 batch::put(rt.ctx, &rt.ex.compute, &mut gather.a, c, x)?;
             }
@@ -3481,7 +3836,7 @@ fn exec_unit<'a, W: DevWord, M: DevStrategy<W>>(
                 // SAFETY: the remote members' output slots, distinct from every input's and from the local members'
                 let mut far: Vec<&mut Ct<'a, W>> = span[h..].iter().map(|st| unsafe { &mut *slots.add(st.out as usize) }).collect();
                 let rm = rt.remote.as_deref_mut().ok_or_else(|| rerr(block, "no remote lane"))?;
-                if !rm.own_wanted().is_empty() {
+                if rm.own_wanted() {
                     // ownership: the remote members' slots, in their order there
                     rm.own_next(span[h..].iter().map(|st| st.out).collect(), 0);
                 }
@@ -3593,7 +3948,7 @@ fn segments<W: DevWord>(b: &Bound<'_, W>) -> Vec<std::result::Result<(usize, usi
 
 impl Replayer {
     pub fn new(cfg: ReplayCfg) -> Self {
-        Replayer { cfg, stats: ReplayStats::default(), side_lane: true, scheds: Default::default(), eager_only: Default::default(), eager_marked: Default::default(), replica_last: Default::default(), seg_ev: vec![], seg_kinds: vec![], seg_host_us: vec![] }
+        Replayer { cfg, stats: ReplayStats::default(), side_lane: true, place_only: false, scheds: Default::default(), eager_only: Default::default(), eager_marked: Default::default(), replica_last: Default::default(), stream_rows: Default::default(), homes: Default::default(), held_seen: Default::default(), ran: Default::default(), seg_ev: vec![], seg_kinds: vec![], seg_host_us: vec![] }
     }
 
     /// Run `b` once on the inputs the driver wrote into its input slots: eager, or (graphs) the graph captured for
@@ -3602,6 +3957,36 @@ impl Replayer {
     /// the outputs are ready on `compute` (the caller syncs or records an event).
     /// Whether `b`'s last run, with the same dynamic steps, put nothing on the replica lane (no step there, no copy onto
     /// it; or no replica schedule at all), so the replica's plaintext mirror goes unread again. False before its first run.
+    /// Whether the blocks' per-run arguments may go to the replicas, nothing joining at them: every run is eager
+    /// (PC_REPLICA_ARGS=0: off, each such step on this device with every device joined before it).
+    pub fn free_args(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        !self.cfg.use_graphs && *ON.get_or_init(|| !matches!(std::env::var("PC_REPLICA_ARGS").as_deref().map(str::trim), Ok("0") | Ok("off")))
+    }
+
+    /// The weight-frame rows `b`'s streamed sums read on each device (0 = this one), where its schedule places them;
+    /// None (every row everywhere) before it has a schedule, without a replica, in the check modes and with
+    /// PC_STREAM_ROWS=0.
+    pub fn stream_rows<W: DevWord>(&mut self, b: &Bound<'_, W>) -> Option<&[crate::residency::Rows]> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var("PC_STREAM_ROWS").map_or(true, |v| v != "0") && std::env::var("PC_REPLICA_CHECK").map_or(true, |v| v.is_empty() || v == "0")) {
+            return None;
+        }
+        let dynamic: Vec<u32> = b.dynamic.iter().copied().collect();
+        if self.stream_rows.get(&b.label).is_none_or(|(d, _)| *d != dynamic) {
+            let (d, s) = self.scheds.get(&b.label)?;
+            let rs = s.replica.as_ref().filter(|_| *d == dynamic)?;
+            let mut rows: Vec<Vec<u32>> = vec![vec![]; rs.dev.iter().copied().max().unwrap_or(0) as usize + 1];
+            for (i, st) in b.steps.iter().enumerate() {
+                if let StepOp::CoeffSum { c } = st.op {
+                    rows[rs.dev[i] as usize].extend(&b.coeff_sums[c as usize].rows);
+                }
+            }
+            self.stream_rows.insert(b.label.clone(), (dynamic, rows.into_iter().map(crate::residency::ranges).collect()));
+        }
+        self.stream_rows.get(&b.label).map(|(_, r)| &r[..])
+    }
+
     pub fn replica_idle<W: DevWord>(&self, b: &Bound<'_, W>) -> bool {
         let dynamic: Vec<u32> = b.dynamic.iter().copied().collect();
         matches!(self.replica_last.get(&b.label), Some((d, false)) if *d == dynamic)
@@ -3623,7 +4008,7 @@ impl Replayer {
         let top = chain.top_max() as f64 + 1.0;
         let live = |level: u32| chain.primes_dropped(level).map_or(1.0, |d| ((top - d as f64) / top).clamp(0.02, 1.0));
         // PC_REPLICA: the replica lane's plan instead of the side and remote lanes
-        if let Some(rr) = rt.remote.as_deref().filter(|r| crate::replica::mode() > 0 && r.replica_on()) {
+        if let Some(rr) = rt.remote.as_deref().filter(|r| crate::lanes::mode() > 0 && r.replica_on()) {
             let holds = |k: RouteKind| rr.replica_holds(k);
             // one ciphertext across the devices: its level's limbs, both parts, at ~30 GB/s (a kernel reading the peer)
             let n = b.ring_n as f64;
@@ -3636,7 +4021,8 @@ impl Replayer {
             // ownership (PC_OWN): a finish's owned outputs (its service says which), a split refresh batch's remote
             // members' outputs (the last half, as the split runs them there)
             let fin = rt.finish.as_deref();
-            let owned = |i: usize| -> Vec<u32> {
+            let devs = if crate::replica::dma() { rr.devices() } else { 2 };
+            let owned = |i: usize| -> Vec<(u32, u8)> {
                 if !crate::replica::own() {
                     return vec![];
                 }
@@ -3651,22 +4037,76 @@ impl Replayer {
                     _ if only == "fin" => vec![],
                     _ => match b.unit_of.get(i).filter(|&&u| u != NONE).map(|&u| &b.units[u as usize]) {
                         Some(u) if u.lo as usize == i && matches!(&u.kind, UnitKind::Refresh { kind, .. } if rr.has(*kind)) && u.hi - u.lo >= 2 => {
-                            let k = (u.hi - u.lo) as usize;
-                            (u.lo as usize + k - k / 2..u.hi as usize).map(|j| b.steps[j].out).collect()
+                            // the members as they are dealt, the helpers' ones
+                            let of = even_parts((u.hi - u.lo) as usize, rr.devices()).into_iter().enumerate().flat_map(|(d, n)| std::iter::repeat_n(d as u8, n));
+                            (u.lo as usize..).zip(of).filter(|&(_, d)| d > 0).map(|(j, d)| (b.steps[j].out, d)).collect()
                         }
                         _ => vec![],
                     },
                 }
             };
-            let rs = crate::replica::plan(b, &holds, &pt_ok, &owned, &copy_ms, crate::replica::mode() == 2);
+            let owned = |i: usize| -> Vec<(u32, u8)> { owned(i).into_iter().filter(|o| (o.1 as usize) < devs).collect() };
+            // PC_STREAM_HELD: the device that keeps the rows of the streamed sum `i` (an earlier plan's choice)
+            let homes = &self.homes;
+            let home_of = |i: usize| match b.steps[i].op {
+                StepOp::CoeffSum { c } if crate::replica::held_block() => b.coeff_sums[c as usize].rows.first().and_then(|&r| match b.stream_src.home(r)? {
+                    (d, 1) => Some(d),
+                    // one of several devices: where an earlier plan put it, whichever block's
+                    _ => homes.get(&b.stream_src.key(r)?).copied(),
+                }),
+                StepOp::CoeffSum { c } => b.coeff_sums[c as usize].rows.first().and_then(|&r| homes.get(&(b.stream_src.tag, r)).copied()),
+                _ => None,
+            };
+            let ran = &self.ran;
+            let ran_on = |i: usize| b.names.get(b.steps[i].var as usize).and_then(|n| ran.get(n)).copied();
+            let rs = crate::replica::plan(b, devs, &holds, &pt_ok, rr.replica_sums(), &owned, &copy_ms, &home_of, &ran_on, crate::lanes::mode() == 2);
+            if crate::replica::held_block() {
+                for (i, st) in b.steps.iter().enumerate() {
+                    if let Some(n) = b.names.get(st.var as usize) {
+                        self.ran.insert(n.clone(), rs.dev[i]);
+                    }
+                    if let StepOp::CoeffSum { c } = st.op {
+                        for k in b.coeff_sums[c as usize].rows.iter().filter(|&&r| b.stream_src.home(r).is_some()).filter_map(|&r| b.stream_src.key(r)) {
+                            self.homes.entry(k).or_insert(rs.dev[i]);
+                        }
+                    }
+                }
+            } else if !b.stream_src.linears.is_empty() {
+                for (i, st) in b.steps.iter().enumerate() {
+                    if let StepOp::CoeffSum { c } = st.op {
+                        for &r in &b.coeff_sums[c as usize].rows {
+                            self.homes.entry((b.stream_src.tag, r)).or_insert(rs.dev[i]);
+                        }
+                    }
+                }
+            }
+            if std::env::var("PC_HELD_LOG").is_ok_and(|v| v.trim() == "1") {
+                let mut new = [0usize; 8];
+                for (i, st) in b.steps.iter().enumerate() {
+                    if let StepOp::CoeffSum { c } = st.op {
+                        for k in b.coeff_sums[c as usize].rows.iter().filter_map(|&r| b.stream_src.key(r)) {
+                            if self.held_seen.insert((k, rs.dev[i])) {
+                                new[rs.dev[i] as usize & 7] += 1;
+                            }
+                        }
+                    }
+                }
+                let all = |d: u8| self.held_seen.iter().filter(|x| x.1 == d).count();
+                eprintln!("[held] {}: new rows {:?}, kept {} / {}", b.label, &new[..devs], all(0), all(1));
+            }
             // PC_REPLICA_DUMP=<dir> (diagnostic): the plan per step, one JSON line each (<dir>/<block>.jsonl)
             if let Ok(dir) = std::env::var("PC_REPLICA_DUMP") {
                 let mut out = String::new();
+                // PC_ISSUE_ORDER=sim: where each step's group and each copy (n + c) goes out
+                let mut seq = std::collections::HashMap::new();
+                for (k, &(a, _)) in rs.order.iter().enumerate() {
+                    seq.insert(a, k);
+                }
                 for (i, st) in b.steps.iter().enumerate() {
                     let (r, w) = schedule::rw(b, st);
-                    let row = serde_json::json!({"i": i, "name": b.names.get(st.var as usize).cloned().unwrap_or_default(), "op": format!("{:?}", st.op).chars().take(40).collect::<String>(),
-                        "dev": rs.dev[i], "unit": b.unit_of.get(i).copied().filter(|&u| u != NONE).map(|u| (b.units[u as usize].lo, b.units[u as usize].hi, format!("{:?}", b.units[u as usize].kind).chars().take(20).collect::<String>())),
-                        "dyn": b.dynamic.contains(&(i as u32)), "r": r, "w": w, "copies": rs.copies[i], "wait": rs.wait[i], "own": rs.own[i], "signal": rs.signal[i], "lvl": st.meta.level, "deg": st.meta.deg, "early": rs.early.get(i).map_or(vec![], |cs| cs.iter().map(|&c| { let x = &rs.xc[c as usize]; serde_json::json!({"c": c, "slot": x.slot, "to": x.to, "waits": x.waits, "at": x.at}) }).collect::<Vec<_>>()), "hint": b.hint.get(i).copied().unwrap_or(0), "split": b.unit_of.get(i).is_some_and(|&u| u != NONE && rs.split_unit.get(u as usize).copied().unwrap_or(false))});
+                    let row = serde_json::json!({"i": i, "seq": seq.get(&(i as u32)), "name": b.names.get(st.var as usize).cloned().unwrap_or_default(), "op": format!("{:?}", st.op).chars().take(40).collect::<String>(),
+                        "dev": rs.dev[i], "dup": rs.dup[i], "unit": b.unit_of.get(i).copied().filter(|&u| u != NONE).map(|u| (b.units[u as usize].lo, b.units[u as usize].hi, format!("{:?}", b.units[u as usize].kind).chars().take(20).collect::<String>())),
+                        "dyn": b.cuts(i), "r": r, "w": w, "copies": rs.copies[i], "wait": rs.wait[i], "own": rs.own[i], "signal": rs.signal[i], "ms": crate::replica::cost(b, i), "kind": match &st.op { StepOp::Bootstrap { route, kind, .. } => format!("{kind:?} {route:?}"), StepOp::CoeffSum { c } => format!("{}", b.coeff_sums.get(*c as usize).map_or(0, |c| c.ins.len())), _ => String::new() }, "lvl": st.meta.level, "deg": st.meta.deg, "early": rs.early.get(i).map_or(vec![], |cs| cs.iter().map(|&c| { let x = &rs.xc[c as usize]; serde_json::json!({"c": c, "seq": seq.get(&(b.steps.len() as u32 + c)), "slot": x.slot, "from": x.from, "to": x.to, "waits": x.waits, "at": x.at, "ms": x.ms}) }).collect::<Vec<_>>()), "hint": b.hint.get(i).copied().unwrap_or(0), "split": b.unit_of.get(i).is_some_and(|&u| u != NONE && rs.split_unit.get(u as usize).copied().unwrap_or(false))});
                     out.push_str(&row.to_string());
                     out.push('\n');
                 }
@@ -3675,7 +4115,7 @@ impl Replayer {
             }
             if std::env::var_os("PC_REPLICA_LOG").is_some() {
                 eprintln!(
-                    "[replica] {}: {} of {} steps on the replica, {} copies; static {:.1} ms -> {:.1} ms; placement sim {:.1} -> {:.1} ms{}{}",
+                    "[replica] {}: {} of {} steps on the replica, {} copies; static {:.1} ms -> {:.1} ms; placement sim {:.1} -> {:.1} ms; traced costs {:.1} -> {:.1} ms{}{}",
                     b.label,
                     rs.moved,
                     b.steps.len(),
@@ -3684,6 +4124,8 @@ impl Replayer {
                     rs.two_ms,
                     rs.base_ms,
                     rs.base_ms - rs.saving_ms,
+                    rs.traced_ms[0],
+                    rs.traced_ms[1],
                     if rs.owner_ms > 0.0 { format!(" (owner-computes {:.1} ms{})", rs.owner_ms, if rs.owner { ", taken" } else { "" }) } else { String::new() },
                     if rs.hint_ms > 0.0 { format!(" (hints {:.1} ms, {})", rs.hint_ms, if rs.hint { "taken" } else { "components taken" }) } else { String::new() }
                 );
@@ -3696,9 +4138,11 @@ impl Replayer {
             // the replica takes the block's lanes (side, asynchronous refreshes): it must save more than the refreshes
             // the asynchronous lane offloads there (~6 ms per refresh step moved, a pair's two steps one refresh)
             // PC_REPLICA_BTS: the replica's plan places the refreshes itself (the lanes' only offload): it stands
-            let moves_bts = crate::replica::bts() && (0..n).any(|i| rs.dev[i] == 1 && matches!(b.steps[i].op, StepOp::Bootstrap { .. }));
+            let moves_bts = crate::replica::bts() && (0..n).any(|i| rs.dev[i] > 0 && matches!(b.steps[i].op, StepOp::Bootstrap { .. }));
             // PC_SCHED2: the block was ordered for the two devices; its hints stand
-            if crate::replica::mode() == 1 && !moves_bts && !crate::replica::hinted(b) {
+            // PC_STREAM_HELD: weight sums the plan put on the replica read rows only it keeps (homes, held store)
+            let held_there = crate::replica::held_share(devs).is_some() && (0..n).any(|i| rs.dev[i] > 0 && matches!(b.steps[i].op, StepOp::CoeffSum { .. }));
+            if crate::lanes::mode() == 1 && !moves_bts && !held_there && !crate::replica::hinted(b) {
                 if let Some(ls) = self.lane_schedule(b, rt, dynamic.clone(), &live) {
                     let lane_ms = 6.0 * ls.n_remote as f64;
                     if lane_ms >= rs.saving_ms {
@@ -3709,7 +4153,7 @@ impl Replayer {
                     }
                 }
             }
-            let lane: Vec<u8> = rs.dev.iter().map(|&d| if d == 1 { 4 } else { 0 }).collect();
+            let lane: Vec<u8> = rs.dev.iter().map(|&d| if d > 0 { 4 } else { 0 }).collect();
             let s = Sched { lane, wait: vec![[NONE; 4]; n], wait_out: vec![[NONE; 4]; n], signal: vec![false; n], signal_in: vec![false; n], n_side: 0, n_remote: rs.moved, n_split: 0, total_ms: rs.one_ms, critical_ms: rs.two_ms, replica: Some(rs) };
             self.scheds.insert(b.label.clone(), (dynamic, s.clone()));
             return Some(s);
@@ -3770,14 +4214,38 @@ impl Replayer {
                 b.make_dynamic(i)?;
             }
         }
+        // the batches as bound while a block is placed, then as its plan splits them (PC_REPLICA_PARTS)
+        let placed = !crate::replica::parts_on() || self.scheds.get(&b.label).is_some_and(|(d, _)| b.dynamic.iter().eq(d.iter()));
+        if !placed {
+            b.regroup(&[]);
+        }
         let sched = self.schedule(b, rt);
         let sched = sched.as_ref();
-        let busy = sched.and_then(|s| s.replica.as_ref()).is_some_and(|rs| rs.moved > 0 || rs.dev.contains(&1) || !rs.xc.is_empty() || rs.copies.iter().any(|c| !c.is_empty()));
+        if !placed {
+            let parts = sched.and_then(|s| s.replica.as_ref()).map_or(&[][..], |r| &r.parts);
+            b.regroup(parts);
+            if let Some(rm) = rt.remote.as_deref_mut() {
+                rm.replica_regroup(parts);
+            }
+        }
+        let busy = sched.and_then(|s| s.replica.as_ref()).is_some_and(|rs| rs.moved > 0 || !rs.xc.is_empty() || rs.copies.iter().any(|c| !c.is_empty()));
         self.replica_last.insert(b.label.clone(), (b.dynamic.iter().copied().collect(), busy));
+        if plan_only() || self.place_only {
+            for (_, sl, m) in &b.outputs {
+                b.slots[*sl as usize].meta = *m;
+                // (the compile leaves scales open: any will do for a schedule's dump)
+                if b.slots[*sl as usize].meta.nf == 0.0 {
+                    b.slots[*sl as usize].meta.nf = 1.0;
+                }
+            }
+            return Ok(info);
+        }
         if graphs && sched.is_some_and(|s| s.replica.is_some()) && replica_check() {
             return Err(rerr(&b.label, "PC_REPLICA_CHECK runs each block twice and compares on the host: run it eager (graphs off)"));
         }
         if !graphs {
+            let ins: Vec<(String, u32)> = b.inputs.iter().map(|i| (format!("<{}", i.0), i.1)).collect();
+            log_words(rt, b, &ins.iter().map(|i| (i.0.as_str(), i.1)).collect::<Vec<_>>())?;
             if let (true, Some(s)) = (replica_check(), sched.filter(|s| s.replica.is_some())) {
                 // PC_REPLICA_CHECK: the block on this device alone (no replica, no side lane), then again from the same
                 // inputs with the replica; every output word and metadata compared
@@ -3861,10 +4329,11 @@ impl Replayer {
                         if (o as usize) >= b.slots.len() {
                             return Ok(());
                         }
-                        let on_rep = rs.is_some_and(|r| r.on_replica(i));
+                        let d = rs.map_or(0, |r| r.dev[i]);
+                        let on_rep = d > 0;
                         let h = if on_rep {
                             let rm = rt.remote.as_deref().ok_or_else(no_replica)?;
-                            let x: *const Ct<'a, W> = rm.replica_slot(o).ok_or_else(|| rerr(&b.label, "replica slot"))?;
+                            let x: *const Ct<'a, W> = rm.replica_slot(d, o).ok_or_else(|| rerr(&b.label, "replica slot"))?;
                             // SAFETY: the replica's slot, read after its stream drained (PC_REPLICA_SYNC)
                             hash(rt, unsafe { &*x })?
                         } else {
@@ -3872,7 +4341,7 @@ impl Replayer {
                         };
                         if h1.get(i) != Some(&h) && !inner(b, i) {
                             let st = &b.steps[i];
-                            let got_meta = if on_rep { rt.remote.as_deref().and_then(|r| r.replica_slot(o)).map(|c| c.meta) } else { Some(b.slots[o as usize].meta) };
+                            let got_meta = if on_rep { rt.remote.as_deref().and_then(|r| r.replica_slot(d, o)).map(|c| c.meta) } else { Some(b.slots[o as usize].meta) };
                             let reads: Vec<(u32, CtMeta)> = schedule::rw(b, st).0.into_iter().filter_map(|s| b.slots.get(s as usize).map(|c| (s, c.meta))).collect();
                             let rh: Vec<u64> = schedule::rw(b, st).0.into_iter().filter(|&s| (s as usize) < b.slots.len()).map(|s| hash(rt, &b.slots[s as usize])).collect::<Result<Vec<_>>>()?;
                             eprintln!("[replica-check] step {i}: read-slot hashes with the replica {rh:x?}, alone {:x?}", r1.get(i));
@@ -3904,9 +4373,17 @@ impl Replayer {
                     }
                 }
                 REPLICA_CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else if log_steps() {
+                let mut hk = |i: usize, b: &mut Bound<'a, W>, rt: &mut Rt<'_, 'a, W, M>| -> Result<()> {
+                    let st = &b.steps[i];
+                    let name = format!("={}", b.names[st.var as usize]);
+                    log_words(rt, b, &[(&name, st.out)])
+                };
+                issue(rt, b, false, &mut info, Some(&mut hk), None)?;
             } else {
                 issue(rt, b, self.cfg.check_meta, &mut info, None, sched)?;
             }
+            log_words(rt, b, &b.outputs.iter().map(|o| (o.0.as_str(), o.1)).collect::<Vec<_>>())?;
             self.stats.eager += 1;
             self.stats.pairs += info.pairs[0];
             self.stats.pairs_split += info.pairs[1];
@@ -3917,6 +4394,11 @@ impl Replayer {
         let dynamic: Vec<u32> = b.dynamic.iter().copied().collect();
         let rows = slot_rows(b);
         let hit = b.graphs.iter().position(|g| g.dynamic == dynamic && g.stream_base == b.stream_base && g.slot_rows == rows && g.pt_rows.len() == b.pts.len() && g.pt_rows.iter().zip(&b.pts).all(|(r, p)| *r == p.rows));
+        // PC_REPLICA_CHECK=graph: what this device alone computes from the same inputs, compared after the replay
+        let alone = match hit {
+            Some(_) if graph_check() && sched.is_some_and(|s| s.replica.is_some()) => Some(run_alone(rt, b, &mut info)?),
+            _ => None,
+        };
         if let Some(gi) = hit {
             // the dynamic steps need the Bound mutably: take the captured block out while it replays
             let g = b.graphs.remove(gi);
@@ -3957,6 +4439,15 @@ impl Replayer {
             }
             b.graphs.insert(gi, g);
             res?;
+            if let Some(want) = alone {
+                rt.ex.compute.sync()?;
+                for (k, (nm, sl, _)) in b.outputs.iter().enumerate() {
+                    if ct_words(rt, &b.slots[*sl as usize])? != want[k] {
+                        return Err(rerr(&b.label, format!("PC_REPLICA_CHECK=graph: output {k} ({nm}) differs with the replica")));
+                    }
+                }
+                REPLICA_CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             self.stats.replays += 1;
             info.served = Served::Replayed;
             info.host_us = t0.elapsed().as_secs_f64() * 1e6;
@@ -4010,6 +4501,7 @@ impl Replayer {
                 Ok((lo, hi)) => {
                     let mut err: Option<Error> = None;
                     let mut scratch = RunInfo { served: Served::Eager, host_us: 0.0, launch_us: 0.0, meta_mismatches: 0, first_mismatches: vec![], pairs: [0; 2], fused: 0 };
+                    rt.between = None;
                     let r = s.capture(|_| {
                         issue_range(rt, b, lo, hi, false, &mut scratch, None, sched).map_err(|e| {
                             err = Some(e);
@@ -4048,9 +4540,9 @@ impl Replayer {
                             // ownership: the replica's copies of the outputs it leaves there (written when the step
                             // runs between the graphs) take them too, for the segments captured after it
                             if let (Some(own), Some(rm)) = (sched.and_then(|s| s.replica.as_ref()).and_then(|rs| rs.own.get(d)), rt.remote.as_deref_mut()) {
-                                for &sl in own {
+                                for &(sl, d) in own {
                                     if let Some(&(_, mo)) = m.outs.iter().find(|(o, _)| *o == sl) {
-                                        if let Err(e) = rm.replica_set_meta(sl, mo) {
+                                        if let Err(e) = rm.replica_set_meta(d, sl, mo) {
                                             failed = Some(e);
                                         }
                                     }

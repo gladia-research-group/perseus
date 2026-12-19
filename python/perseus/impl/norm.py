@@ -214,6 +214,13 @@ def _rms_spru(rt, x2, xs, cfg: NormCfg, c: float, xg=None):
     returns its slot mean b m2 in every slot, one conjugation keeps the real part (2 b = s: s m2), and the Chebyshev
     seed runs on u = s (m2 + eps c^2) - o in [-1, 1], the normalised argument rms_norm's seed takes on S / d.
     `xg`: the input times its gamma (rms_norm's post-norm gamma), the product the inverse root scales (xs without)."""
+    inv = _rms_inv_spru(rt, x2, xs, cfg, c)
+    rt.ops.bootstrap_hint(inv, rt.ops.headroom(4))
+    return rt.ops.mult(xs if xg is None else xg, inv)
+
+
+def _rms_inv_spru(rt, x2, xs, cfg: NormCfg, c: float):
+    """_rms_spru's inverse root."""
     ops, d = rt.ops, rt.dims
     _a, _b, s, o = _spru_consts(cfg, d)
     (_ka, _fa), (kb, fb) = _spru_items(cfg, d, c)
@@ -223,11 +230,42 @@ def _rms_spru(rt, x2, xs, cfg: NormCfg, c: float, xg=None):
     init = eval_chebyshev(ops, u, cfg.cheb_coeffs, -1.0, 1.0)
     if cfg.cheb_nr_iters > 0:
         S = ops.add(ops.mult(u, d.dim / s), d.dim * o / s)             # sum (c x)^2 + d eps c^2, rms_norm's S
-        inv = inv_sqrt_newton_d2(ops, S, init, cfg.cheb_nr_iters, 1.0 / (d.dim * cfg.inv_out_scale * cfg.inv_out_scale))
-    else:
-        inv = init
+        return inv_sqrt_newton_d2(ops, S, init, cfg.cheb_nr_iters, 1.0 / (d.dim * cfg.inv_out_scale * cfg.inv_out_scale))
+    return init
+
+
+def rms_norm_late(rt, x, cfg: NormCfg, pos: int):
+    """RMSNorm's two factors apart, (c x on the lanes, its inverse root): their product is rms_norm's output. A caller
+    whose next step is linear applies the root, a broadcast constant, to the linear's outputs: the linear then waits
+    neither for the mean square nor for the series. The mean square comes from one 1-slot refresh (_rms_spru, whatever
+    cfg.spru says), so x itself may sit at the bottom of the chain."""
+    ops, d = rt.ops, rt.dims
+    if not (cfg.cheb_coeffs and ops.ln_cheb):
+        raise ValueError("rms_norm_late: needs the config's Chebyshev seed (cheb_coeffs) and LN_CHEB=1")
+    c = math.sqrt(cfg.c_eff_sq(pos))
+    x2 = im_cleanse(ops, x)
+    xs = rt.mult_mask(x2, ("ln.center", c), lambda: active_token_mask(d.N, d.dim, d.t, 0.5 * c))
+    return xs, _rms_inv_spru(rt, x2, xs, cfg, c)
+
+
+def _rms_fold(ops, cfg: NormCfg) -> bool:
+    """RMS_AFFINE_FOLD=1 (off by default; only the seeds that take no Newton iteration, which reads the sum itself)."""
+    return bool(getattr(ops, "rms_affine_fold", False)) and cfg.cheb_nr_iters <= 0
+
+
+def _rms_inv_folded(rt, x2, cfg: NormCfg, c: float):
+    """rms_norm's inverse root with the seed's input map folded into the mask in front of the square: the sum over
+    (sqrt(s / d) c x)^2 is s m2, so u = s (m2 + eps c^2) - o reaches the series on [-1, 1] without its affine product (one
+    level less on the norm's path). The final product keeps the plain mask (a second plaintext product at the same
+    level)."""
+    ops, d = rt.ops, rt.dims
+    _a, _b, s, o = _spru_consts(cfg, d)
+    k = math.sqrt(s / d.dim)
+    z = ops.square(rt.mult_mask(x2, ("ln.center.fold", c, k), lambda: active_token_mask(d.N, d.dim, d.t, 0.5 * c * k)))
+    u = ops.tag_reduce(rotsum(ops, z, 1, d.N), 1)                      # broadcast constant
+    inv = eval_chebyshev(ops, ops.add(u, s * cfg.epsilon * c * c - o), cfg.cheb_coeffs, -1.0, 1.0)
     ops.bootstrap_hint(inv, ops.headroom(4))
-    return ops.mult(xs if xg is None else xg, inv)
+    return inv
 
 
 def rms_norm(rt, x, cfg: NormCfg, pos: int, gamma=None, tag: str | None = None):
@@ -255,6 +293,8 @@ def rms_norm(rt, x, cfg: NormCfg, pos: int, gamma=None, tag: str | None = None):
         xg = rt.mult_mask(x2, (tag, "gamma", c), lambda: lane_vec(0.5 * c * g, N, t))
     if cfg.spru and ops.ln_cheb:
         return _rms_spru(rt, x2, xs, cfg, c, xg)
+    if _rms_fold(ops, cfg):
+        return ops.mult(xg, _rms_inv_folded(rt, x2, cfg, c))
     S = ops.tag_reduce(rotsum(ops, ops.square(xs), 1, N), 1)       # broadcast constant
     S = ops.add(S, dr * cfg.epsilon * c2)
     init = eval_chebyshev(ops, S, cfg.cheb_coeffs, dr * cfg.cheb_lo, dr * cfg.cheb_hi)

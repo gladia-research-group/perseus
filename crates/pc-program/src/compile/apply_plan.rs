@@ -89,6 +89,9 @@ impl<'a> Lower<'a> {
         let in_meta = self.meta(input);
         let p = &self.plan.file;
         let mut route = self.env.route_tagged(site_var, self.plan, self.tags.get(name));
+        if route.slots > 0 && captured.is_none() && !self.tags.get(name).is_some_and(|t| t.known()) {
+            eprintln!("[compile] {name}: refreshed on {} slots by the plan, its period unknown (a longer one is averaged away)", route.slots);
+        }
         if captured.is_none() {
             route = self.keep_planned_landing(name, site_var, &in_meta, route);
             route = self.shrink_periodic(name, &in_meta, route);
@@ -262,6 +265,32 @@ impl<'a> Lower<'a> {
             && self.sh.bootstrap(input, &r).is_ok_and(|x| b.stc_first_fallback.is_some_and(|f| (x.out.level, x.out.deg) == (f.level, f.deg)))
     }
 
+    /// `v` dropped to `to` for a linear map (`compile::sink`), one copy for all the map's readers: `scaled` on that
+    /// level's own scale, else on its own (the pending rescale paid first).
+    fn sunk(&mut self, done: &mut HashMap<(VarId, u32), VarId>, v: VarId, to: u32, scaled: bool, origin: &Origin) -> Result<VarId, String> {
+        if let Some(&d) = done.get(&(v, to)) {
+            return Ok(d);
+        }
+        let name = self.vars[v as usize].name.clone();
+        let mut x = v;
+        if scaled && self.meta(x).level < to {
+            self.acct.rescales += 1; // an op the graph does not have, as the rescales
+            x = self.emit(Kind::LevelTo(to), vec![x], &[format!("{name}~snk")], origin.clone())?[0];
+            done.insert((v, to), x);
+            return Ok(x);
+        }
+        if self.meta(x).deg == 2 {
+            self.acct.rescales += 1;
+            x = self.emit(Kind::Rescale, vec![x], &[format!("{name}~snr")], origin.clone())?[0];
+        }
+        if self.meta(x).level < to {
+            self.acct.rescales += 1;
+            x = self.emit(Kind::DropTo(to), vec![x], &[format!("{name}~snk")], origin.clone())?[0];
+        }
+        done.insert((v, to), x);
+        Ok(x)
+    }
+
     /// The wrapper's op-exit hook on a graph-named output.
     fn exit_hook(&mut self, name: &str) -> Result<(), String> {
         if self.placed_left.remove(name) {
@@ -286,6 +315,7 @@ pub fn lower(
     plan: &BlockPlan,
     r: &Resolved,
     seeds: &HashMap<String, (u32, u8)>,
+    drops: &HashMap<u32, (u32, bool)>,
 ) -> Lowered {
     let mut lw = Lower {
         sh,
@@ -314,15 +344,22 @@ pub fn lower(
         inputs.push(id);
     }
     let unit = sh.unit();
+    let mut dropped: HashMap<(VarId, u32), VarId> = HashMap::new();
     for n in &r.nodes {
         let res: Result<(), String> = (|| {
-            let ins: Vec<VarId> = n
+            let mut ins: Vec<VarId> = n
                 .ins
                 .iter()
                 .map(|x| lw.cur.get(x).copied().ok_or_else(|| format!("reads {x}, which nothing produced")))
                 .collect::<Result<_, _>>()?;
             let out = n.outs[0].clone();
             let origin = Origin::Node(n.idx);
+            if let Some(&(to, scaled)) = drops.get(&n.idx) {
+                for v in ins.iter_mut() {
+                    *v = lw.sunk(&mut dropped, *v, to, scaled, &origin)?;
+                }
+            }
+            let ins = ins;
             let pt_ref = |lw: &mut Lower, p: usize| -> u32 {
                 let d = &r.pts[p];
                 let a = lw.meta(ins[0]);
@@ -363,7 +400,8 @@ pub fn lower(
                     lw.cur.insert(out.clone(), ins[0]);
                     None
                 }
-                RKind::LevelReduce { target } => {
+                RKind::LevelReduce { target, scaled: true } if *target > lw.meta(ins[0]).level => leaf(Kind::LevelTo(*target)),
+                RKind::LevelReduce { target, .. } => {
                     if *target > lw.meta(ins[0]).level && lw.meta(ins[0]).deg == 2 {
                         // the device's drop moves the level only, so a pending rescale paid after it would divide by
                         // the prime of the level it was dropped to: the rescale is paid first (measured on Gemma-2's

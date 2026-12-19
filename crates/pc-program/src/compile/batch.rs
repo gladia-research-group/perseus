@@ -204,6 +204,14 @@ pub fn batch(p: &mut Program, k_max: u32, schedule: Schedule, cf_free: bool, pai
 
 /// `Schedule::Siblings`' grouping pass (see there).
 fn pull(p: &mut Program, k_max: usize, cf_free: bool, pair: Option<Pairing>) {
+    // PC_KBATCH_ROT: the conjugations, and the rotations of a value rotated once (several share its ModUp instead); none
+    // of an accumulation of two or more
+    let mut turns: HashMap<VarId, usize> = HashMap::new();
+    let mut summed: HashSet<VarId> = HashSet::new();
+    if super::press::kbatch_rot() {
+        p.ops.iter().filter(|o| matches!(o.kind, Kind::Rotate(k) if k != 0)).for_each(|o| *turns.entry(o.ins[0]).or_default() += 1);
+        summed = super::press::summed(p);
+    }
     let ops = std::mem::take(&mut p.ops);
     let n = ops.len();
     let mut prod: HashMap<VarId, usize> = HashMap::new();
@@ -221,10 +229,12 @@ fn pull(p: &mut Program, k_max: usize, cf_free: bool, pair: Option<Pairing>) {
             d
         })
         .collect();
+    let alone = |o: &Op| super::press::kbatch_rot() && o.pre.is_empty() && !summed.contains(&o.outs[0]) && (matches!(o.kind, Kind::Conjugate) || turns.get(&o.ins[0]) == Some(&1));
     let keys: Vec<Option<String>> = ops
         .iter()
         .map(|o| match &o.kind {
             Kind::RotateSum(_) | Kind::Mult | Kind::Square => key(p, o, None, cf_free, pair),
+            Kind::Rotate(_) | Kind::Conjugate if alone(o) => key(p, o, None, cf_free, pair),
             Kind::Bootstrap(_) if paired(p, o, pair) => None,
             Kind::Bootstrap(s) if p.bts_sites[*s as usize].route.slots == 0 && (p.bts_sites[*s as usize].route.stc_first || pull_dense()) => key(p, o, None, cf_free, pair),
             _ => None,

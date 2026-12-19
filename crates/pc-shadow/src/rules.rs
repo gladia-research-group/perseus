@@ -389,6 +389,18 @@ impl Shadow {
         let a = if a.deg == 2 && level > a.level { self.rescale(a).map_or(*a, |r| r.out) } else { *a };
         Recipe { pre: vec![], out: CtMeta { level: a.level.max(level), ..a }, consts: None }
     }
+    /// `a` at `level` (below its own, the pending rescale paid) on that level's own scale: the adjustment an add of a
+    /// value standing there makes of its other operand (scalar, rescale, drop). One level of the way goes to the scalar.
+    pub fn level_to(&self, a: &CtMeta, level: u32) -> Result<Recipe> {
+        let fx = self.fx();
+        let top = top_limb(self.cfg.chain, level)? as i32;
+        let (mut fa, to) = (self.to_f(a)?, FMeta { top, nl: 1, nf: fx.sf(top)? });
+        let mut steps = Vec::new();
+        if !fx.adjust_add(&mut fa, &to, &mut steps)? || (fa.top, fa.nl) != (to.top, to.nl) {
+            return Err(rule("level_to", format!("({}, {}) does not reach level {level}", a.level, a.deg)));
+        }
+        Ok(Recipe { pre: self.pre(Operand::A, &steps)?, out: self.from_f(&fa, a, a.tag)?, consts: None })
+    }
     /// Pay a pending rescale now (the wrapper's realize / plan `rescale_after` anchor).
     pub fn realize(&self, a: &CtMeta) -> Result<Recipe> {
         if a.deg == 2 {

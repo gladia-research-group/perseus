@@ -33,6 +33,18 @@ fn fifo() -> bool {
     *V.get_or_init(|| matches!(std::env::var("PC_ALLOC_FIFO").as_deref().map(str::trim), Ok("1") | Ok("on")))
 }
 
+/// PC_ALLOC_SPARE=<GB> (default 0; the two-GPU decodes set 2): the bytes of extra slots a block may take so
+/// that none is written again while a slot freed longer ago, or a new one, would do. Devices hold a block's slots by the
+/// same numbers: a value on its way to another device keeps its slot there and here from being written, and a slot
+/// reused right after its last read makes one device wait for a copy the other is not ready to take.
+fn spare() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let gb = std::env::var("PC_ALLOC_SPARE").ok().and_then(|v| v.trim().parse::<f64>().ok()).unwrap_or(0.0);
+        (gb.max(0.0) * 1e9) as u64
+    })
+}
+
 fn assign(p: &mut Program, n_q: u32, bytes_per_limb: u64, uniform: bool) {
     let bytes_of = |p: &Program, v: VarId| -> u64 { 2 * (n_q.saturating_sub(p.vars[v as usize].meta.level)) as u64 * bytes_per_limb };
     let keep: BTreeSet<VarId> = p.outputs.iter().copied().collect();
@@ -47,13 +59,27 @@ fn assign(p: &mut Program, n_q: u32, bytes_per_limb: u64, uniform: bool) {
     // freed it, else 0: by slot number)
     let mut free: BTreeSet<(u64, u64, u32)> = BTreeSet::new();
     let mut stamp: Vec<u64> = vec![];
-    let fifo = fifo();
+    let mut spare = spare();
+    let spare_on = spare > 0;
+    let fifo = fifo() || spare_on;
     let mut live: u64 = 0;
     let mut live_peak: u64 = 0;
     let max_bytes = (0..p.vars.len()).map(|v| bytes_of(p, v as VarId)).max().unwrap_or(0);
-    let take = |p: &mut Program, v: VarId, slot_bytes: &mut Vec<u64>, free: &mut BTreeSet<(u64, u64, u32)>, live: &mut u64| {
+    let mut take = |p: &mut Program, v: VarId, slot_bytes: &mut Vec<u64>, free: &mut BTreeSet<(u64, u64, u32)>, live: &mut u64| {
         let need = bytes_of(p, v);
-        let s = match free.range((need, 0, 0)..).next().copied() {
+        // the spare bytes first (a new slot), then the slot of a fitting size freed longest ago
+        let fresh = spare >= need && need > 0;
+        let held = if fresh {
+            None
+        } else if spare_on {
+            free.range((need, 0, 0)..).min_by_key(|e| (e.1, e.0, e.2)).copied()
+        } else {
+            free.range((need, 0, 0)..).next().copied()
+        };
+        if fresh {
+            spare -= need;
+        }
+        let s = match held {
             Some(e) => {
                 free.remove(&e);
                 e.2

@@ -16,7 +16,7 @@ use crate::session::{M, W};
 use pc_core::pcmm_keys::PcmmKeys;
 use pc_gpu::bts::stc_first::StcFirstRoute;
 use pc_gpu::bts::BtsCx;
-use pc_gpu::matmul::pcmm::{finish_groups, finish_groups_split, gather_planes, gather_planes_rows, joint_outputs, linear, linear_joint, linear_per_input, linear_rows, LinearHooks, LinearOpts, Pcmm, PcmmCalib, PcmmCfg, PcmmLinear, PcmmShape, WeightBuf};
+use pc_gpu::matmul::pcmm::{even_parts, finish_groups, finish_groups_parts, gather_planes, gather_planes_rows, joint_outputs, linear, linear_joint, linear_per_input, linear_rows, LinearHooks, LinearOpts, Pcmm, PcmmCalib, PcmmCfg, PcmmLinear, PcmmShape, WeightBuf};
 use pc_gpu::{Ct, CtBuf, MemPlan};
 use pc_program::bind::FinishStep;
 use pc_program::replay::{copy_ct, FinishExec};
@@ -87,6 +87,8 @@ pub(crate) struct PcmmPlan {
     /// PC_JOINT_LINEAR (`fit`): per linear, the outputs this device computes and those the remote device computes
     /// (`joint_outputs` of the balanced groups); a linear whose finishes split differently in two programs is absent
     pub joint: BTreeMap<String, (Vec<usize>, Vec<usize>)>,
+    /// How many of a joint linear's far outputs each helper device holds, in order (one helper: all of them).
+    pub shares: BTreeMap<String, Vec<usize>>,
     /// PC_REDUCE_SPLIT (`fit`): the joint linears split by input blocks instead (`linear_rows`: more input than output
     /// blocks)
     pub rows: std::collections::BTreeSet<String>,
@@ -103,7 +105,7 @@ pub(crate) fn rows_here(n_in: usize) -> usize {
 /// `0` / `off` = off.
 pub(crate) fn joint_linear() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PC_REMOTE_DEVICE").is_ok_and(|v| !v.trim().is_empty()) && remote_finish() && finish_balance() && pc_program::replay::default_on("PC_JOINT_LINEAR"))
+    *ON.get_or_init(|| std::env::var("PC_REMOTE_DEVICE").is_ok_and(|v| !v.trim().is_empty()) && remote_finish() && finish_balance() && pc_program::lanes::default_on("PC_JOINT_LINEAR"))
 }
 
 /// What the remote device needs for joint linears: its engine's shapes (the far sub-shapes), the keys, each linear's
@@ -115,6 +117,19 @@ pub(crate) struct RemotePcmmSpec {
     pub max_in: usize,
     pub max_groups: usize,
     pub batch: usize,
+}
+
+/// How many outputs each helper's groups hold (`finish_groups_parts`: `parts` = the far groups per helper).
+fn helper_outputs(groups: &[Vec<usize>], parts: &[usize]) -> Vec<usize> {
+    let mut at = groups.len() - parts.iter().sum::<usize>();
+    parts
+        .iter()
+        .map(|&p| {
+            let n = groups[at..at + p].iter().map(Vec::len).sum();
+            at += p;
+            n
+        })
+        .collect()
 }
 
 /// The distinct PCMM linears a program's finishes name (op order).
@@ -158,7 +173,7 @@ impl PcmmPlan {
         let max_in = lins.iter().map(|l| l.shape.n_in).max().unwrap_or(0);
         let max_out = lins.iter().map(|l| l.shape.n_out).max().unwrap_or(0);
         let batch = batch.max(1);
-        Ok(PcmmPlan { cfg: PcmmCfg { shapes, ..PcmmCfg::default() }, lins, max_in, max_out, opts: LinearOpts { cf, ..LinearOpts::default() }, batch, batch_drops, max_groups: max_out, pool: None, joint: BTreeMap::new(), rows: Default::default() })
+        Ok(PcmmPlan { cfg: PcmmCfg { shapes, ..PcmmCfg::default() }, lins, max_in, max_out, opts: LinearOpts { cf, ..LinearOpts::default() }, batch, batch_drops, max_groups: max_out, pool: None, joint: BTreeMap::new(), shares: BTreeMap::new(), rows: Default::default() })
     }
 
     /// Size the service outputs for the finishes of `progs`: the most groups any of them splits into.
@@ -171,7 +186,7 @@ impl PcmmPlan {
                         if let Some(d) = Desc::parse(d) {
                             g = g.max(finish_groups(&d.drops(), self.batch, self.batch_drops).map_err(crate::session::gerr)?.len());
                             // the balanced split (PC_FINISH_BALANCE) may form a group more per drop class
-                            g = g.max(finish_groups_split(&d.drops(), self.batch, self.batch_drops).map_err(crate::session::gerr)?.0.len());
+                            g = g.max(finish_groups_parts(&d.drops(), self.batch, self.batch_drops, crate::remote::devices()).map_err(crate::session::gerr)?.0.len());
                         }
                     }
                 }
@@ -180,14 +195,18 @@ impl PcmmPlan {
         self.max_groups = if g == 0 { self.max_out } else { g };
         // PC_JOINT_LINEAR: each linear's output split (the balanced groups), the same in every program or none
         if joint_linear() && !std::env::var("PC_PCMM_WEIGHTS_PER_PROGRAM").map(|v| !v.is_empty() && v != "0").unwrap_or(false) {
-            let mut seen: BTreeMap<String, Option<(Vec<usize>, Vec<usize>)>> = BTreeMap::new();
+            let mut seen: BTreeMap<String, Option<(Vec<usize>, Vec<usize>, Vec<usize>)>> = BTreeMap::new();
             for p in progs {
                 for op in &p.ops {
                     for m in op.members() {
                         if let pc_program::Kind::Finish { desc: Some(d), .. } = &m.kind {
                             if let Some(d) = Desc::parse(d) {
-                                let (gs, n_far) = finish_groups_split(&d.drops(), self.batch, self.batch_drops).map_err(crate::session::gerr)?;
-                                let split = (n_far > 0 && n_far < gs.len()).then(|| joint_outputs(&gs, n_far));
+                                let (gs, parts) = finish_groups_parts(&d.drops(), self.batch, self.batch_drops, crate::remote::devices()).map_err(crate::session::gerr)?;
+                                let n_far = parts.iter().sum::<usize>();
+                                let split = (n_far > 0 && n_far < gs.len()).then(|| {
+                                    let (h, f) = joint_outputs(&gs, n_far);
+                                    (h, f, helper_outputs(&gs, &parts))
+                                });
                                 let e = seen.entry(d.linear.clone()).or_insert_with(|| split.clone());
                                 if *e != split {
                                     *e = None;
@@ -197,7 +216,12 @@ impl PcmmPlan {
                     }
                 }
             }
-            self.joint = seen.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect();
+            for (k, v) in seen {
+                if let Some((h, f, per)) = v {
+                    self.shares.insert(k.clone(), per);
+                    self.joint.insert(k, (h, f));
+                }
+            }
             for l in &self.lins {
                 if let Some((h, f)) = self.joint.get(&l.name) {
                     for sub in [PcmmShape { n_out: h.len(), ..l.shape }, PcmmShape { n_out: f.len(), ..l.shape }] {
@@ -242,17 +266,17 @@ impl PcmmPlan {
         Ok(())
     }
 
-    /// The remote device's share of the joint linears (None: none planned).
-    pub fn remote_spec(&self, keys: &[PcmmKeys]) -> Option<RemotePcmmSpec> {
+    /// Helper `h`'s share of the joint linears (None: none planned).
+    pub fn remote_spec(&self, keys: &[PcmmKeys], h: usize) -> Option<RemotePcmmSpec> {
         if self.joint.is_empty() {
             return None;
         }
         let mut far = BTreeMap::new();
         let mut shapes: Vec<PcmmShape> = vec![];
         for l in &self.lins {
-            if let Some((_, f)) = self.joint.get(&l.name) {
+            if let Some(n) = self.shares.get(&l.name).and_then(|per| per.get(h)).copied().filter(|&n| n > 0) {
                 // a row-split linear: the remote device's inputs (the last ones), every output
-                let sub = if self.rows.contains(&l.name) { PcmmShape { n_in: l.shape.n_in / 2, ..l.shape } } else { PcmmShape { n_out: f.len(), ..l.shape } };
+                let sub = if self.rows.contains(&l.name) { PcmmShape { n_in: l.shape.n_in / 2, ..l.shape } } else { PcmmShape { n_out: n, ..l.shape } };
                 if !shapes.contains(&sub) {
                     shapes.push(sub);
                 }
@@ -323,6 +347,8 @@ pub(crate) struct Served {
 pub(crate) struct PcmmRt {
     pub pcmm: Pcmm<'static, 'static, W>,
     pub lins: BTreeMap<String, Served>,
+    /// `PcmmPlan::shares`
+    pub shares: BTreeMap<String, Vec<usize>>,
     /// the weight buffers, their shapes and the linear each holds (pooled: per shape, reassigned on upload)
     pub bufs: Vec<WeightBuf<'static>>,
     pub buf_shape: Vec<PcmmShape>,
@@ -416,7 +442,7 @@ impl PcmmRt {
         let outs = (0..plan.max_groups).map(|_| ct(plan.batch)).collect::<PyResult<Vec<_>>>()?;
         let pooled = plan.pool.is_some();
         let prof = if finish_profile() { Some((0..6).map(|_| pc_cuda::Event::timing(dev)).collect::<Result<Vec<_>, _>>().map_err(|x| e(x.into()))?) } else { None };
-        Ok(PcmmRt { pcmm, lins, bufs, buf_shape, owner, pooled, ins, outs, opts: plan.opts, batch: plan.batch, batch_drops: plan.batch_drops, calls: 0, groups: 0, outputs: 0, keygen_s, pins: HashMap::new(), prof, lt })
+        Ok(PcmmRt { pcmm, lins, shares: plan.shares, bufs, buf_shape, owner, pooled, ins, outs, opts: plan.opts, batch: plan.batch, batch_drops: plan.batch_drops, calls: 0, groups: 0, outputs: 0, keygen_s, pins: HashMap::new(), prof, lt })
     }
 
     /// Upload one linear's digit planes `[nw][rows_out][rows_in]` int8 (synchronous on the compute lane, so after the
@@ -502,14 +528,19 @@ impl PcmmRt {
         Ok(n)
     }
 
-    /// A joint linear's remote outputs' planes (None: not a joint linear).
-    pub fn joint_far_planes(&self, name: &str, planes: &[u8]) -> PyResult<Option<Vec<u8>>> {
+    /// Helper `h`'s planes of a joint linear: its far outputs' (None: not a joint linear, or no output there).
+    pub fn joint_far_planes(&self, name: &str, planes: &[u8], h: usize) -> PyResult<Option<Vec<u8>>> {
         if let Some(sv) = self.lins.get(name).filter(|sv| sv.rows.is_some()) {
             let far: Vec<usize> = (rows_here(sv.lin.shape.n_in)..sv.lin.shape.n_in).collect();
             return Ok(Some(gather_planes_rows(planes, &sv.lin.shape, &far).map_err(crate::session::gerr)?.0));
         }
         match self.lins.get(name).and_then(|sv| sv.joint.as_ref().map(|j| (sv, j))) {
-            Some((sv, (_, f, _, _))) => Ok(Some(gather_planes(planes, &sv.lin.shape, f).map_err(crate::session::gerr)?.0)),
+            Some((sv, (_, f, _, _))) => {
+                let per = self.shares.get(name).cloned().unwrap_or_else(|| vec![f.len()]);
+                let Some(&n) = per.get(h).filter(|&&n| n > 0) else { return Ok(None) };
+                let at: usize = per[..h].iter().sum();
+                Ok(Some(gather_planes(planes, &sv.lin.shape, &f[at..at + n]).map_err(crate::session::gerr)?.0))
+            }
             None => Ok(None),
         }
     }
@@ -576,7 +607,7 @@ pub(crate) fn finish_balance() -> bool {
 /// (SANA 2 GPUs: -6.9 % per image, ABBA 11-24).
 pub(crate) fn per_input_far() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| pc_program::replay::default_on("PC_PER_INPUT_FAR"))
+    *ON.get_or_init(|| pc_program::lanes::default_on("PC_PER_INPUT_FAR"))
 }
 
 /// `PC_FINISH_PROFILE=1` (eager runs only: it waits for each finish): per PCMM / CCMM finish, a `[finprof]` line with
@@ -587,9 +618,9 @@ pub(crate) fn finish_profile() -> bool {
 }
 
 /// Ownership (PC_OWN): the output slots of finish `f` a joint linear refreshes on the remote device (its balanced
-/// split's far groups, in group-member order), which `joint_far` can leave in the replica's slots too; empty for any
-/// other linear.
-pub(crate) fn owned_far(rt: &PcmmRt, f: &FinishStep) -> Vec<u32> {
+/// split's far groups, in group-member order) and that device, which `joint_far` can leave in its replica's slots too;
+/// empty for any other linear.
+pub(crate) fn owned_far(rt: &PcmmRt, f: &FinishStep) -> Vec<(u32, u8)> {
     if !(remote_finish() && finish_balance()) {
         return vec![];
     }
@@ -599,15 +630,17 @@ pub(crate) fn owned_far(rt: &PcmmRt, f: &FinishStep) -> Vec<u32> {
         Some(v) if v.len() != d.n_out => return vec![],
         _ => d.drops(),
     };
-    let Ok((groups, n)) = finish_groups_split(&drops, rt.batch, rt.batch_drops) else { return vec![] };
+    let Ok((groups, parts)) = finish_groups_parts(&drops, rt.batch, rt.batch_drops, crate::remote::devices()) else { return vec![] };
+    let n = parts.iter().sum::<usize>();
     if n == 0 || n >= groups.len() || joint_outputs(&groups, n) != (h.clone(), fo.clone()) {
         return vec![];
     }
-    groups[groups.len() - n..].iter().flatten().filter_map(|&m| f.outs.get(m).copied()).collect()
+    let of = helper_outputs(&groups, &parts).into_iter().enumerate().flat_map(|(h, k)| std::iter::repeat_n(h as u8 + 1, k));
+    groups[groups.len() - n..].iter().flatten().zip(of).filter_map(|(&m, d)| f.outs.get(m).map(|&s| (s, d))).collect()
 }
 
 impl<'r> FinishExec<'static, W, M> for PcmmExec<'r> {
-    fn finish(&mut self, cx: &mut BtsCx<'_, 'static, W, M>, f: &FinishStep, slots: &mut [Ct<'static, W>], remote: Option<&mut dyn pc_program::replay::RemoteLane<'static, W, M>>) -> pc_program::Result<()> {
+    fn finish(&mut self, cx: &mut BtsCx<'_, 'static, W, M>, f: &FinishStep, slots: &mut [Ct<'static, W>], mut remote: Option<&mut dyn pc_program::replay::RemoteLane<'static, W, M>>) -> pc_program::Result<()> {
         let d = Desc::parse(&f.desc).ok_or_else(|| ferr(f, "not a PCMM descriptor (this session serves PCMM finishes only)"))?;
         let PcmmRt { pcmm, lins, bufs, ins, outs, opts, calls, batch, batch_drops, groups: n_groups, outputs: n_outputs, prof, .. } = &mut *self.rt;
         let sv = lins.get(&d.linear).ok_or_else(|| ferr(f, format!("linear {} not declared at Session setup (pcmm=)", d.linear)))?;
@@ -631,11 +664,19 @@ impl<'r> FinishExec<'static, W, M> for PcmmExec<'r> {
         };
         // with the finish split and PC_FINISH_BALANCE: each drop class halved between the devices (`finish_groups_split`)
         let far_on = remote.as_deref().is_some_and(|r| remote_finish() && r.has_finish());
+        let devices = remote.as_deref().map_or(1, |r| r.devices());
         let (groups, n_far) = if far_on && finish_balance() {
-            let (g, n) = finish_groups_split(&drops, *batch, *batch_drops)?;
-            (g, Some(n))
+            let (g, parts) = finish_groups_parts(&drops, *batch, *batch_drops, devices)?;
+            if let Some(r) = remote.as_deref_mut() {
+                r.far_parts(&parts);
+            }
+            (g, Some(parts.iter().sum::<usize>()))
         } else {
-            (finish_groups(&drops, *batch, *batch_drops)?, None)
+            let g = finish_groups(&drops, *batch, *batch_drops)?;
+            if let Some(r) = remote.as_deref_mut() {
+                r.far_parts(&even_parts(g.len(), devices)[1..]);
+            }
+            (g, None)
         };
         if groups.len() > outs.len() {
             return Err(ferr(f, format!("{} finish groups, the service holds {} output ciphertexts (PcmmPlan::fit)", groups.len(), outs.len())));
@@ -665,7 +706,7 @@ impl<'r> FinishExec<'static, W, M> for PcmmExec<'r> {
                 // PC_JOINT_LINEAR: each device's outputs' product on its own planes (the groups must be the planned split)
                 (Some((h, fo, bh, bf)), Some(fg)) if n_far.is_some_and(|n| joint_outputs(&groups, n) == (h.clone(), fo.clone())) && pc_gpu::matmul::pcmm::GroupOffload::joint(fg, &lin.name) => {
                     // ownership: the far groups' output slots, in their order there
-                    if !fg.lane.own_wanted().is_empty() {
+                    if fg.lane.own_wanted() {
                         let n_here = groups.len() - n_far.unwrap_or(0);
                         fg.lane.own_next(groups[n_here..].iter().flatten().map(|&m| f.outs[m]).collect(), lin.shift);
                     }

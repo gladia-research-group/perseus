@@ -31,7 +31,8 @@ pub enum RKind {
     /// `level_hint(lvl_cap)`: a recorded no-op the planner reads as a cap.
     LevelHint { cap: u32 },
     /// `drop_to_level(t)`; v1 records no target: the captured output level is used.
-    LevelReduce { target: u32 },
+    /// `scaled`: onto the target level's own scale, so a sum with states encrypted there holds.
+    LevelReduce { target: u32, scaled: bool },
     /// The code's own refresh (`bootstrap()`): lands at the captured level; `real` = `bootstrap_real()` (the
     /// real-payload route when the runtime has it; v2 `args.route.real`); `slots` = the route the capture took
     /// (`args.route.slots`, None when not recorded).
@@ -298,7 +299,8 @@ pub fn resolve(bg: &BlockGraph, pcmm_calib: &BTreeMap<String, f64>) -> Result<Re
                     .or(n.output_level)
                     .and_then(level_u32)
                     .ok_or_else(|| gerr(block, n, "no drop target"))?;
-                RKind::LevelReduce { target: t }
+                let scaled = args.and_then(|a| a.get("own_scale")).and_then(Value::as_bool).unwrap_or(false);
+                RKind::LevelReduce { target: t, scaled }
             }
             "fold_bootstrap" => {
                 need(1)?;

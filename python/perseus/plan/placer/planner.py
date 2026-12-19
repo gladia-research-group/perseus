@@ -262,6 +262,7 @@ class PlanDiagnostics:
     object with the site tuples is only available here.
     """
     cf_clamp: CfClampReport | None = None
+    past_chain: int = 0         # placed refreshes that start past the chain (P3c(chain)): the compile refuses them
 
 
 def _prune_redundant(placer, sim: SimResult, keep=(), chain_cap: float | None = None,
@@ -548,7 +549,8 @@ def _assign_raise_drops(g: Graph, sim: SimResult, placed: set, cfg: PlanConfig,
     return drops, dict(skipped)
 
 
-def _search_raise_drops(g: Graph, sim: SimResult, placer, refresh, cfg: PlanConfig
+def _search_raise_drops(g: Graph, sim: SimResult, placer, refresh, cfg: PlanConfig,
+                        raise_preset: dict[str, int] | None = None
                         ) -> tuple[dict[str, int], dict[str, int], SimResult]:
     """`PlanConfig.raise_drop_search`: per refresh of a raise route (placed sites and fired hints), in program order,
     the largest drop whose re-simulation leaves every hint decision, every block output and cache-write operand, and
@@ -565,9 +567,11 @@ def _search_raise_drops(g: Graph, sim: SimResult, placer, refresh, cfg: PlanConf
             consumers[i] += 1
             if not n.output:
                 stores.add(i)
-    # PLAN_RAISE_PRESET="v:k,...": those sites start the search at drop k, so the block outputs are pinned at the plan
-    # they make (a site whose drop sets the block exit: pinned at the all-zero plan, the earlier sites would lose theirs)
+    # PLAN_RAISE_PRESET="v:k,..." and the caller's `raise_preset` (the chain's exit drops, _ExitRaise): those
+    # sites start the search at drop k, so the block outputs are pinned at the plan they make (a site whose drop sets
+    # the block exit: pinned at the all-zero plan, the earlier sites would lose theirs)
     preset = {v: int(k) for v, k in (e.split(":") for e in os.environ.get("PLAN_RAISE_PRESET", "").split(",") if e)}
+    preset.update(raise_preset or {})
     preset = {v: k for v, k in preset.items() if v in placer.placed}
     for v, k in preset.items():
         sp = refresh.spec(v)
@@ -845,13 +849,15 @@ def plan_block(graph_file: Path | str, cfg: PlanConfig, *,
                hint_force: dict[str, bool] | None = None,
                diagnostics: PlanDiagnostics | None = None,
                final_block: bool = False,
-               entry_map: dict[str, tuple[int, int]] | None = None) -> dict:
+               entry_map: dict[str, tuple[int, int]] | None = None,
+               raise_preset: dict[str, int] | None = None) -> dict:
     """Plan one block's graph.json; returns the plan document, written to disk verbatim.
 
     `diagnostics`, if given, is filled with what must stay OUT of that document (the
     cf_max clamp report); everything else about the plan is in the returned dict.
     `entry_map` ({input position: (level, deg)}, `stage_exit_map` of the previous stage): each stage input enters at
     its own level (position 0 the block input, c the input named pf_in<c>); `entry_level` / `entry_deg` for the rest.
+    `raise_preset` ({site: drop}): refreshes whose raise drop is given (_ExitRaise: the block's exit).
     """
     raw = json.loads(Path(graph_file).read_text(encoding="utf-8"))
     num_nodes_raw = len(raw.get("nodes", []))
@@ -1100,6 +1106,9 @@ def plan_block(graph_file: Path | str, cfg: PlanConfig, *,
                 kept_doc, kept_hints = doc, set(doc.get("hint_fire", []))
                 quality = (kept_sites | kept_hints) if refresh.out_deg == 1 else set()
                 exit_v = doc.get("summary", {}).get("exit_var")
+                exit_s = _exit_site(Path(graph_file), exit_v) if exit_raise_on() and exit_v else None
+                if exit_s and doc.get("raise_drop", {}).get(exit_s):     # the exit's drop is the chain's choice
+                    raise_preset = {exit_s: int(doc["raise_drop"][exit_s])}
                 kept_anchors = (set(doc.get("rescale_after", [])) - quality
                                 - ({exit_v} if cfg.boundary_realize and exit_v else set()))
                 absent = sorted(({p["target_var"] for p in doc.get("placements", []) if p.get("target_var")}
@@ -1249,7 +1258,7 @@ def plan_block(graph_file: Path | str, cfg: PlanConfig, *,
     raise_hist: dict[int, int] = {}
     raise_skipped: dict[str, int] = {}
     if cfg.raise_drop_max > 0 and exact and cfg.raise_drop_search:
-        drops, raise_skipped, sim = _search_raise_drops(g, sim, placer, refresh, cfg)
+        drops, raise_skipped, sim = _search_raise_drops(g, sim, placer, refresh, cfg, raise_preset)
         for k in drops.values():
             raise_hist[k] = raise_hist.get(k, 0) + 1
         if cfg.verbose:
@@ -1394,6 +1403,8 @@ def plan_block(graph_file: Path | str, cfg: PlanConfig, *,
                 + (cfg.level_unit if sim.deg.get(_in, 1) == 2 else 0))
         if _eff > _refresh_env_cap(_n.step):
             _bad_hint.append((_n.output or _in, _eff))
+    if diagnostics is not None:
+        diagnostics.past_chain = len(_bad_chain)
     if _bad_chain:
         _msg = (f"{len(_bad_chain)} placed refresh(es) start past the chain (effective level > {cfg.max_level}): "
                 + ", ".join(f"{v}@{l:g}" for v, l in _bad_chain[:6]))
@@ -1696,6 +1707,108 @@ def _next_entry(s: dict, gf: Path, cfg: PlanConfig, strict: bool) -> tuple[int |
     return lvl, deg
 
 
+def exit_raise_on() -> bool:
+    """PLAN_EXIT_RAISE=1 (_ExitRaise)."""
+    return os.environ.get("PLAN_EXIT_RAISE", "0") not in ("", "0")
+
+
+def _exit_site(gf: Path, exit_var: str) -> str:
+    """The value a refresh of the block's exit takes: the exit itself, or what its closing level cap reads (the cap
+    drops the exit to the next block's reserve; a refresh wants the value before it, at whatever level it has)."""
+    prod = {n.get("output"): n for n in json.loads(Path(gf).read_text(encoding="utf-8")).get("nodes", [])}
+    v = exit_var
+    while v in prod and prod[v]["op_type"] == "level_hint":
+        v = prod[v]["inputs"][0]
+    return v
+
+
+class _ExitRaise:
+    """PLAN_EXIT_RAISE=1: each block planned with a refresh on its exit that lands as many levels higher as the next
+    block leaves unused. A block's raise search pins its exit (it cannot see what the next block needs), so an exit
+    refresh always raises to the chain top. Here it takes the largest drop at which the next block, entered at that
+    landing and with a refresh on its own exit, still needs no refresh more than at drop 0. The plain plan stays when it
+    and the next block from its exit need fewer refreshes in all than with the exit refresh. PLAN_JOBS=n: the trial
+    plans in n processes (the same plans)."""
+
+    def __init__(self, cfg: PlanConfig, table, strict: bool):
+        self.cfg, self.table, self.strict = dataclasses.replace(cfg, verbose=False), table, strict
+        self.jobs = int(os.environ.get("PLAN_JOBS", "1") or 1)
+        self.memo: dict[tuple, tuple[dict | None, float]] = {}
+        self.sites: dict[Path, str] = {}
+
+    def one(self, key: tuple) -> tuple[dict | None, float]:
+        """The plan of `key` = (graph file, entry, exit refresh site or None, its drop, final block) and its refreshes,
+        one that starts past the chain (the compile refuses the plan) counted as many; (None, inf): infeasible."""
+        gf, entry, site, drop, last = key
+        diag = PlanDiagnostics()
+        try:
+            p = plan_block(gf, self.cfg, entry_level=entry[0], entry_deg=entry[1], table=self.table, final_block=last,
+                           force_place={site} if site else None, raise_preset={site: drop} if drop else None,
+                           diagnostics=diag)
+        except PlanInfeasible:
+            return None, math.inf
+        return p, len(p["placements"]) + len(p.get("hint_fire", ())) + 1000.0 * diag.past_chain
+
+    def all(self, keys: list[tuple]) -> list[tuple[dict | None, float]]:
+        todo = [k for k in dict.fromkeys(keys) if k not in self.memo]
+        if self.jobs > 1 and len(todo) > 1:
+            import multiprocessing as mp
+            with mp.get_context("fork").Pool(min(self.jobs, len(todo))) as pool:
+                got = pool.map(_one_exit_plan, [(self.cfg, self.table, self.strict, k) for k in todo], chunksize=1)
+            self.memo.update(zip(todo, got))
+        for k in todo:
+            if k not in self.memo:
+                self.memo[k] = self.one(k)
+        return [self.memo[k] for k in keys]
+
+    def site(self, gf: Path) -> str:
+        if gf not in self.sites:
+            self.sites[gf] = _exit_site(gf, _stage_outputs(gf, self.cfg.level_unit)[-1])
+        return self.sites[gf]
+
+    def plan(self, gf: Path, nxt: Path, entry: tuple, tail_next: bool) -> dict:
+        """The plan of block `gf` entered at `entry`; `nxt` the next block's graph, `tail_next` whether it is the last."""
+        cfg, name = self.cfg, gf.parent.name
+        x, unit = self.site(gf), int(cfg.level_unit) or 1
+        (p0, c0), (f0, cf) = self.all([(gf, entry, None, 0, False), (gf, entry, x, 0, False)])
+        if p0 is None:
+            raise PlanInfeasible(f"{name}: no plan at entry {entry}")
+        if f0 is None or x not in {p["target_var"] for p in f0["placements"]}:
+            return p0
+
+        def exit_of(p: dict) -> tuple:
+            return _next_entry(p["summary"], gf, cfg, self.strict)
+
+        def following(e: tuple) -> tuple:
+            return (nxt, e, None if tail_next else self.site(nxt), 0, tail_next)
+        lv, dg = exit_of(f0)
+        top = cfg.raise_drop_landing_max if cfg.raise_drop_landing_max is not None else cfg.max_level
+        most = min(int(cfg.raise_drop_max), int(top - lv - (unit if dg == 2 else 0)) // unit)
+        ks = [k for k in range(1, most + 1) if not cfg.raise_drop_set or k in cfg.raise_drop_set]
+        got = self.all([following(exit_of(p0)), following((lv, dg))] + [following((lv + k * unit, dg)) for k in ks])
+        n_plain, n0, n_at = got[0][1], got[1][1], dict(zip(ks, (n for _p, n in got[2:])))
+        if c0 + n_plain < cf + n0:
+            log.info(f"[plan] [{name}] exit_raise: no exit refresh ({c0 + n_plain:g} refreshes with the next block, "
+                     f"{cf + n0:g} with it)")
+            return p0
+        for k in reversed(ks):
+            if n_at[k] > n0:
+                continue
+            (fk, ck), = self.all([(gf, entry, x, k, False)])
+            if fk is not None and exit_of(fk) == (lv + k * unit, dg) and ck <= cf:
+                log.info(f"[plan] [{name}] exit_raise: {x} drop {k}, exit {lv + k * unit}/d{dg} ({n0:g} refreshes in the "
+                         f"next block; by drop: {' '.join(f'{j}:{n:g}' for j, n in n_at.items())})")
+                return fk
+        log.info(f"[plan] [{name}] exit_raise: {x} drop 0, exit {lv}/d{dg} ({n0:g} refreshes in the next block; by drop: "
+                 f"{' '.join(f'{j}:{n:g}' for j, n in n_at.items())})")
+        return f0
+
+
+def _one_exit_plan(job: tuple) -> tuple[dict | None, float]:
+    cfg, table, strict, key = job
+    return _ExitRaise(cfg, table, strict).one(key)
+
+
 def plan_graph_dir(graph_dir: Path | str, out_dir: Path | str,
                    cfg: PlanConfig) -> list[dict]:
     graph_dir, out_dir = Path(graph_dir), Path(out_dir)
@@ -1723,6 +1836,9 @@ def plan_graph_dir(graph_dir: Path | str, out_dir: Path | str,
     blocks = sorted((d for d in graph_dir.glob("block_*") if d.is_dir()),
                     key=_block_index)
     prev: dict | None = None
+    # PLAN_EXIT_RAISE=1: a kept-exact pass takes the exit drops of the plan it keeps (plan_block)
+    exits = (_ExitRaise(cfg, table, strict) if exit_raise_on() and cfg.raise_drop_max > 0 and cfg.raise_drop_search
+             and not cfg.keep_placements_exact else None)
     for bd in blocks:
         gf = bd / "graph.json"
         if not gf.is_file():
@@ -1745,10 +1861,14 @@ def plan_graph_dir(graph_dir: Path | str, out_dir: Path | str,
             continue
         # the in-memory diagnostics ride on `summaries` (never on the plan file)
         diag = PlanDiagnostics()
+        nxt = blocks[blocks.index(bd) + 1] if bd != blocks[-1] else None
         try:
-            result = plan_block(gf, cfg, entry_level=entry_level, entry_deg=entry_deg,
-                                table=table, diagnostics=diag, final_block=bd == blocks[-1],
-                                entry_map=entry_map if prev is None else None)
+            if exits is not None and nxt is not None and not (prev is None and entry_map):
+                result = exits.plan(gf, nxt / "graph.json", (entry_level, entry_deg), nxt == blocks[-1])
+            else:
+                result = plan_block(gf, cfg, entry_level=entry_level, entry_deg=entry_deg,
+                                    table=table, diagnostics=diag, final_block=bd == blocks[-1],
+                                    entry_map=entry_map if prev is None else None)
         except PlanInfeasible:
             if prev is None or prev.get("retried") or not prev.get("exit_var"):
                 raise

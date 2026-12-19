@@ -141,6 +141,19 @@ class FheOps:
         # rescale and leaves degree 2, a level for nothing (the prefill join a - i b, the Goldschmidt / Newton 2 - E, the
         # norm's centering)
         self.neg_free = os.environ.get("PF_NEG_FREE", "0") not in ("", "0")
+        # RMS_AFFINE_FOLD=1: rms_norm's seed takes its input already on [-1, 1], the band's map folded into the mask in
+        # front of the square (norm._rms_inv_folded): one level less per norm, one plaintext product more
+        self.rms_affine_fold = os.environ.get("RMS_AFFINE_FOLD", "0") not in ("", "0")
+        # SM_PV_BESIDE=1: P.V on the last reciprocal round's squared scores, beside the round's reciprocal, which takes
+        # the output mask as its numerator; one product joins them (attention._softmax_recip): one level less
+        # after the softmax, and the sum over V leaves the chain of products
+        self.pv_beside = os.environ.get("SM_PV_BESIDE", "0") not in ("", "0")
+        # RMS_LATE=1: the second RMSNorm's inverse root is applied to the gate and up projections' outputs, refreshed
+        # from the residual as it is (norm.rms_norm_late, examples/llama/block.py): that residual needs no refresh
+        self.rms_late = os.environ.get("RMS_LATE", "0") not in ("", "0")
+        # RMS_LATE_LN1: ln_1's inverse root joins after the K / V / Q refresh (attention.cache_kv_push_packed_complex):
+        # the projection waits for neither the mean square nor the series, and the block output needs no refresh
+        self.rms_late1 = os.environ.get("RMS_LATE_LN1", "0") not in ("", "0")
         # (SM_HRS_PACK and CUTMAX_PAIR need a complex payload; a real-slot session runs both unpacked)
         # CUTMAX_PAIR (default 1): two inverse-sigma cascade passes share one 1-slot refresh (examples/.../head.py)
         self.cutmax_pair = _on(cfg, "model.cutmax_pair", 1)
@@ -443,6 +456,12 @@ class FheOps:
         """In place: drop `a` to `level` (a value-preserving modulus reduction) if it is above it."""
         if hasattr(self.fhe, "drop_to_level"):
             self.fhe.drop_to_level(a, int(level))
+        return a
+
+    def level_to(self, a, level):
+        """In place: `a` at `level` on that level's own scale, if it is above it (a planned program's op only)."""
+        if hasattr(self.fhe, "level_to"):
+            self.fhe.level_to(a, int(level))
         return a
 
     # data plane

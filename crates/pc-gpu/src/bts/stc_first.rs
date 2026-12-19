@@ -167,6 +167,17 @@ pub fn nf_key(nf: f64) -> i64 {
     (nf.log2() * 1e6).round() as i64
 }
 
+/// PC_STC_NF_EXACT=1 (diagnostic, the default of a PC_REPLICA_CHECK run, which compares two devices word for word): the cached last stage's key holds
+/// the exact input scale, so its plaintexts do not depend on which refresh of a key (`nf_key`) came first on a device.
+fn cache_nf(nf: f64) -> i64 {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *V.get_or_init(|| std::env::var("PC_STC_NF_EXACT").map_or_else(|_| std::env::var_os("PC_REPLICA_CHECK").is_some(), |v| v.trim() == "1")) {
+        nf.to_bits() as i64
+    } else {
+        nf_key(nf)
+    }
+}
+
 struct Slot<'a, W: DevWord> {
     key: Option<CacheKey>,
     used: u64,
@@ -1108,7 +1119,7 @@ impl<'a, W: DevWord, M: DevStrategy<W>> StcFirstRoute<'a, W, M> {
     /// the CF the stage is built at and the input scale.
     fn cache_key(&self, st: &BtsState, cf_stage: u32, nf_in: f64, own_cf: bool) -> CacheKey {
         let own = own_cf && self.thin() && !self.input_own.is_empty();
-        CacheKey([st.variant as i64 + if own { 1 << 32 } else { 0 }, cf_stage as i64, nf_key(nf_in)])
+        CacheKey([st.variant as i64 + if own { 1 << 32 } else { 0 }, cf_stage as i64, cache_nf(nf_in)])
     }
 
     /// A state for the same input under another raise variant (the PCMM finish: input state at the route's drop, the

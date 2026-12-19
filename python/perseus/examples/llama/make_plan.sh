@@ -91,8 +91,9 @@ RECIPE="$RECIPE PLAN_SPARSE_SLOTS=$PLAN_SPARSE_SLOTS"
 # KV_ENTRY_LEVEL/DEG: the level the K/V cache reads arrive at (a decode cut for a prefill hand-off's cache);
 # PLAN_KEEP_PLACEMENTS: a plan dir (under bootstrap_placements/) whose refresh sites every block keeps;
 # PLAN_ENVELOPE_STRICT=1: a block enters at the deepest of the previous block's outputs (a blocked prefill hands it
-# several hidden blocks; Gemma-2's post norm leaves them at different levels)
-for k in KV_ENTRY_LEVEL KV_ENTRY_DEG PLAN_KEEP_PLACEMENTS PLAN_ENVELOPE_STRICT; do if [ -n "${!k:-}" ]; then RECIPE="$RECIPE $k=${!k}"; fi; done
+# several hidden blocks; Gemma-2's post norm leaves them at different levels);
+# PLAN_EXIT_RAISE=1: a block's exit refresh lands as many levels higher as the next block leaves unused
+for k in KV_ENTRY_LEVEL KV_ENTRY_DEG PLAN_KEEP_PLACEMENTS PLAN_ENVELOPE_STRICT PLAN_EXIT_RAISE; do if [ -n "${!k:-}" ]; then RECIPE="$RECIPE $k=${!k}"; fi; done
 bash "$PKG/examples/gpt2/make_plan.sh" "$GRAPH_DIR" "$OUT_NAME"
 MD5=$(cat "$GRAPH_DIR"/block_*/graph.json | md5sum | cut -d' ' -f1)
 {

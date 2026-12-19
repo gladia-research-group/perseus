@@ -23,7 +23,7 @@ pub fn on() -> bool {
 fn slotwise(k: &Kind) -> bool {
     matches!(
         k,
-        Kind::Add | Kind::Sub | Kind::Negate | Kind::Mult | Kind::Square | Kind::MultRescale { .. } | Kind::Rescale | Kind::DropTo(_) | Kind::AddConst(_) | Kind::MultConst(_) | Kind::Conjugate | Kind::MultI
+        Kind::Add | Kind::Sub | Kind::Negate | Kind::Mult | Kind::Square | Kind::MultRescale { .. } | Kind::Rescale | Kind::DropTo(_) | Kind::LevelTo(_) | Kind::AddConst(_) | Kind::MultConst(_) | Kind::Conjugate | Kind::MultI
     )
 }
 

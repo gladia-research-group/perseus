@@ -69,6 +69,8 @@ pub enum Kind {
     Rescale,
     /// Drop limbs to this level (`level_reduce`).
     DropTo(u32),
+    /// The value at this level on the level's own scale (`Shadow::level_to`; `compile::sink`).
+    LevelTo(u32),
     /// A refresh: `bts_sites[site]`.
     Bootstrap(SiteId),
     /// A refresh made outside the recorded ops (PCMM/CCMM finish): `ins` -> `outs`, each landing at `landing`.
@@ -119,6 +121,7 @@ impl Kind {
             Kind::MultI => "mult_i",
             Kind::Rescale => "rescale",
             Kind::DropTo(_) => "drop_to",
+            Kind::LevelTo(_) => "level_to",
             Kind::Bootstrap(_) => "bootstrap",
             Kind::Finish { .. } => "finish",
             Kind::Batched(_) => "batched",
@@ -554,7 +557,7 @@ impl Program {
         let slot = |v: VarId| self.vars[v as usize].slot;
         let quiet = |op: &Op| {
             op.members().iter().all(|m| {
-                matches!(m.kind, Kind::Add | Kind::Sub | Kind::AddPt(_) | Kind::MultPt(_) | Kind::AddConst(_) | Kind::MultConst(_) | Kind::Negate | Kind::MultI | Kind::Rescale | Kind::DropTo(_))
+                matches!(m.kind, Kind::Add | Kind::Sub | Kind::AddPt(_) | Kind::MultPt(_) | Kind::AddConst(_) | Kind::MultConst(_) | Kind::Negate | Kind::MultI | Kind::Rescale | Kind::DropTo(_) | Kind::LevelTo(_))
             })
         };
         // a rotation op's inputs (first-use order), when it can be a chain link

@@ -12,14 +12,17 @@ pub mod apply_plan;
 pub mod batch;
 pub mod check;
 pub mod msum;
+pub mod press;
 pub mod resolve;
 pub mod rotacc;
 pub mod rotcancel;
 pub mod rr;
 pub mod share;
+pub mod sink;
 pub mod stream;
 pub mod tree;
 pub mod two;
+pub mod weave;
 
 use crate::error::{Error, Result};
 use crate::graph::BlockGraph;
@@ -29,7 +32,7 @@ use pc_config::{Config, PlanConfig};
 use pc_shadow::graph::{parse_lvl_suffix, LoadOpts};
 use pc_shadow::route::Landing;
 use pc_shadow::{BtsConfig, ChainShape, CtMeta, Quirk, Quirks, Route, Shadow, ShadowConfig};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 fn cfg_err(knob: &'static str, msg: impl std::fmt::Display) -> Error {
@@ -195,6 +198,20 @@ impl RouteEnv {
                 return Some(r);
             }
         }
+        // a dense refresh the code ran under a raise variant (CapFhe.raise_drop: KV_PUSH_RAISE, PF_SM_R_RAISE,
+        // SM_NUM_RAISE) lands that many units deeper: the dense route at the built drop that lands there
+        let raised = || -> Option<Route> {
+            sh.cfg.bts.landings.contains_key(&0).then_some(())?;
+            sh.cfg.bts.raise_drops.iter().map(|&d| Route { raise_drop: d, ..self.base(0) }).find(|r| lands(r))
+        };
+        // recorded as dense, deeper than the plain dense landing: that variant, before a sparse route that lands there too
+        // (a value the sparse route does not hold: no period, or a correction factor priced for the dense one)
+        let dense = self.base(0);
+        if captured == Some(0) && !lands(&dense) && !lands(&Route { stc_first: false, ..dense }) {
+            if let Some(r) = raised() {
+                return Some(r);
+            }
+        }
         for &s in sh.cfg.bts.landings.keys() {
             let r = self.base(s);
             // a classic sparse route serves a deliberate refresh only when the runtime holds it (the table lists every
@@ -214,19 +231,7 @@ impl RouteEnv {
                 }
             }
         }
-        // a dense refresh the code ran under a raise variant (CapFhe.raise_drop: KV_PUSH_RAISE, PF_SM_R_RAISE) lands that
-        // many units deeper: the dense route at the built drop that lands there
-        if sh.cfg.bts.landings.contains_key(&0) {
-            for &d in &sh.cfg.bts.raise_drops {
-                let r = Route { raise_drop: d, ..self.base(0) };
-                let Ok(rec) = sh.bootstrap(input, &r) else { continue };
-                let got = if cap.deg == 2 { (rec.out.level.checked_sub(sh.unit())?, 2) } else { (rec.out.level, rec.out.deg) };
-                if got == (cap.level, cap.deg) {
-                    return Some(r);
-                }
-            }
-        }
-        None
+        raised()
     }
 }
 
@@ -514,8 +519,24 @@ pub fn compile_block(
             }
         }
     }
-    let mut lw = apply_plan::lower(&sh, &env, plan, &res, &seeds);
-    let keep: Vec<VarId> = opts.live_out.get(label).map(|ns| ns.iter().filter_map(|n| lw.cur.get(n).copied()).collect()).unwrap_or_default();
+    let mut lw = apply_plan::lower(&sh, &env, plan, &res, &seeds, &HashMap::new());
+    let live = |lw: &apply_plan::Lowered| -> Vec<VarId> { opts.live_out.get(label).map(|ns| ns.iter().filter_map(|n| lw.cur.get(n).copied()).collect()).unwrap_or_default() };
+    // PC_SINK: linear maps on the fewest limbs their refreshes accept
+    let mut moved = HashSet::new();
+    if std::env::var("PC_SINK").map_or(true, |v| v != "0") {
+        let s = sink::find(&lw, &sh, &live(&lw), sh.cfg.bts.stc_first_entry);
+        if !s.drops.is_empty() {
+            let lw2 = apply_plan::lower(&sh, &env, plan, &res, &seeds, &s.drops);
+            if sink::same_refreshes(&lw, &lw2) {
+                lw = lw2;
+                moved = s.moved;
+            } else if std::env::var_os("PC_SINK_LOG").is_some() {
+                eprintln!("[sink] {label}: refreshes changed, the maps stay ({:?})", lw2.check.errors.first());
+            }
+        }
+    }
+    let below = sink::below_moves(&lw);
+    let keep = live(&lw);
     stream::fuse(&mut lw, &sh, &keep);
     let mut acct = lw.acct.clone();
     acct.graph_nodes = bg.n_nodes;
@@ -528,8 +549,9 @@ pub fn compile_block(
     let s = &plan.file.summary;
     let mut pins = BTreeMap::new();
     for (name, &l) in &s.final_named_levels {
-        if lw.cur.contains_key(name) {
-            pins.insert(name.clone(), (l, s.final_named_degs.get(name).copied().unwrap_or(1)));
+        if let Some(&v) = lw.cur.get(name) {
+            let (m, deg) = (lw.vars[v as usize].meta, s.final_named_degs.get(name).copied().unwrap_or(1));
+            pins.insert(name.clone(), if below.contains(name) { (m.level, m.deg as _) } else if moved.contains(name) { (l.max(m.level), deg) } else { (l, deg) });
         }
     }
     let mut names: BTreeMap<String, VarId> = lw.cur.iter().map(|(k, &v)| (k.clone(), v)).collect();
@@ -638,7 +660,12 @@ pub fn compile_block(
     if cfg.exec.mult_sum.unwrap_or(false) {
         msum::fuse(&mut p);
     }
+    let turns = if press::kbatch_rot() { press::rot_sums(&mut p) } else { 0 };
     batch::batch(&mut p, k_max, opts.schedule, opts.batch_cf_free, pair);
+    let sunk = if press::sink_pt() { press::sink(&mut p) } else { 0 };
+    if turns + sunk > 0 && std::env::var_os("PC_REPLICA_LOG").is_some() {
+        eprintln!("[press] {label}: {turns} rotations added onto their input as sums, {sunk} products and copies next to their sum");
+    }
     let word_bytes = 4u64;
     // PC_SCHED2: the ops reordered by a two-device list schedule, each op's device as a hint for the replica lane
     if two::on() {
@@ -664,6 +691,12 @@ pub fn compile_block(
         if std::env::var_os("PC_REPLICA_LOG").is_some() {
             eprintln!("[sched2] {label}: {} ops in {} atoms, {} ops on the remote device; static {:.1} ms -> {:.1} ms; live {:.2} -> {:.2} GB", r.ops, r.atoms, r.moved, r.one_ms, r.two_ms, r.live0_gb, r.live_gb);
             eprintln!("[sched2] {label}: regions: spans {:.1} ms, sum max(cp, w/2) {:.1}, sum w/2 {:.1}; {} chain-bound regions spanning {:.1} ms; idle copy {:.1} dep {:.1} join {:.1} ms, copies {:.1} ms (from inputs {:.1}, light {:.1}, heavy {:.1}, finishes {:.1})", r.spans, r.bound, r.half, r.chain_regions, r.chain_spans, r.idle[0], r.idle[1], r.idle[2], r.copies_ms, r.copies_by[0], r.copies_by[1], r.copies_by[2], r.copies_by[3]);
+        }
+    }
+    if weave::on() {
+        let k = weave::interleave(&mut p);
+        if k > 1 && std::env::var_os("PC_REPLICA_LOG").is_some() {
+            eprintln!("[interleave] {label}: {k} computations issued side by side");
         }
     }
     alloc::alloc(&mut p, sh.cfg.chain.n_q, env.ring_dim as u64 * word_bytes);
@@ -708,6 +741,11 @@ pub fn user_region_sites(chain: &ChainShape, sites: &[BtsSite]) -> Vec<String> {
         }
     }
     out
+}
+
+/// Whether the steps are reordered by their place in an ideal schedule (PC_INTERLEAVE=list:<n>).
+pub fn reorders() -> bool {
+    weave::lanes() > 0
 }
 
 /// Every block (and variant) of a plan dir, entries chained from the previous block's compiled exit.

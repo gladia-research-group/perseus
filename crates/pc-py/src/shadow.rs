@@ -321,6 +321,9 @@ impl PyShadow {
     fn drop_to_level(&self, a: &PyCtMeta, level: u32) -> PyRecipe {
         PyRecipe::of(self.s.drop_to_level(&a.0, level))
     }
+    fn level_to(&self, a: &PyCtMeta, level: u32) -> PyResult<PyRecipe> {
+        rec(self.s.level_to(&a.0, level))
+    }
     fn realize(&self, a: &PyCtMeta) -> PyResult<PyRecipe> {
         rec(self.s.realize(&a.0))
     }

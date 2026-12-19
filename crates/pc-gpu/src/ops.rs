@@ -2155,6 +2155,16 @@ impl<'a, W: DevWord> Ops<'a, W> {
     pub fn realize_to<M: DevStrategy<W>>(&mut self, ctx: &Context<'_, W, M>, ex: &mut Executor<'_, W>, sh: &Shadow, out: &mut Ct<'_, W>, a: &Ct<'_, W>) -> Result<()> {
         Self::check_k("realize", out.k(), a.k())?;
         let r = sh.realize(&a.meta)?;
+        self.pre_into(ctx, ex, out, a, &r)
+    }
+    /// `out` = `a` at `level` on that level's own scale (`Shadow::level_to`).
+    pub fn level_to<M: DevStrategy<W>>(&mut self, ctx: &Context<'_, W, M>, ex: &mut Executor<'_, W>, sh: &Shadow, out: &mut Ct<'_, W>, a: &Ct<'_, W>, level: u32) -> Result<()> {
+        Self::check_k("level_to", out.k(), a.k())?;
+        let r = sh.level_to(&a.meta, level)?;
+        self.pre_into(ctx, ex, out, a, &r)
+    }
+    /// `out` = `a` after the recipe's preludes, nothing else.
+    fn pre_into<M: DevStrategy<W>>(&mut self, ctx: &Context<'_, W, M>, ex: &mut Executor<'_, W>, out: &mut Ct<'_, W>, a: &Ct<'_, W>, r: &Recipe) -> Result<()> {
         let mut t = Track { meta: a.meta };
         let s = &ex.compute;
         let v = if self.cfg.out_of_place {
@@ -2169,7 +2179,7 @@ impl<'a, W: DevWord> Ops<'a, W> {
             let top = self.top(ctx.shape, &t.meta)?;
             Self::copy_ct(ctx, s, out.buf.w(), v, a.k(), top)?;
         }
-        Self::finish(out, &r, &t)
+        Self::finish(out, r, &t)
     }
     /// `out = a * pt` with `a`'s meta kept, for a plaintext of integer coefficients at scale 1 (a monomial: an exact
     /// negacyclic shift of the coefficients, no rescale owed).

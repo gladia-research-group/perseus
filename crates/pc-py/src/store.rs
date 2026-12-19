@@ -7,7 +7,7 @@ use crate::session::{gerr, nogil, Dev, State, W};
 use pc_core::encode::Complex;
 use pc_cuda::{Arena, Compute};
 use pc_gpu::encode_dev::{Payload2, PtForm};
-use pc_gpu::pt_store::PtKey;
+use pc_gpu::pt_store::{PtKey, SlotVals};
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -33,16 +33,42 @@ pub(crate) fn host_values(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<Ve
 fn stage_items(py: Python<'_>, items: &[Bound<'_, PyAny>], what: &str) -> PyResult<Vec<(PtKey, Vec<Complex>, u8)>> {
     let mut parsed = Vec::with_capacity(items.len());
     for it in items {
-        let t: Vec<Bound<'_, PyAny>> = it.extract()?;
-        if t.len() < 3 {
-            return Err(PyValueError::new_err(format!("PtStore.{what} item = (name, level, values[, deg])")));
-        }
-        let name: String = t[0].extract()?;
-        let level: u32 = t[1].extract()?;
-        let deg: u8 = if t.len() > 3 { t[3].extract()? } else { 1 };
-        parsed.push((PtKey::new(name, level, PtForm::Eval), host_values(py, &t[2])?, deg));
+        let (key, deg, v) = stage_item(it, what)?;
+        parsed.push((key, host_values(py, &v)?, deg));
     }
     Ok(parsed)
+}
+
+/// One such item: its key, degree and values.
+fn stage_item<'py>(it: &Bound<'py, PyAny>, what: &str) -> PyResult<(PtKey, u8, Bound<'py, PyAny>)> {
+    let t: Vec<Bound<'py, PyAny>> = it.extract()?;
+    if t.len() < 3 {
+        return Err(PyValueError::new_err(format!("PtStore.{what} item = (name, level, values[, deg])")));
+    }
+    let name: String = t[0].extract()?;
+    let level: u32 = t[1].extract()?;
+    let deg: u8 = if t.len() > 3 { t[3].extract()? } else { 1 };
+    Ok((PtKey::new(name, level, PtForm::Eval), deg, t[2].clone()))
+}
+
+/// A slot vector as contiguous doubles, without a copy when numpy holds it so; true: (re, im) pairs.
+fn host_buffer(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<(PyBuffer<f64>, bool)> {
+    let np = py.import("numpy")?;
+    let arr = np.call_method1("ascontiguousarray", (obj,))?.call_method1("reshape", (-1,))?;
+    let kind: String = arr.getattr("dtype")?.getattr("kind")?.extract()?;
+    if kind == "c" {
+        let a = np.call_method1("ascontiguousarray", (arr, "complex128"))?.call_method1("view", ("float64",))?;
+        Ok((PyBuffer::<f64>::get(&a)?, true))
+    } else {
+        Ok((PyBuffer::<f64>::get(&np.call_method1("ascontiguousarray", (arr, "float64"))?)?, false))
+    }
+}
+
+/// PC_STAGE_RING (on by default, `0` / `off` off): `stage` spreads its values into a ring of pinned buffers on the store's
+/// workers; off: one buffer, filled on this thread behind the previous plaintext's encode.
+fn stage_ring() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("PC_STAGE_RING").is_ok_and(|v| matches!(v.trim(), "0" | "off")))
 }
 
 #[pyclass(name = "PtStore", module = "perseus._pc", unsendable)]
@@ -55,6 +81,29 @@ impl PyPtStore {
     /// Encode `items` = [(name, level, values[, deg])] on the device into their slots (in place when resident).
     /// Returns the number encoded. Values: N/2 slot values (or a power-of-two count, periodically extended).
     fn stage(&self, py: Python<'_>, items: Vec<Bound<'_, PyAny>>) -> PyResult<usize> {
+        if stage_ring() && self.dev.st.borrow().pts.device_fft() {
+            let mut keys = Vec::with_capacity(items.len());
+            for it in &items {
+                let (key, deg, v) = stage_item(it, "stage")?;
+                let (buf, complex) = host_buffer(py, &v)?;
+                keys.push((key, buf, complex, deg));
+            }
+            let dev = &self.dev;
+            // SAFETY: the buffers are contiguous doubles the arrays in `keys` hold until the encodes have read them
+            let vals: Vec<(PtKey, SlotVals<'_>, u8)> = keys
+                .iter()
+                .map(|(k, b, complex, deg)| {
+                    let v = unsafe { std::slice::from_raw_parts(b.buf_ptr() as *const f64, b.item_count()) };
+                    (k.clone(), if *complex { SlotVals::Complex(v) } else { SlotVals::Real(v) }, *deg)
+                })
+                .collect();
+            nogil(py, || -> PyResult<()> {
+                let mut st = dev.st.borrow_mut();
+                let State { pts, ex, ops, .. } = &mut *st;
+                pts.encode_many(&dev.ctx, ex, ops, &dev.sh, &vals, dev.payload()).map_err(gerr)
+            })?;
+            return Ok(vals.len());
+        }
         let parsed = stage_items(py, &items, "stage")?;
         let dev = &self.dev;
         let payload = dev.payload();

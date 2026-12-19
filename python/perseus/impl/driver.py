@@ -10,8 +10,11 @@ computes); masks follow ``Rt``'s adopt / stage / evict cycle. Details: docs/ARCH
 """
 from __future__ import annotations
 
+import collections
+import functools
 import json
 import os
+import re
 import resource
 import threading
 import time
@@ -20,6 +23,7 @@ import numpy as np
 
 from .layout import Dims
 from .ops import FheOps
+from .pt_classes import stage_levels, store_spare
 from .rt import Rt
 
 
@@ -624,6 +628,26 @@ def parse_plan_windows(spec):
     bounds = [b for b, _d in out]
     if bounds[0] <= 0 or len(set(bounds)) != len(bounds):
         raise ValueError(f"plan windows {spec!r}: the bounds must be positive and distinct")
+    return out
+
+
+@functools.lru_cache(None)
+def v_state_levels(plan_dir, n):
+    """Per block, the level the V cache states are pushed and kept at under `plan_dir` (0: the refresh's own). One
+    product reads them, with the softmax's output: at its level they hold the limbs it reads and no more
+    (KV_V_LEVEL=0: off)."""
+    out = [0] * n
+    if os.environ.get("KV_V_LEVEL") == "0":
+        return out
+    for b in range(n):
+        path = os.path.join(str(plan_dir), f"block_{b}_placement.json")
+        if os.path.exists(path):
+            with open(path) as f:
+                s = json.load(f)["summary"]
+            name = f"sc_blk{b}_softmaxv_5"
+            # the product's level with its rescale pending is its operands'; a state waits for its own
+            if s["final_named_degs"].get(name) == 2:
+                out[b] = int(s["final_named_levels"][name]) - 2
     return out
 
 
@@ -1239,6 +1263,44 @@ class StreamedPlannedRun:
         pre = f"impl.b{b}."
         return key[len(pre):] if key.startswith(pre) else key
 
+    def _uid(self, b, key):
+        """The K/V unit of cache key `key` read or written by stage b."""
+        return b * self.U + self.unit[self._ukey(b, key)]
+
+    def _kv_home_units(self):
+        """PC_KV_HOMES: per K/V unit, the helper that keeps it between tokens (a complete K bucket `kb.<c>`:
+        attention.k_bucket_home, the device complex_qkt sums its scores on), 0 = this device; [] without."""
+        from perseus.impl.attention import k_bucket_home, kv_homes, kv_vhomes, v_bucket_home
+        homes = kv_homes()
+        if not homes:
+            return []
+        vh = kv_vhomes()       # PC_KV_VHOMES: the V pair buckets `vb.<p>` too (v_bucket_home)
+        rt = self.rec.model.rt
+        out = []
+        for b in range(self.n):
+            for key in self.kv_keys:
+                m = re.fullmatch(r"kb\.(\d+)", key)
+                mv = re.fullmatch(r"vb\.(\d+)", key) if vh else None
+                if m and b < self.rec.n_layers:
+                    out.append(k_bucket_home(rt, int(m.group(1)), homes))
+                elif mv and b < self.rec.n_layers:
+                    out.append(v_bucket_home(int(mv.group(1)), vh))
+                else:
+                    out.append(0)
+        return out
+
+    def _kv_pages(self, rows):
+        """The device page of each K/V unit: the stage that runs and the next one's, loading."""
+        return [u % (2 * self.U) for u in range(len(rows))]
+
+    def _units_per_stage(self, n_keys):
+        """K/V units a stage takes, of `n_keys` distinct cache key suffixes: one each."""
+        return n_keys
+
+    def _entry_meta(self, c, b, key, meta):
+        """(level, deg) state `key` enters stage b at: the twin's, when the state was read."""
+        return meta
+
     def prepare(self, rows):
         """Record every token, group them into program classes, compile each class. A token joins its class as it is
         recorded: its diff against the class's reference is taken then (and, `slim`, its op stream dropped)."""
@@ -1256,6 +1318,9 @@ class StreamedPlannedRun:
             if t in self.records:
                 continue
             tt = time.time()
+            for kv, lv in zip(getattr(self.rec.model, "kv", ()), v_state_levels(self.plan_for(t + self.rec.first)[1], self.n)):
+                if hasattr(kv, "v_level"):
+                    kv.v_level = lv
             rec = self.records[t] = self._record_tapped(t, rows) if self.tap and self.tap[0] == t else \
                 self.rec.token(t, rows[t], self.argmax_stage)
             if self.slim:
@@ -1308,7 +1373,7 @@ class StreamedPlannedRun:
                 suffixes |= {self._ukey(b, k) for k in rec[b].kv_post if k not in self.fixed[b]}
                 suffixes |= {self._ukey(b, k) for k in rec[b].kv_pre.values() if k not in self.fixed[b]}
         self.kv_keys = sorted(suffixes, key=lambda k: (k.split(".")[0], int(k.split(".")[1]) if k.split(".")[-1].isdigit() else 0))
-        self.U = len(self.kv_keys)
+        self.U = self._units_per_stage(len(self.kv_keys))
         self.unit = {k: i for i, k in enumerate(self.kv_keys)}
         self.log(f"[planned] {len(rows)} tokens in {len(self.classes)} program classes: "
                  + " ".join(f"{[x + self.rec.first for x in c['members']]}" for c in self.classes))
@@ -1454,7 +1519,8 @@ class StreamedPlannedRun:
                 self.taps = self._pick_taps(r.nodes, set(live[lab]))
                 live[lab] += self.taps
             metas[lab] = c["ref_info"][b][1] if closed else \
-                {ins[i]: r.metas[ins[i]] for i in [i for i, _ in kv_in] + list(fixed_in[b].values()) + ([0] if b == 0 else [])}
+                {**{ins[i]: self._entry_meta(c, b, key, r.metas[ins[i]]) for i, key in kv_in},
+                 **{ins[i]: r.metas[ins[i]] for i in list(fixed_in[b].values()) + ([0] if b == 0 else [])}}
             io[b] = kv_in
             stage_in[b] = ins[0]
         # a variant enters at its own landing (block_0_feedback: the feedback's refresh), not block 0's encoding
@@ -1472,8 +1538,8 @@ class StreamedPlannedRun:
             p = progs[lab]
             p.relabel(f"c{k}.{lab}")
             c["progs"][key_] = p
-            c["kv_in"][key_] = [(i, b * self.U + self.unit[key]) for i, key in io[b]]
-            c["kv_out"][key_] = [(p.output_index(nm), b * self.U + self.unit[self._ukey(b, key)])
+            c["kv_in"][key_] = [(i, self._uid(b, key)) for i, key in io[b]]
+            c["kv_out"][key_] = [(p.output_index(nm), self._uid(b, key))
                                  for key, nm in r.kv_post.items() if key not in self.fixed.get(b, set())]
             c["out"][key_] = [p.output_index(o) for o in r.out_names]
         # dynamic steps: everything another member token changes (diffs taken when the tokens were recorded)
@@ -1517,7 +1583,7 @@ class StreamedPlannedRun:
         n = self.n
         progs = [c["progs"][b] for c in self.classes for b in sorted(c["progs"], key=_block_order)]
         # registers: block b's output -> b; the tail's outputs after
-        n_tail = max(len(c["out"][n]) for c in self.classes)
+        n_tail = max(len(c["out"].get(n, ())) for c in self.classes)
         self.reg_out = {b: [b] for b in range(n)}
         self.reg_out[n] = [n + j for j in range(n_tail)]
         regs = n + n_tail
@@ -1533,15 +1599,18 @@ class StreamedPlannedRun:
             self.reg_out[lab] = self.reg_out[b]
         self.tap_regs = [regs + j for j in range(len(self.taps))]
         regs += len(self.taps)
-        # K/V rows: the deepest state any program writes or reads
-        lv = []
+        # K/V rows: per state, the lowest level any program writes or reads it at
+        limbs = functools.lru_cache(None)(lambda level: _pc.chain_limbs(self.cfg["chain.preset"], level))
+        n_q, kv_rows = limbs(0), [1] * (n * self.U)
         for c in self.classes:
             for b in range(n):
                 p = c["progs"][b]
-                lv += [p.outputs[j][1] for j, _u in c["kv_out"][b]] + [p.inputs[i][1] for i, _u in c["kv_in"][b]]
-        n_q = _pc.chain_limbs(self.cfg["chain.preset"])
-        kv_rows = n_q - min(lv) if lv else 1
-        pages = 2 * self.U
+                for lv, u in [(p.outputs[j][1], u) for j, u in c["kv_out"][b]] + [(p.inputs[i][1], u) for i, u in c["kv_in"][b]]:
+                    kv_rows[u] = max(kv_rows[u], limbs(lv))
+        held = collections.Counter(kv_rows)
+        self.log("[planned] K/V units (limbs x units) " + ", ".join(f"{r} x {held[r]}" for r in sorted(held)))
+        page_of = list(range(n * self.U)) if os.environ.get("PC_KV_DEVICE") == "1" else self._kv_pages(kv_rows)
+        pages = max(page_of, default=-1) + 1
         # plaintext slots: the most (value, level) pairs one token's class programs read (`_patch`'s keys). `_patch`
         # evicts the values a token no longer reads before it stages the new ones, so the store never holds more than
         # one token reads; a staged upload waits on the compute lane's hand-off either way, so reusing an evicted slot
@@ -1568,16 +1637,34 @@ class StreamedPlannedRun:
         n_slots = self.pt_slots if self.pt_slots is not None else peak + 64
         if self.pt_cache:
             n_slots = max(n_slots, peak + 64)
-        self.log(f"[planned] plaintext slots {n_slots + self.extra_pt_slots}: the most one token reads {peak} (position "
+        # slots of the limbs each level needs (the rest, spare ones, hold any)
+        pt_levels = []
+        if self.pt_slots is None:
+            sets = [{(id(self.records[t][b].pts[nm]), lv_) for b in self.records[t]
+                     for nm, lv_, _d, f in self.classes[self.class_of[t]]["progs"][b].pt_refs if f != "stream"}
+                    for t in sorted(self.records)]
+            if self.pt_cache:
+                sets = [set().union(*sets)]
+            pt_levels = stage_levels(sets, n_q)
+            n_slots = len(pt_levels) + store_spare(sets, n_q, pt_levels) + 64
+        held = collections.Counter(limbs(lv) for lv in pt_levels)
+        self.log(f"[planned] plaintext slots {n_slots + self.extra_pt_slots}"
+                 + (" (limbs x slots " + ", ".join(f"{r} x {held[r]}" for r in sorted(held)) + ")" if held else "")
+                 + f": the most one token reads {peak} (position "
                  f"{at + self.rec.first}; recorded {self.n_pts})")
         pt_level = min(lev for c in self.classes for p in c["progs"].values() for _nm, lev, _d, f in p.pt_refs if f != "stream")
         # weight frames: the Config's host.n_in_flight (default 2), raised until the last block and the next token's
         # first one sit in different frames
-        frames = self.frames or self._frames(n + 1, int(self.cfg["host.n_in_flight"] or 2))
+        streaming = sum(1 for p in self.classes[0]["progs"].values() if p.coeff_sums)
+        frames = self.frames or self._frames(streaming, int(os.environ.get("PC_FRAMES") or self.cfg["host.n_in_flight"] or 2))
+        kv_home = self._kv_home_units()
+        if kv_home:
+            held = collections.Counter(h for h in kv_home if h)
+            self.log(f"[planned] K/V units kept on helpers (PC_KV_HOMES): " + ", ".join(f"device {d} {held[d]}" for d in sorted(held)))
         self.sess = _pc.Session(self.cfg, self.keys, size=self.size, pool=self.pool, pt_slots=n_slots + self.extra_pt_slots, programs=progs,
-                                regs=regs, pt_rows=n_q - pt_level, dyn_rot=self.dyn_rot, stc_cache=self.stc_cache,
-                                streams=self.streams, stream_frames=frames, kv=(n * self.U, kv_rows, pages),
-                                check_meta=self.check_meta)
+                                regs=regs, pt_rows=limbs(pt_level), pt_levels=pt_levels, dyn_rot=self.dyn_rot, stc_cache=self.stc_cache,
+                                streams=self.streams, stream_frames=frames, kv=(kv_rows, page_of),
+                                check_meta=self.check_meta, **({"kv_home": kv_home} if kv_home else {}))
         self.store = self.sess.pt_store
         for c in self.classes:
             for b, p in c["progs"].items():
@@ -1595,7 +1682,7 @@ class StreamedPlannedRun:
         self.weights_s = time.time() - tw
         # the K/V states token 0 reads: the BOS prefix (each state encrypted at the twin's entry metadata of the first
         # token) or a hand-off's device states
-        rec0, kp = self.records[0], 0
+        rec0, kp, made = self.records[0], 0, set()
         ti = time.time()
         for b in range(n):
             r = rec0[b]
@@ -1606,6 +1693,8 @@ class StreamedPlannedRun:
                 if o is None or id(o) not in r.kv_pre or r.kv_pre[id(o)] in self.fixed.get(b, ()):
                     continue
                 key = self._ukey(b, r.kv_pre[id(o)])
+                if self._uid(b, key) in made:          # an earlier stage of token 0 writes it, or read it too
+                    continue
                 if given is None and vecs is None:
                     raise RuntimeError(f"block {b}: token 0 reads the cache state {key}, and the caches start empty")
                 lvl, deg = r.metas[x]
@@ -1615,8 +1704,10 @@ class StreamedPlannedRun:
                     ct = given[key]
                     if (int(ct.level), int(ct.deg)) != (lvl, deg):
                         raise RuntimeError(f"block {b} {key}: the handed state is at ({ct.level}, {ct.deg}), the twin read it at ({lvl}, {deg})")
-                self.sess.kv_put(b * self.U + self.unit[key], ct)
+                self.sess.kv_put(self._uid(b, key), ct)
                 kp += 1
+                made.add(self._uid(b, key))            # a state two stages read is put once
+            made |= {self._uid(b, k) for k in r.kv_post if k not in self.fixed.get(b, ())}
             del given
         self.fhe.device_sync()
         self.kv_init_s = time.time() - ti
@@ -1629,10 +1720,19 @@ class StreamedPlannedRun:
             self.fhe.device_sync()
             self.log(f"[planned] position cache: {n_pre} plaintexts of {len(self.records)} positions staged in "
                      f"{time.time() - tp:.1f} s")
+            if os.environ.get("PC_PLACE_MAIN") == "1":
+                # the class most positions take placed first: where a layer's kept weights live is its choice
+                for c in sorted(self.classes, key=lambda c: -len(c["members"]))[:1]:
+                    for b in sorted(c["progs"], key=_block_order):
+                        c["progs"][b].place()
+            if os.environ.get("PC_PLACE_LOG"):       # diagnostic, with PC_REPLICA_LOG: every block placed now
+                for c in self.classes:
+                    for b in sorted(c["progs"], key=_block_order):
+                        c["progs"][b].place()
         self.setup_s = time.time() - t0 + getattr(self, "prepare_s", 0.0)
         st = self.sess.stream_stats()
         self.log(f"[planned] {len(progs)} programs in {len(self.classes)} classes, {regs} registers, K/V {n} x {self.U} "
-                 f"units of {kv_rows} rows ({pages} device pages, {kp} prefix states), {frames} weight frames of "
+                 f"units of {min(kv_rows)}-{max(kv_rows)} rows, {sum(kv_rows)} in all ({pages} device pages, {kp} prefix states), {frames} weight frames of "
                  f"{st.get('frame_rows')} rows, {st['pinned_bytes'] / 2**30:.1f} GB pinned weights (upload "
                  f"{self.weights_s:.1f} s); record {self.record_s:.1f} s, compile {self.compile_s:.1f} s, session "
                  f"{self.sess.setup_seconds()[0]:.1f} s (keygen {self.sess.setup_seconds()[1]:.1f}), total {self.setup_s:.1f} s")
@@ -1745,7 +1845,9 @@ class StreamedPlannedRun:
             p = c["progs"][pk]
             ins = [None] * len(p.inputs)
             if b == 0:
+                te = time.time()
                 ins[0] = self.input_ct(t, rows, p) if entry is None else entry
+                t_enc = time.time() - te           # client work (the input's encryption): reported apart
             else:
                 ins[0] = self.reg_out[b - 1][0]
             for key, i in c["fixed"].get(b, {}).items():
@@ -1766,7 +1868,8 @@ class StreamedPlannedRun:
                 self._check(t, b, recs[b])
         t_issue = time.time() - tt - t_rec - t_patch
         rec = {"record_s": round(t_rec, 3), "patch_s": round(t_patch, 3), "issue_s": round(t_issue, 3),
-               "staged": n_staged, "class": self.class_of[t], "served": "".join(i["served"][0] for i in info)}
+               "enc_s": round(t_enc, 3), "staged": n_staged, "class": self.class_of[t],
+               "served": "".join(i["served"][0] for i in info)}
         self._last = t
         return self.reg_out[n], rec
 

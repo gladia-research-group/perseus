@@ -57,6 +57,43 @@ impl Default for PtStoreCfg {
     }
 }
 
+/// Pinned slot buffers of `encode_many` (N doubles each).
+const SLOT_RING: usize = 64;
+
+/// Slot values to encode: real ones, or (re, im) pairs.
+#[derive(Clone, Copy)]
+pub enum SlotVals<'v> {
+    Real(&'v [f64]),
+    Complex(&'v [f64]),
+}
+
+impl SlotVals<'_> {
+    fn len(&self) -> usize {
+        match self {
+            SlotVals::Real(v) => v.len(),
+            SlotVals::Complex(v) => v.len() / 2,
+        }
+    }
+
+    /// As the device FFT takes them (`DevEncoder::fill_slots`): zeros up to a power of two, then periodic; no imaginary
+    /// parts on a real payload.
+    fn spread(&self, h: &mut [f64], payload: Payload) {
+        let p = 2 * self.len().next_power_of_two().max(1);
+        let (head, _) = h.split_at_mut(p.min(h.len()));
+        head.fill(0.0);
+        match self {
+            SlotVals::Real(v) => head.chunks_exact_mut(2).zip(*v).for_each(|(o, &x)| o[0] = x),
+            SlotVals::Complex(v) if payload == Payload::Real => head.chunks_exact_mut(2).zip(v.chunks_exact(2)).for_each(|(o, x)| o[0] = x[0]),
+            SlotVals::Complex(v) => head[..v.len()].copy_from_slice(v),
+        }
+        let mut done = head.len();
+        while done < h.len() {
+            h.copy_within(0..done.min(h.len() - done), done);
+            done *= 2;
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PtKey {
     pub name: String,
@@ -134,6 +171,9 @@ pub struct PtStore<'a, 'e, W: DevWord> {
     ring_next: usize,
     hand_ev: Event,
     events: &'e EventPool,
+    /// Pinned slot values of the device encodes in flight (`encode_many`), each with the event its encode ends at.
+    slot_ring: Vec<Option<(PinnedBuf<f64>, Event, bool)>>,
+    slot_next: usize,
     pool: rayon::ThreadPool,
     host: Encoder,
     primes: Vec<u64>,
@@ -226,6 +266,8 @@ impl<'a, 'e, W: DevWord> PtStore<'a, 'e, W> {
             ring_next: 0,
             hand_ev: Event::new(dev)?,
             events,
+            slot_ring: (0..SLOT_RING).map(|_| Ok(Some((PinnedBuf::new(dev, lay.n)?, Event::new(dev)?, false)))).collect::<Result<_>>()?,
+            slot_next: 0,
             pool,
             host: Encoder::new(&ctx.chain),
             primes: ctx.chain.primes(),
@@ -547,6 +589,47 @@ impl<'a, 'e, W: DevWord> PtStore<'a, 'e, W> {
         slot.key = Some(key.clone());
         slot.last_use = self.clock;
         self.index.insert(key, i);
+        Ok(())
+    }
+
+    /// Whether `encode_into` encodes slot values by the device FFT.
+    pub fn device_fft(&self) -> bool {
+        self.cfg.eager == EncoderKind::DeviceFft
+    }
+
+    /// `encode_into` of slot values for several plaintexts by the device FFT: the values are spread into a ring of pinned
+    /// buffers on the store's workers and the encodes issued behind one another, with a wait only for a buffer whose
+    /// last encode has not run yet.
+    pub fn encode_many<M: DevStrategy<W>>(&mut self, ctx: &Context<'_, W, M>, ex: &Executor<'_, W>, ops: &mut Ops<'_, W>, sh: &Shadow, items: &[(PtKey, SlotVals<'_>, u8)], payload: Payload) -> Result<()> {
+        let n = self.lay.n;
+        for (k, v, _) in items {
+            if v.len() > n / 2 {
+                return Err(shape("encode", format!("'{}': {} values in {} slots", k.name, v.len(), n / 2)));
+            }
+        }
+        let len = self.slot_ring.len();
+        for chunk in items.chunks((len / 2).max(1)) {
+            let at = self.slot_next;
+            self.slot_next = (at + chunk.len()) % len;
+            let idx: Vec<usize> = (0..chunk.len()).map(|j| (at + j) % len).collect();
+            for &i in &idx {
+                if let Some((_, ev, used)) = &mut self.slot_ring[i] {
+                    if std::mem::take(used) {
+                        ev.sync()?;
+                    }
+                }
+            }
+            let mut bufs: Vec<(usize, &mut [f64])> = self.slot_ring.iter_mut().enumerate().filter_map(|(i, b)| Some((idx.iter().position(|&x| x == i)?, b.as_mut()?.0.as_mut_slice()))).collect();
+            self.pool.install(|| bufs.par_iter_mut().for_each(|(j, h)| chunk[*j].1.spread(h, payload)));
+            drop(bufs);
+            for ((key, _, deg), &i) in chunk.iter().zip(&idx) {
+                let (buf, ev, _) = self.slot_ring[i].take().ok_or_else(|| shape("encode", "a slot buffer is missing"))?;
+                // SAFETY: the buffer is rewritten only after `ev`, recorded behind this encode, has completed
+                let r = unsafe { self.encode_pinned_into(ctx, ex, ops, sh, key.clone(), &buf, *deg) }.and_then(|_| Ok(ev.record(&ex.compute)?));
+                self.slot_ring[i] = Some((buf, ev, true));
+                r?;
+            }
+        }
         Ok(())
     }
 

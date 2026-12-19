@@ -400,6 +400,9 @@ impl PyProgram {
             None => Ok(()),
         };
         pl.remote = rem;
+        let mut hs = std::mem::take(&mut pl.helpers);
+        let rb = rb.and_then(|_| hs.iter_mut().try_for_each(|r| r.replica_bind(&self.prog, &dr, Some(&pl.streams), &pl.routes())));
+        pl.helpers = hs;
         rb.map_err(|x| {
             eprintln!("[replica] {}: {x}", self.prog.block);
             x
@@ -556,6 +559,25 @@ impl PyProgram {
         Ok(d.unbind())
     }
 
+    /// Place the bound block on the session's devices now (its schedule, kept for its runs) and run nothing: the first
+    /// block of a layer to be placed decides where the layer's streamed weights are kept (PC_STREAM_HELD).
+    fn place(&self, py: Python<'_>) -> PyResult<()> {
+        let dev = self.dev()?;
+        dev.check_frozen()?;
+        let idx = self.bound_index()?;
+        let kv = KvIo { inp: &[], out: &[], next: &[], done: &[] };
+        let only = |on: bool| -> PyResult<usize> {
+            let mut st = dev.st.borrow_mut();
+            let pl = st.planned.as_mut().ok_or_else(|| PyRuntimeError::new_err("not a planned session"))?;
+            pl.replayer.place_only = on;
+            Ok(pl.bounds[idx].inputs.len())
+        };
+        let ins: Vec<In<'_>> = (0..only(true)?).map(|_| In::Zero).collect();
+        let r = nogil(py, || run_block(&dev, idx, &ins, &[], &kv));
+        only(false)?;
+        r.map(|_| ())
+    }
+
     /// A copy of register `r` as an eager `Ct` (to decrypt it).
     #[staticmethod]
     fn reg_ct(session: &crate::session::PySession, r: usize) -> PyResult<crate::fhe::PyCt> {
@@ -597,6 +619,60 @@ struct KvIo<'k> {
     done: &'k [usize],
 }
 
+/// PC_TL=<prefix>*: the run of block `label` opens in the trace; past PC_TL_RUNS runs (default 99) the trace goes to
+/// $PC_TL_OUT/token.tl (`run label step device ns` lines) once, the devices synchronized, and stops.
+fn tl_run(prefix: &str, label: String, here: &pc_cuda::Device, there: Option<&pc_cuda::Device>) -> PyResult<()> {
+    use pc_program::replay::{tl_stage, Tl, TL};
+    const CAP: usize = 1 << 20;
+    let e = |x: pc_cuda::Error| gerr(x.into());
+    let max = std::env::var("PC_TL_RUNS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(99usize);
+    let full = TL.with(|t| t.borrow().as_ref().is_some_and(|tl| tl.runs.len() == max && tl.cap > 0));
+    if full {
+        here.synchronize().map_err(e)?;
+        if let Some(th) = there {
+            th.make_current().map_err(e)?;
+            th.synchronize().map_err(e)?;
+            here.make_current().map_err(e)?;
+        }
+        TL.with(|t| {
+            let mut g = t.borrow_mut();
+            let Some(tl) = g.as_mut() else { return };
+            let mut out = String::new();
+            for (r, (label, lo)) in tl.runs.iter().enumerate() {
+                let hi = tl.runs.get(r + 1).map_or(tl.marks.len(), |x| x.1);
+                for &(i, d, k) in &tl.marks[*lo..hi] {
+                    // SAFETY: k < cap, written by a completed stamp kernel or the host
+                    let ns = unsafe { std::ptr::read_volatile(tl.buf.add(k as usize)) };
+                    out.push_str(&format!("{r} {label} {i} {d} {ns}\n"));
+                }
+            }
+            let dir = std::env::var("PC_TL_OUT").unwrap_or_else(|_| ".".into());
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(std::path::Path::new(&dir).join("token.tl"), out);
+            tl.cap = 0;
+        });
+    }
+    if label.starts_with(prefix) {
+        TL.with(|t| -> PyResult<()> {
+            let mut g = t.borrow_mut();
+            if g.is_none() {
+                // SAFETY: plain allocation call
+                let buf = unsafe { pc_kernels::pc_stamp_alloc(CAP) };
+                if buf.is_null() {
+                    return Err(PyRuntimeError::new_err("PC_TL: cudaHostAlloc failed"));
+                }
+                *g = Some(Tl { label: prefix.into(), buf, cap: CAP, marks: vec![], n: 0, on: false, cur: 0, runs: vec![] });
+            }
+            if let Some(tl) = g.as_mut().filter(|tl| tl.cap > 0) {
+                tl.runs.push((label, tl.marks.len()));
+            }
+            Ok(())
+        })?;
+        tl_stage(0);
+    }
+    Ok(())
+}
+
 /// `Program.run` without the GIL: inputs into the slab, the replay, outputs into registers.
 fn run_block(dev: &Dev, idx: usize, ins: &[In<'_>], outputs: &[(usize, usize)], kvio: &KvIo<'_>) -> PyResult<pc_program::replay::RunInfo> {
     use pc_program::kv::KvStore;
@@ -604,40 +680,131 @@ fn run_block(dev: &Dev, idx: usize, ins: &[In<'_>], outputs: &[(usize, usize)], 
     let mut st = dev.st.borrow_mut();
     let State { planned, ex, ops, plans, pts, .. } = &mut *st;
     let pl = planned.as_mut().ok_or_else(|| PyRuntimeError::new_err("not a planned session"))?;
-    let crate::session::Planned { bounds, shadows, replayer, slab, regs, work, dense, plain, sparse, classic, spru, stats, pcmm, ccmm, tfhe, fbs, side, remote, coeff, ring, streams, stream_tag, tag_layouts, stream_order, kv, .. } = pl;
+    if let Some(p) = pc_program::replay::tl_prefix() {
+        let label = pl.bounds.get(idx).map(|b| b.label.clone()).unwrap_or_default();
+        tl_run(p, label, &dev.device, pl.remote.as_ref().map(|r| &r.device))?;
+    }
+    let crate::session::Planned { bounds, shadows, replayer, slab, regs, work, dense, plain, sparse, classic, spru, stats, pcmm, ccmm, tfhe, fbs, side, remote, helpers, coeff, ring, streams, stream_tag, tag_layouts, stream_order, stream_need, kv, spec, .. } = pl;
+    host_lag(&dev.device, &ex.compute)?;
+    // PC_KV_HOMES: the K/V units a helper keeps. Its page there stands in for the replica's slot during the run (each is
+    // a state the block only reads; one a block writes, a new K bucket, is copied there after it); this device neither
+    // loads nor stores them, but under PC_REPLICA_CHECK (whose reruns read them here: both)
+    let homes = KvHomes::of(&bounds[idx], kvio, &spec.kv_home).map_err(perr)?;
+    let (f_in, f_out, f_next, f_done);
+    let kvio_here;
+    let kvio = if homes.is_empty() || homes.check {
+        kvio
+    } else {
+        let mine = |u: &usize| spec.kv_home.get(*u).is_none_or(|h| h.0 == 0);
+        f_in = kvio.inp.iter().copied().filter(|x| mine(&x.1)).collect::<Vec<_>>();
+        f_out = kvio.out.iter().copied().filter(|x| mine(&x.1)).collect::<Vec<_>>();
+        f_next = kvio.next.iter().copied().filter(mine).collect::<Vec<_>>();
+        f_done = kvio.done.iter().copied().filter(mine).collect::<Vec<_>>();
+        kvio_here = KvIo { inp: &f_in, out: &f_out, next: &f_next, done: &f_done };
+        &kvio_here
+    };
+    if !homes.is_empty() {
+        bounds[idx].slot_home = homes.inp.iter().map(|h| (h.2, h.3)).collect();
+        // PC_KV_VHOMES: the states the helpers update, there (under PC_REPLICA_CHECK they come back here too: the check
+        // compares them, and this device stores its own)
+        bounds[idx].slot_keep = homes.rw.iter().map(|h| (h.2, h.3)).collect();
+    }
+    // the pages a written state goes to (raw: the lanes borrow the helpers below; the pages stay put until the run ends)
+    let mut out_pages: Vec<(usize, *mut Ct<'static, W>)> = vec![];
+    for &(j, u, d) in &homes.out {
+        if homes.inp.iter().any(|h| h.1 == u) {
+            continue;
+        }
+        let r = if d == 1 { remote.as_mut() } else { helpers.get_mut(d as usize - 2) };
+        let page = r.and_then(|r| r.replica.as_mut()).and_then(|rp| rp.kv.get_mut(&u)).ok_or_else(|| PyRuntimeError::new_err(format!("{}: K/V unit {u} kept on device {d}, which has no page for it", bounds[idx].label)))?;
+        out_pages.push((j, page as *mut Ct<'static, W>));
+    }
     // the block's weight frame: staged while the block before ran (else now), joined into compute
     let spos = match stream_tag.get(idx).copied().flatten() {
+        // PC_STREAM_HELD: the rows each device's sums read go there once, at their first sum
+        Some(tag) if coeff.as_ref().is_some_and(|c| c.held.is_some()) => {
+            if bounds[idx].stream_src.linears.is_empty() {
+                let linears = tag_layouts[tag].linears.iter().map(|(lin, off, rows)| {
+                    let p = streams.pinned.get(lin).ok_or_else(|| PyRuntimeError::new_err(format!("streamed linear {lin} has no pinned host rows")))?;
+                    Ok((*off, *rows, p as *const _))
+                });
+                let homes = if pc_program::replica::held_block() { tag_layouts[tag].linears.iter().map(|l| pc_program::replica::block_home(&l.0, crate::remote::devices())).collect() } else { vec![] };
+                let src = pc_gpu::encode_dev::HostRows { tag, linears: linears.collect::<PyResult<Vec<_>>>()?, homes };
+                for rb in remote.iter_mut().chain(helpers.iter_mut()).filter_map(|r| r.replica.as_mut()?.bounds.get_mut(idx)) {
+                    rb.stream_src = src.clone();
+                }
+                bounds[idx].stream_src = src;
+            }
+            None
+        }
         Some(tag) => {
             let r = ring.as_mut().ok_or_else(|| PyRuntimeError::new_err("a streaming block in a session without weight frames"))?;
             let pos = stream_order.iter().position(|&t| t == tag).ok_or_else(|| PyRuntimeError::new_err(format!("{}: its weight frame is not in Session.stream_order", bounds[idx].label)))?;
+            // the rows each device reads of this block's frame, as its schedule places the sums (None: every row)
+            let here = replayer.stream_rows(&bounds[idx]).map(|rows| {
+                for (d, r) in rows.iter().enumerate() {
+                    let e = stream_need.entry((tag, d)).or_default();
+                    *e = pc_program::residency::join_rows(e, r);
+                }
+            });
+            let need = |t: usize, d: usize| stream_need.get(&(t, d)).filter(|_| t != tag || here.is_some());
             let f = pos % r.cfg.frames;
-            if !r.staged(f, tag) {
-                r.stage(ex, f, tag, &tag_layouts[tag], &*streams).map_err(perr)?;
+            if !r.ready(f, tag, need(tag, 0)) {
+                r.stage(ex, f, tag, &tag_layouts[tag], &*streams, need(tag, 0)).map_err(perr)?;
                 r.stats.cold += 1;
             }
             bounds[idx].stream_base = r.adopt(ex, f, tag).map_err(perr)?;
-            // the next streaming block's rows now, into its frame (released after the block that read it last):
+            // the next streaming blocks' rows now, into their frames (released after the blocks that read them last):
             // enqueued after this block's K/V copy-outs they would wait for this block's compute
-            if !stream_order.is_empty() {
-                let np = (pos + 1) % stream_order.len();
+            for np in r.ahead(pos, stream_order.len()) {
                 let (ntag, nf) = (stream_order[np], np % r.cfg.frames);
-                if nf != f && !r.staged(nf, ntag) {
-                    r.stage(ex, nf, ntag, &tag_layouts[ntag], &*streams).map_err(perr)?;
+                if !r.ready(nf, ntag, need(ntag, 0)) {
+                    r.stage(ex, nf, ntag, &tag_layouts[ntag], &*streams, need(ntag, 0)).map_err(perr)?;
                 }
             }
             Some((pos, f))
         }
         None => None,
     };
+    pc_program::replay::tl_stage(1);
+    pc_program::replay::tl_stream(1, 60, ex.compute.raw() as *mut std::ffi::c_void);
+    pc_program::replay::tl_stream(1, 70, ex.copy.raw() as *mut std::ffi::c_void);
     // pinned KV: this block's units joined, the next block's reloads enqueued (Copy, overlapping this block)
     if !(kvio.inp.is_empty() && kvio.out.is_empty() && kvio.next.is_empty() && kvio.done.is_empty()) {
         let k = kv.as_mut().ok_or_else(|| PyRuntimeError::new_err("Program.run(kv_*): the Session has no pinned KV (kv=)"))?;
+        if pc_program::kv::kv_log() {
+            eprintln!("[kv] block {} in {} out {} next {}", bounds[idx].label, kvio.inp.len(), kvio.out.len(), kvio.next.len());
+        }
+        for &(_, u) in kvio.out.iter().filter(|o| !kvio.inp.iter().any(|i| i.1 == o.1)) {
+            k.fresh(u);
+        }
         for &(_, u) in kvio.inp.iter().chain(kvio.out.iter()) {
             k.prefetch(ex, u).map_err(perr)?;
             k.join(ex, u).map_err(perr)?;
         }
+        if pc_program::kv::kv_log() {
+            eprintln!("[kv]  next");
+        }
+        // what the block before left goes first: this block's reloads may need its pages
         for &u in kvio.next {
-            k.prefetch(ex, u).map_err(perr)?;
+            if kv_spread() > 1 {
+                k.defer(ex, u, true).map_err(perr)?;
+            } else {
+                k.prefetch(ex, u).map_err(perr)?;
+            }
+        }
+    }
+    pc_program::replay::tl_stage(2);
+    pc_program::replay::tl_stream(2, 60, ex.compute.raw() as *mut std::ffi::c_void);
+    pc_program::replay::tl_stream(2, 70, ex.copy.raw() as *mut std::ffi::c_void);
+    // the block's per-run arguments on the replicas, where no graph cuts it at them
+    if replayer.free_args() && remote.as_ref().is_some_and(|r| r.replica.is_some()) {
+        let b = bounds.get_mut(idx).ok_or_else(|| PyRuntimeError::new_err(format!("bound block {idx}")))?;
+        b.free_args = true;
+        for r in remote.iter_mut().chain(helpers.iter_mut()) {
+            if let Some(rb) = r.replica.as_mut().and_then(|rp| rp.bounds.get_mut(idx)) {
+                rb.take_args(b);
+            }
         }
     }
     // PC_REPLICA_PT: the replica's copies of this block's plaintexts (the session's rows resolved first); skipped when
@@ -647,8 +814,26 @@ fn run_block(dev: &Dev, idx: usize, ins: &[In<'_>], outputs: &[(usize, usize)], 
         if !replayer.replica_idle(b) {
             b.resolve_pts(pts).map_err(perr)?;
             r.replica_pts(idx, b, pts, &dev.device, &ex.compute)?;
+            for h in helpers.iter_mut() {
+                h.replica_pts(idx, b, pts, &dev.device, &ex.compute)?;
+            }
         }
     }
+    pc_program::replay::tl_stage(3);
+    pc_program::replay::tl_stream(3, 60, ex.compute.raw() as *mut std::ffi::c_void);
+    pc_program::replay::tl_stream(3, 70, ex.copy.raw() as *mut std::ffi::c_void);
+    // the replicas' weight frames, staged as the session's (skipped for a block whose schedule runs nothing there)
+    let rpos = spos.map(|(pos, _)| pos).filter(|_| !replayer.replica_idle(&bounds[idx]));
+    if let Some(pos) = rpos {
+        let known = replayer.stream_rows(&bounds[idx]).is_some();
+        for (d, r) in remote.iter_mut().chain(helpers.iter_mut()).enumerate() {
+            let need = |t: usize| stream_need.get(&(t, d + 1)).filter(|_| t != stream_order[pos] || known);
+            r.replica_stream(idx, pos, stream_order, tag_layouts, &*streams, &need, &dev.device)?;
+        }
+    }
+    pc_program::replay::tl_stage(4);
+    pc_program::replay::tl_stream(4, 60, ex.compute.raw() as *mut std::ffi::c_void);
+    pc_program::replay::tl_stream(4, 70, ex.copy.raw() as *mut std::ffi::c_void);
     let t_pts = t_prof.map(|t| t.elapsed().as_secs_f64());
     let mut routes = pc_program::replay::Routes::new();
     if let Some(d) = dense.as_ref() {
@@ -672,11 +857,7 @@ fn run_block(dev: &Dev, idx: usize, ins: &[In<'_>], outputs: &[(usize, usize)], 
             let crate::remote::RemoteDev { ccmm: rcc, replica: rrep, pcmm: rpc, routes: rset, gather, ring, ring_done, lane_in, cb_ev, cb, lane_fork, lane_join, cb_join, fcb, fcb_ev, work: rwork, ops: rops, plans: rplans, ctx: rctx, ex: rex, fork, join, device, .. } = r;
             let rfcb = pc_program::replay::remote_cb().then_some((&*fcb, &*fcb_ev));
             // the replica lane (PC_REPLICA): this block's second binding, the mirrored slab swapped in for the run
-            let rrep = rrep.as_mut().filter(|rp| pc_program::replica::mode() > 0 && rp.bounds.len() > idx).map(|rp| {
-                let crate::remote::ReplicaDev { bounds, slab, ev, join, fork, ops, ex, hand, work, dma, .. } = rp;
-                let dma = dma.as_ref().map(|(st, evs, j)| (st, &evs[..], j));
-                (&mut bounds[idx], slab, &ev[..], &*join, &*fork, ops, ex, &hand[..], work.as_mut(), dma)
-            });
+            let rrep = rrep.as_mut();
             let rset: &crate::routes::RouteSet = rset;
             let lane = pc_program::replay::RemoteAsync {
                 ring: &mut ring[..],
@@ -708,22 +889,32 @@ fn run_block(dev: &Dev, idx: usize, ins: &[In<'_>], outputs: &[(usize, usize)], 
         }
         None => (None, None),
     };
+    // the helpers after the first (PC_REMOTE_DEVICE=1,2,3): refreshes, joint linears and their replica lanes
+    let (mut hroutes, mut hparts) = (vec![], vec![]);
+    for r in helpers.iter_mut() {
+        let crate::remote::RemoteDev { replica, pcmm: rpc, routes: rset, gather, work, ops, plans, ctx, ex, fork, join, device, .. } = r;
+        let rset: &crate::routes::RouteSet = rset;
+        let pcmm = rpc.as_mut().map(|p| pc_program::replay::RemotePcmm { engine: &mut p.engine, planes: &p.planes, ins: &mut p.ins[..], outs: &mut p.outs[..] });
+        hroutes.push((rset.routes(), rset));
+        hparts.push((gather, work, ops, plans, ctx, ex, fork, join, device, pcmm, replica.as_mut()));
+    }
     // the CCMM's stc_high caches (keys change per call): no capture may read them (ForbidLock), their callers run
     // eager between the graph segments; their evictions are not watched
     let forbid: Vec<pc_gpu::graph::ForbidLock<'_, '_, W>> =
         dense
             .iter()
-            .chain(rroutes.iter().filter_map(|(_, rs)| rs.dense.as_ref()))
+            .chain(rroutes.iter().chain(&hroutes).filter_map(|(_, rs)| rs.dense.as_ref()))
             .flat_map(|d| d.high.iter().flat_map(|h| h.caches.iter().map(|(_, c)| pc_gpu::graph::ForbidLock(c))))
             .collect();
     let locks: Vec<&dyn pc_program::replay::CaptureLock> = dense
         .iter()
         .flat_map(|d| d.last.iter().map(|l| l as &dyn pc_program::replay::CaptureLock))
         .chain(forbid.iter().map(|f| f as &dyn pc_program::replay::CaptureLock))
-        .chain(rroutes.iter().flat_map(|(_, rs)| rs.dense.iter().flat_map(|d| d.last.iter().map(|l| l as &dyn pc_program::replay::CaptureLock))))
+        .chain(rroutes.iter().chain(&hroutes).flat_map(|(_, rs)| rs.dense.iter().flat_map(|d| d.last.iter().map(|l| l as &dyn pc_program::replay::CaptureLock))))
         .collect();
-    let mut slab_back: Option<SlabBack> = None;
-    let mut rlane = match (rroutes.as_ref(), rparts) {
+    // the replica lanes' slabs swapped back when the run ends (declared before the lanes, dropped after them)
+    let mut slab_back: Vec<SlabBack> = vec![];
+    let rlane = match (rroutes.as_ref(), rparts) {
         (Some((rr, _)), Some((gather, rwork, rops, rplans, rctx, rex, fork, join, device, lane, rpcmm, rrep, rfcb, rccmm))) => Some(pc_program::replay::Remote {
             here: &dev.device,
             there: &*device,
@@ -743,22 +934,47 @@ fn run_block(dev: &Dev, idx: usize, ins: &[In<'_>], outputs: &[(usize, usize)], 
             fcb: rfcb,
             own: Default::default(),
             ccmm: rccmm,
-            replica: match rrep {
-                Some((b5, slab5, ev, rjoin, rfork, rops5, rex5, rhand, rwork5, rdma5)) => {
-                    b5.swap_slab(slab5).map_err(perr)?;
-                    let (bp, sp): (*mut pc_program::bind::Bound<'static, W>, *mut pc_program::bind::Slab<'static, W>) = (b5, slab5);
-                    slab_back = Some(SlabBack(bp, sp));
-                    // SAFETY: `bp` is this block's replica binding, borrowed by the run only; `slab_back` (declared
-                    // before the lane, dropped after it) swaps the slab back out
-                    Some(pc_program::replay::RemoteReplica { hand: rhand, work: rwork5, ex: rex5, ops: rops5, b: unsafe { &mut *bp }, ev, fork: rfork, join: rjoin, owners: (None, None), dma: rdma5 })
-                }
-                None => None,
-            },
+            replica: replica_lane(rrep, idx, &homes.on(1), &homes.kept_on(1), (&*rctx, &*device, &dev.device), &mut slab_back)?,
         }),
         _ => None,
     };
+    let hreps: Vec<_> = hparts.iter_mut().enumerate().map(|(k, p)| replica_lane(p.10.take(), idx, &homes.on(k as u8 + 2), &homes.kept_on(k as u8 + 2), (&*p.4, &*p.8, &dev.device), &mut slab_back)).collect::<PyResult<_>>()?;
+    let more: Vec<pc_program::replay::Remote<'_, 'static, W, crate::session::M>> = hroutes
+        .iter()
+        .zip(hparts)
+        .zip(hreps)
+        .map(|(((rr, rs), (gather, work, ops, plans, rctx, ex, fork, join, device, pcmm, _)), replica)| pc_program::replay::Remote {
+            here: &dev.device,
+            there: &*device,
+            here_ctx: &dev.ctx,
+            ctx: &*rctx,
+            ex,
+            ks: &*plans,
+            ops,
+            work,
+            routes: rr,
+            stcf: rs.dense.as_ref(),
+            gather,
+            fork: &*fork,
+            join: &*join,
+            lane: None,
+            pcmm,
+            fcb: None,
+            own: Default::default(),
+            ccmm: None,
+            replica,
+        })
+        .collect();
     // PC_TL: the remote device (its timing events)
     let rlane_there: Option<*const pc_cuda::Device> = rlane.as_ref().map(|l| l.there as *const pc_cuda::Device);
+    // one helper: its lane itself, as a two-device run always was; several: a fleet over them
+    let mut rlane: Option<Box<dyn pc_program::replay::RemoteLane<'static, W, crate::session::M> + '_>> = rlane.map(|l| -> Box<dyn pc_program::replay::RemoteLane<'static, W, crate::session::M> + '_> {
+        if more.is_empty() {
+            Box::new(l)
+        } else {
+            Box::new(pc_program::fleet::Fleet::new(l, more))
+        }
+    });
     let t_lane = t_prof.map(|t| t.elapsed().as_secs_f64());
     let ev0: u64 = locks.iter().map(|l| l.evictions()).sum();
     let b = bounds.get_mut(idx).ok_or_else(|| PyRuntimeError::new_err(format!("bound block {idx}")))?;
@@ -769,6 +985,13 @@ fn run_block(dev: &Dev, idx: usize, ins: &[In<'_>], outputs: &[(usize, usize)], 
     let ctx = &dev.ctx;
     let sh = &shadows[idx];
     let lent = lent_slots(ctx, b, ins, outputs, kvio, regs);
+    let lent_kv = match kv.as_mut() {
+        Some(k) if kv_lend() => lent_pages(ctx, b, kvio, &|u| k.rows(u)),
+        _ => vec![],
+    };
+    if std::env::var_os("PC_KV_LOG").is_some() {
+        eprintln!("[kv] {}: {} states in, {} out, {} run in their pages", b.label, kvio.inp.len(), kvio.out.len(), lent_kv.len());
+    }
     let info = b
         .with_slab(slab, |b| {
             // the registers lent to their slots for the run: the input read and the output left in place
@@ -782,12 +1005,24 @@ fn run_block(dev: &Dev, idx: usize, ins: &[In<'_>], outputs: &[(usize, usize)], 
                     return Err(pc_program::Error::Replay { block: b.label.clone(), msg: format!("input {i} ({}) at level {} deg {}, compiled level {} deg {}", b.inputs[i].0, c.meta.level, c.meta.deg, want.level, want.deg) });
                 }
             }
+            for &(i, _, _, u) in &lent_kv {
+                // as the copy below checks
+                let (want, c) = (b.inputs[i].2, kv.as_mut().ok_or_else(|| pc_program::Error::Replay { block: b.label.clone(), msg: "no pinned KV".into() })?.page(u)?);
+                if (c.meta.level, c.meta.deg) != (want.level, want.deg) {
+                    return Err(pc_program::Error::Replay { block: b.label.clone(), msg: format!("K/V unit {u} at level {} deg {}, compiled level {} deg {}", c.meta.level, c.meta.deg, want.level, want.deg) });
+                }
+            }
             for &(_, _, s, r) in &lent {
                 std::mem::swap(&mut b.slots[s as usize], &mut regs[r]);
             }
+            if let Some(k) = kv.as_mut() {
+                for &(_, _, s, u) in &lent_kv {
+                    std::mem::swap(&mut b.slots[s as usize], k.page(u)?);
+                }
+            }
             let res = (|| -> pc_program::Result<pc_program::replay::RunInfo> {
                 for (i, x) in ins.iter().enumerate() {
-                    if lent.iter().any(|l| l.0 == i) {
+                    if lent.iter().chain(&lent_kv).any(|l| l.0 == i) || !homes.check && homes.inp.iter().any(|h| h.0 == i) {
                         continue;
                     }
                     let want = b.inputs[i].2;
@@ -821,7 +1056,16 @@ fn run_block(dev: &Dev, idx: usize, ins: &[In<'_>], outputs: &[(usize, usize)], 
                         _ => None,
                     };
                     let finish = fx.as_mut().map(|f| f as &mut dyn pc_program::replay::FinishExec<'static, W, crate::session::M>);
-                    let mut rt = Rt { ctx, ex: &mut *ex, sh, ks: &*plans, ops: &mut *ops, work: &mut *work, routes: &routes, source: dev.source, locks: &locks, finish, side: side.as_mut(), coeff: coeff.as_mut(), remote: rlane.as_mut().map(|l| l as &mut dyn pc_program::replay::RemoteLane<'static, W, crate::session::M>) };
+                    // PC_KV_SPREAD: the cache's host copies while the block's later launches run: the copies between the
+                    // GPUs fill the link at its start
+                    let (w0, w1) = kv_window().unwrap_or((0, 0));
+                    let mut spread = |ex: &pc_gpu::executor::Executor<'static, W>, at: usize, of: usize, idle: Option<f32>| match kv.as_mut() {
+                        Some(k) if w1 == 0 => idle.map_or(Ok(()), |p| k.trickle(ex, (p * 1e4) as usize, 10_000)).map_err(|e| pc_program::Error::Replay { block: String::new(), msg: format!("cache pages: {e}") }),
+                        Some(k) if at >= of * w0 / 100 => k.trickle(ex, at - of * w0 / 100, (of * (w1 - w0) / 100).max(1)).map_err(|e| pc_program::Error::Replay { block: String::new(), msg: e.to_string() }),
+                        _ => Ok(()),
+                    };
+                    let between = (kv_spread() > 0).then_some(&mut spread as &mut dyn FnMut(&pc_gpu::executor::Executor<'static, W>, usize, usize, Option<f32>) -> pc_program::Result<()>);
+                    let mut rt = Rt { ctx, ex: &mut *ex, sh, ks: &*plans, ops: &mut *ops, work: &mut *work, routes: &routes, source: dev.source, locks: &locks, finish, side: side.as_mut(), coeff: coeff.as_mut(), remote: rlane.as_mut().map(|l| &mut **l as &mut dyn pc_program::replay::RemoteLane<'static, W, crate::session::M>), between };
                     // PC_BLOCK_TIMING=1 (diagnostic): this block's device time (timing events on this device's compute stream
                     // around the replay, which joins every lane back into it), synchronized and printed per run
                     let tev = if block_timing() {
@@ -839,6 +1083,11 @@ fn run_block(dev: &Dev, idx: usize, ins: &[In<'_>], outputs: &[(usize, usize)], 
                     }
                     // PC_TL=<block label> (diagnostic): timing events after every step of that block where it ran (both
                     // devices), written to $PC_TL_OUT/<label>.tl after each run
+                    let tl_all = pc_program::replay::tl_prefix().is_some_and(|p| b.label.starts_with(p));
+                    if tl_all {
+                        pc_program::replay::tl_stage(6);
+                        pc_program::replay::TL.with(|t| t.borrow_mut().iter_mut().for_each(|tl| tl.on = true));
+                    }
                     let tl_here = std::env::var("PC_TL").is_ok_and(|v| v == b.label);
                     if tl_here {
                         pc_program::replay::TL.with(|t| -> pc_program::Result<()> {
@@ -850,7 +1099,7 @@ fn run_block(dev: &Dev, idx: usize, ins: &[In<'_>], outputs: &[(usize, usize)], 
                                 if buf.is_null() {
                                     return Err(pc_program::Error::Replay { block: b.label.clone(), msg: "PC_TL: cudaHostAlloc failed".into() });
                                 }
-                                *g = Some(pc_program::replay::Tl { label: b.label.clone(), buf, cap, marks: vec![], n: 0, on: false, cur: 0 });
+                                *g = Some(pc_program::replay::Tl { label: b.label.clone(), buf, cap, marks: vec![], n: 0, on: false, cur: 0, runs: vec![] });
                             }
                             // marks accumulate over the runs: a graph segment's stamps carry the indices of its capture
                             // (written again at every replay), an eager step's those of its latest issue
@@ -860,6 +1109,10 @@ fn run_block(dev: &Dev, idx: usize, ins: &[In<'_>], outputs: &[(usize, usize)], 
                         })?;
                     }
                     let info = replayer.run(b, &mut rt)?;
+                    if tl_all {
+                        pc_program::replay::TL.with(|t| t.borrow_mut().iter_mut().for_each(|tl| tl.on = false));
+                        pc_program::replay::tl_stage(7);
+                    }
                     if tl_here {
                         let there = rt.remote.as_deref().and(rlane_there);
                         pc_program::replay::TL.with(|t| -> pc_program::Result<()> {
@@ -919,6 +1172,10 @@ fn run_block(dev: &Dev, idx: usize, ins: &[In<'_>], outputs: &[(usize, usize)], 
                     }
                     info
                 };
+                pc_program::replay::tl_stream(6, 60, ex.compute.raw() as *mut std::ffi::c_void);
+                if let Some(k) = kv.as_mut().filter(|_| kv_spread() > 0) {
+                    k.trickle(ex, 1, 1)?;
+                }
                 for &(j, r) in outputs {
                     if lent.iter().any(|l| l.1 == j && l.3 == r) {
                         continue;
@@ -929,15 +1186,67 @@ fn run_block(dev: &Dev, idx: usize, ins: &[In<'_>], outputs: &[(usize, usize)], 
                     copy_ct(ctx, &ex.compute, dst, o)?;
                 }
                 for &(j, u) in kvio.out {
+                    if lent_kv.iter().any(|l| l.3 == u) {
+                        continue;
+                    }
+                    // a state the block only read: its page and host copy stand
+                    if kv_kept() && kvio.inp.iter().any(|&(i, v)| v == u && b.kept(i, j)) {
+                        KV_KEPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        continue;
+                    }
+                    KV_STORED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let o = b.output(j)?;
                     let k = kv.as_mut().ok_or_else(|| pc_program::Error::Replay { block: b.label.clone(), msg: "no pinned KV".into() })?;
                     copy_ct(ctx, &ex.compute, k.page(u)?, o)?;
-                    k.store(ex, u)?;
+                    if kv_held() && kvio.next.contains(&u) {
+                        k.hold(ex, u)?;
+                    } else {
+                        if kv_spread() > 0 {
+                            k.defer(ex, u, false)?;
+                        } else {
+                            k.store(ex, u)?;
+                        }
+                    }
+                }
+                // PC_KV_HOMES: a state written here that a helper keeps (a new K bucket), into its page there (this
+                // device's stream writes it: the helper's next run forks after it)
+                for &(j, page) in &out_pages {
+                    let o = b.output(j)?;
+                    // SAFETY: the page lives in the helper's replica lane for the session's life; nothing else touches it
+                    // during this run (no input of the block is in it)
+                    copy_ct(ctx, &ex.compute, unsafe { &mut *page }, o)?;
                 }
                 Ok(info)
             })();
             for &(_, _, s, r) in &lent {
                 std::mem::swap(&mut b.slots[s as usize], &mut regs[r]);
+            }
+            if let Some(k) = kv.as_mut() {
+                for &(_, _, s, u) in &lent_kv {
+                    std::mem::swap(&mut b.slots[s as usize], k.page(u)?);
+                    if res.is_ok() {
+                        KV_STORED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if kv_held() && kvio.next.contains(&u) {
+                            k.hold(ex, u)?;
+                        } else {
+                            if kv_spread() > 0 {
+                                k.defer(ex, u, false)?;
+                            } else {
+                                k.store(ex, u)?;
+                            }
+                        }
+                    }
+                }
+                // what the block before left to this one, which only read it
+                for &(_, u) in kvio.inp.iter().filter(|_| res.is_ok()) {
+                    if k.held(u) && !kvio.next.contains(&u) {
+                        if kv_spread() > 0 {
+                            k.defer(ex, u, false)?;
+                        } else {
+                            k.store(ex, u)?;
+                        }
+                    }
+                }
             }
             res
         })
@@ -952,10 +1261,17 @@ fn run_block(dev: &Dev, idx: usize, ins: &[In<'_>], outputs: &[(usize, usize)], 
         r.release(ex, f).map_err(perr)?;
     }
     let ev1: u64 = locks.iter().map(|l| l.evictions()).sum();
+    drop(rlane);
+    pc_program::replay::tl_stream(7, 60, ex.compute.raw() as *mut std::ffi::c_void);
     // PC_PT_MIRROR_ASYNC: the session stream after this block's mirror copies (before its next staging)
-    if let Some(r) = remote.as_mut() {
+    for r in remote.iter_mut().chain(helpers.iter_mut()) {
         r.replica_pts_done(&ex.compute)?;
+        if rpos.is_some() {
+            r.replica_stream_done(&dev.device)?;
+        }
     }
+    pc_program::replay::tl_stream(8, 60, ex.compute.raw() as *mut std::ffi::c_void);
+    pc_program::replay::tl_stream(8, 70, ex.copy.raw() as *mut std::ffi::c_void);
     stats.runs += 1;
     stats.host_us += info.host_us;
     stats.launch_us += info.launch_us;
@@ -989,9 +1305,103 @@ fn seg_timing() -> bool {
 }
 
 /// PC_HOST_PROF=1 (diagnostic): per block, the host time of `run_block`'s parts (stderr).
+/// PC_HOST_LAG=<runs> (diagnostic): at the start of each run, whether this device's compute stream had finished all
+/// the work issued before it (an event recorded there and queried at once: the device waits for the host); every
+/// <runs> runs a line with that count and the host time between run starts.
+fn host_lag(dev: &pc_cuda::Device, s: &pc_cuda::Stream<pc_cuda::Compute>) -> PyResult<()> {
+    use std::cell::RefCell;
+    static EVERY: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let every = *EVERY.get_or_init(|| std::env::var("PC_HOST_LAG").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0));
+    if every == 0 {
+        return Ok(());
+    }
+    thread_local! {
+        static LAG: RefCell<Option<(pc_cuda::Event, usize, usize, std::time::Instant)>> = const { RefCell::new(None) };
+    }
+    let e = |x: pc_cuda::Error| gerr(x.into());
+    LAG.with(|l| -> PyResult<()> {
+        let mut l = l.borrow_mut();
+        if l.is_none() {
+            *l = Some((pc_cuda::Event::new(dev).map_err(e)?, 0, 0, std::time::Instant::now()));
+        }
+        let (ev, runs, idle, t0) = l.as_mut().expect("set above");
+        ev.record(s).map_err(e)?;
+        *idle += ev.done().map_err(e)? as usize;
+        *runs += 1;
+        if *runs == every {
+            eprintln!("[host-lag] {} runs: device idle at the run's start in {} ({:.1} ms of host per run)", runs, idle, t0.elapsed().as_secs_f64() * 1e3 / *runs as f64);
+            (*runs, *idle, *t0) = (0, 0, std::time::Instant::now());
+        }
+        Ok(())
+    })
+}
+
 fn host_prof() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("PC_HOST_PROF").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// K/V states written back / left as they are (PC_REPLICA_LOG prints them).
+pub(crate) static KV_STORED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) static KV_KEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// PC_KV_SPREAD (0 off): a block's cache copy-outs are issued a few at a time while the next block is launched (1), and
+/// the reloads for the block after it too (2).
+fn kv_spread() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PC_KV_SPREAD").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// PC_KV_WINDOW=<from>:<to>: where in a block's launches its cache copies go (PC_KV_SPREAD), in percent; 55:95.
+/// `plan` (None): where the replica's plan has this device's link to the others idle.
+fn kv_window() -> Option<(usize, usize)> {
+    static V: std::sync::OnceLock<Option<(usize, usize)>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        let v = std::env::var("PC_KV_WINDOW").unwrap_or_default();
+        let mut x = v.trim().split(':').map(|p| p.parse::<usize>().ok());
+        match (x.next().flatten(), x.next().flatten()) {
+            (Some(a), Some(b)) if a < b && b <= 100 => Some((a, b)),
+            _ if v.trim() == "plan" => None,
+            _ => Some((55, 95)),
+        }
+    })
+}
+
+/// PC_KV_HOLD (on by default, `0` / `off` off): a K/V state the next block reads stays on the device, that block stores it.
+fn kv_held() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("PC_KV_HOLD").is_ok_and(|v| matches!(v.trim(), "0" | "off")))
+}
+
+/// PC_KV_KEEP (on by default, `0` / `off` off): a K/V state the block does not change is not written back.
+fn kv_kept() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("PC_KV_KEEP").is_ok_and(|v| matches!(v.trim(), "0" | "off")))
+}
+
+/// PC_KV_LEND (on by default, `0` / `off` off): a K/V state a block updates in place is run in its page, not copied into
+/// the block's slot and back.
+fn kv_lend() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| !std::env::var("PC_KV_LEND").is_ok_and(|v| matches!(v.trim(), "0" | "off")))
+}
+
+/// The K/V states whose page can stand in for the block's slot (input, output, slot, unit): in and out in one slot that
+/// only ever holds ciphertexts the page's `rows` (by unit) limbs fit.
+fn lent_pages(ctx: &pc_gpu::Context<'static, W, crate::session::M>, b: &pc_program::bind::Bound<'static, W>, kvio: &KvIo<'_>, rows: &dyn Fn(usize) -> usize) -> Vec<(usize, usize, u32, usize)> {
+    let mut out: Vec<(usize, usize, u32, usize)> = vec![];
+    for &(i, u) in kvio.inp {
+        let Some(&(j, _)) = kvio.out.iter().find(|o| o.1 == u) else { continue };
+        let (Some(x), Some(y)) = (b.inputs.get(i), b.outputs.get(j)) else { continue };
+        let (Some(Some(l)), true) = (b.plain.get(x.1 as usize), x.1 == y.1) else { continue };
+        if out.iter().any(|o| o.2 == x.1) || b.inputs.iter().filter(|z| z.1 == x.1).count() > 1 || b.outputs.iter().filter(|z| z.1 == x.1).count() > 1 {
+            continue;
+        }
+        if pc_shadow::meta::top_limb(ctx.shape, (*l).min(x.2.level)).is_ok_and(|top| (top as usize) < rows(u)) {
+            out.push((i, j, x.1, u));
+        }
+    }
+    out
 }
 
 /// The block inputs whose register can stand in for their slot during the run, as (input, output, slot, register):
@@ -1055,6 +1465,44 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
+/// The replica lane (PC_REPLICA) of one helper for bound block `idx`: its binding with the mirrored slab swapped in,
+/// `back` swapping it out again.
+fn replica_lane<'r>(rp: Option<&'r mut crate::remote::ReplicaDev>, idx: usize, homed: &[(u32, usize)], kept: &[(u32, usize)], (ctx, there, here): (&pc_gpu::Context<'static, W, crate::session::M>, &pc_cuda::Device, &pc_cuda::Device), back: &mut Vec<SlabBack>) -> PyResult<Option<pc_program::replay::RemoteReplica<'r, 'static, W>>> {
+    let Some(rp) = rp.filter(|rp| pc_program::lanes::mode() > 0 && rp.bounds.len() > idx) else {
+        if !homed.is_empty() {
+            return Err(PyRuntimeError::new_err("PC_KV_HOMES: a K/V state kept on a device without a replica lane"));
+        }
+        return Ok(None);
+    };
+    let crate::remote::ReplicaDev { bounds, slab, ev, join, fork, ops, ex, hand, work, dma, stream, kv, .. } = rp;
+    bounds[idx].swap_slab(slab).map_err(perr)?;
+    let (bp, sp): (*mut pc_program::bind::Bound<'static, W>, *mut pc_program::bind::Slab<'static, W>) = (&mut bounds[idx], slab);
+    back.push(SlabBack(bp, sp));
+    // PC_KV_HOMES: the states kept here into their slots, on the replica's stream ahead of the run. A page is written
+    // only by this device's stream after a block that makes its bucket (program::run_block); the replica's stream has
+    // waited on a later fork since (every block forks the lanes that keep its buckets). A copy, not the page in the
+    // slot: a batched launch gathers whole-layout ciphertexts.
+    if !homed.is_empty() {
+        there.make_current().map_err(|x| gerr(x.into()))?;
+        let r = homed.iter().try_for_each(|&(s, u)| {
+            let page = kv.get(&u).ok_or_else(|| PyRuntimeError::new_err(format!("PC_KV_HOMES: no page for K/V unit {u} on this device")))?;
+            let slot = bounds[idx].slots.get_mut(s as usize).ok_or_else(|| PyRuntimeError::new_err(format!("PC_KV_HOMES: replica slot {s}")))?;
+            copy_ct(ctx, &ex.compute, slot, page).map_err(perr)
+        });
+        here.make_current().map_err(|x| gerr(x.into()))?;
+        r?;
+    }
+    let dma = dma.as_ref().map(|(st, evs, j)| (st, &evs[..], j));
+    // SAFETY: `bp` is this block's replica binding, borrowed by the run only; `back` (dropped after the lane) swaps the
+    // slab back out
+    // PC_KV_VHOMES: the pages the states this replica updates go back into after the run (replay `replica_keep`)
+    let keep = kept
+        .iter()
+        .map(|&(sl, u)| kv.get_mut(&u).map(|pg| (sl, pg as *mut Ct<'static, W>)).ok_or_else(|| PyRuntimeError::new_err(format!("PC_KV_VHOMES: no page for K/V unit {u} on this device"))))
+        .collect::<PyResult<Vec<_>>>()?;
+    Ok(Some(pc_program::replay::RemoteReplica { hand: &hand[..], work: work.as_mut(), ex, ops, b: unsafe { &mut *bp }, ev: &ev[..], fork: &*fork, join: &*join, owners: (None, None), dma, coeff: stream.as_mut().map(|s| &mut s.coeff), keep }))
+}
+
 /// Swaps the replica lane's slab back out of its binding when the run ends, whatever happened (`Bound::swap_slab`).
 struct SlabBack(*mut pc_program::bind::Bound<'static, W>, *mut pc_program::bind::Slab<'static, W>);
 
@@ -1062,5 +1510,58 @@ impl Drop for SlabBack {
     fn drop(&mut self) {
         // SAFETY: both outlive the run (the session's replica lane); nothing else borrows them once the lane is gone
         let _ = unsafe { (*self.0).swap_slab(&mut *self.1) };
+    }
+}
+
+/// PC_KV_VHOMES=1: a K/V state a helper keeps may be one the block updates (the V pair buckets).
+fn vhomes() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PC_KV_VHOMES").is_ok_and(|v| !matches!(v.trim(), "" | "0" | "off")))
+}
+
+/// PC_KV_HOMES: a block's K/V states kept on helpers (`PlanSpec::kv_home`).
+struct KvHomes {
+    /// (input, unit, slot, device): read here from the helper's page
+    inp: Vec<(usize, usize, u32, u8)>,
+    /// (output, unit, device)
+    out: Vec<(usize, usize, u8)>,
+    /// PC_KV_VHOMES: (output, unit, slot, device) of the states a helper reads and updates in place
+    rw: Vec<(usize, usize, u32, u8)>,
+    /// PC_REPLICA_CHECK: this device holds and loads them too
+    check: bool,
+}
+
+impl KvHomes {
+    fn of(b: &pc_program::bind::Bound<'static, W>, kvio: &KvIo<'_>, homes: &[(u8, usize)]) -> pc_program::Result<Self> {
+        let home = |u: usize| homes.get(u).map_or(0, |h| h.0);
+        let inp: Vec<(usize, usize, u32, u8)> = kvio.inp.iter().filter(|x| home(x.1) > 0).map(|&(i, u)| (i, u, b.inputs[i].1, home(u))).collect();
+        let out: Vec<(usize, usize, u8)> = kvio.out.iter().filter(|x| home(x.1) > 0).map(|&(j, u)| (j, u, home(u))).collect();
+        let mut rw = vec![];
+        for &(i, u, s, d) in &inp {
+            // the helper's page stands in for the slot: a state in a slot of its own, which the block only reads, or
+            // (PC_KV_VHOMES: a V state) updates there: the writer runs there and the helper puts the new version into
+            // its page after the run
+            if b.inputs.iter().filter(|x| x.1 == s).count() != 1 {
+                return Err(pc_program::Error::Replay { block: b.label.clone(), msg: format!("PC_KV_HOMES: K/V unit {u} (input {i}, slot {s}) is kept on device {d} but shares its slot") });
+            }
+            for o in kvio.out.iter().filter(|o| o.1 == u && !b.kept(i, o.0)) {
+                if !vhomes() {
+                    return Err(pc_program::Error::Replay { block: b.label.clone(), msg: format!("PC_KV_HOMES: K/V unit {u} (input {i}, slot {s}) is kept on device {d} but the block writes it (PC_KV_VHOMES off)") });
+                }
+                rw.push((o.0, u, b.outputs[o.0].1, d));
+            }
+        }
+        Ok(KvHomes { inp, out, rw, check: pc_program::replay::replica_check() })
+    }
+    fn is_empty(&self) -> bool {
+        self.inp.is_empty() && self.out.is_empty()
+    }
+    /// (slot, unit) of the states device `d` keeps
+    fn on(&self, d: u8) -> Vec<(u32, usize)> {
+        self.inp.iter().filter(|h| h.3 == d).map(|h| (h.2, h.1)).collect()
+    }
+    /// (output slot, unit) of the states device `d` updates and keeps
+    fn kept_on(&self, d: u8) -> Vec<(u32, usize)> {
+        self.rw.iter().filter(|h| h.3 == d).map(|h| (h.2, h.1)).collect()
     }
 }

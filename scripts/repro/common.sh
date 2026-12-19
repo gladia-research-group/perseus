@@ -1,5 +1,5 @@
 # Shared setup of the result runs: the data paths from the repo root, the GPU (GPU=<index>, the device the run may
-# use), an optional second GPU for the prefills (REMOTE=<index>, the two-GPU split, PC_REMOTE_DEVICE), and an optional
+# use), optional further GPUs for the prefills (REMOTE=<index>[,<index>...], the multi-GPU split, PC_REMOTE_DEVICE), and an optional
 # NUMA binding (NODE=host node, MEMS=its memory nodes) so the host side runs next to the GPU.
 set -eo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
@@ -10,10 +10,14 @@ source scripts/local_env.sh
 case ",${CUDA_VISIBLE_DEVICES:-$GPU}," in *",$GPU,"*) ;;
     *) echo "GPU=$GPU is outside CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES" >&2; exit 1 ;; esac
 if [ -n "${REMOTE:-}" ]; then
-    case ",${CUDA_VISIBLE_DEVICES:-$REMOTE}," in *",$REMOTE,"*) ;;
-        *) echo "REMOTE=$REMOTE is outside CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES" >&2; exit 1 ;; esac
-    [ "$REMOTE" != "$GPU" ] || { echo "REMOTE=$REMOTE is the run's own GPU" >&2; exit 1; }
-    export CUDA_VISIBLE_DEVICES="$GPU,$REMOTE" PC_REMOTE_DEVICE=1
+    seen=",$GPU,"; ord=""; n=0
+    for r in ${REMOTE//,/ }; do
+        case ",${CUDA_VISIBLE_DEVICES:-$REMOTE}," in *",$r,"*) ;;
+            *) echo "REMOTE=$r is outside CUDA_VISIBLE_DEVICES=$CUDA_VISIBLE_DEVICES" >&2; exit 1 ;; esac
+        case "$seen" in *",$r,"*) echo "REMOTE=$REMOTE: GPU $r is used twice (GPU=$GPU)" >&2; exit 1 ;; esac
+        seen="$seen$r,"; n=$((n + 1)); ord="${ord:+$ord,}$n"
+    done
+    export CUDA_VISIBLE_DEVICES="$GPU,$REMOTE" PC_REMOTE_DEVICE="$ord"
 else
     export CUDA_VISIBLE_DEVICES="$GPU"
 fi

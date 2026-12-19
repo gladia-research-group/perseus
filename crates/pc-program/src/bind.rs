@@ -50,6 +50,7 @@ pub enum StepOp {
     MultI,
     Rescale,
     DropTo(u32),
+    LevelTo(u32),
     /// Refresh site `site` of the program on `route` (family `kind`).
     Bootstrap { site: u32, route: Route, kind: RouteKind },
     /// External finish `f` (`Bound::finishes`): a PCMM / CCMM op with several inputs and outputs, run by the
@@ -89,8 +90,9 @@ pub fn split_stream(name: &str) -> Option<(&str, u32)> {
     name.rsplit_once('#').and_then(|(l, k)| k.parse::<u32>().ok().map(|k| (l, k)))
 }
 
-/// The weight frame of `p`: its streamed linears in first-use order, back to back, whole. Err = the linears `src`
-/// does not hold.
+/// The weight frame of `p`: its streamed linears in first-use order, back to back, whole; by name where the steps are
+/// reordered (`compile::weave`), since the classes of a step share a block's frame and their orders differ. Err = the
+/// linears `src` does not hold.
 pub fn stream_layout(p: &Program, src: &dyn StreamSource) -> std::result::Result<StreamLayout, Vec<String>> {
     let mut out = StreamLayout::default();
     let mut missing: Vec<String> = vec![];
@@ -110,6 +112,14 @@ pub fn stream_layout(p: &Program, src: &dyn StreamSource) -> std::result::Result
                     None => missing.push(lin.to_string()),
                 }
             }
+        }
+    }
+    if crate::compile::reorders() {
+        out.linears.sort();
+        let mut at = 0;
+        for l in &mut out.linears {
+            l.1 = at;
+            at += l.2;
         }
     }
     if missing.is_empty() {
@@ -332,6 +342,9 @@ pub struct Bound<'a, W: DevWord> {
     /// Steps whose arguments the driver changes between runs (`set_scalar` / `set_rotation`): issued eagerly, the
     /// static segments between them replayed as graphs.
     pub dynamic: std::collections::BTreeSet<u32>,
+    /// The block always runs eager: nothing is cut at its dynamic steps, which are placed and issued as any other
+    /// (the replicas' bindings take the arguments before the run, `take_args`).
+    pub free_args: bool,
     /// Key group of the rotations a dynamic rotate step may take (`Bound::new_shared(.., dyn_rot)`), and its steps.
     pub dyn_group: u32,
     pub dyn_steps: Vec<i64>,
@@ -346,6 +359,8 @@ pub struct Bound<'a, W: DevWord> {
     /// Steps issued together, and per step the unit it belongs to (NONE: none).
     pub units: Vec<Unit>,
     pub unit_of: Vec<u32>,
+    /// `units`' length and `unit_of` as bound, once `regroup` changed them.
+    whole: Option<(usize, Vec<u32>)>,
     pub pts: Vec<BoundPt>,
     /// External finishes (`StepOp::Finish`).
     pub finishes: Vec<FinishStep>,
@@ -356,6 +371,8 @@ pub struct Bound<'a, W: DevWord> {
     pub streams: StreamLayout,
     /// Device address of the frame holding this block's rows (`residency::StreamRing::adopt`), null until staged.
     pub stream_base: *const f32,
+    /// Where this block's streamed rows are on the host, for the devices that keep theirs (`encode_dev::HeldRows`).
+    pub stream_src: pc_gpu::encode_dev::HostRows,
     /// (graph name, slot, metadata) of the block inputs, in `Program.inputs` order (the driver writes them).
     pub inputs: Vec<(String, u32, CtMeta)>,
     /// (graph name, slot, metadata) of `Program.outputs` (exit var first).
@@ -371,6 +388,14 @@ pub struct Bound<'a, W: DevWord> {
     /// product-add, no key switch or refresh writing it, no prelude on it), else None: a compact buffer of those
     /// rows can stand in for such a slot during a run (`plain_slots`).
     pub plain: Vec<Option<u32>>,
+    /// PC_KV_HOMES: (slot, helper) of the block inputs a helper keeps between the runs (a K/V state in its page there,
+    /// swapped into the replica's slot for the run): the placement starts them there (`replica::plan`). Set by the
+    /// driver before the first run; empty: every input on this device.
+    pub slot_home: Vec<(u32, u8)>,
+    /// PC_KV_VHOMES: (slot, helper) of the block outputs a helper writes and keeps (a V state it updates in place):
+    /// the step that writes the slot runs there, and the slot is not copied back here but under PC_REPLICA_CHECK
+    /// (`replica::plan`); the helper puts it into its page after the run. Set by the driver; empty: none.
+    pub slot_keep: Vec<(u32, u8)>,
 }
 
 fn berr(block: &str, msg: impl Into<String>) -> Error {
@@ -646,6 +671,7 @@ impl<'a, W: DevWord> Bound<'a, W> {
                     Kind::MultI => StepOp::MultI,
                     Kind::Rescale => StepOp::Rescale,
                     Kind::DropTo(l) => StepOp::DropTo(*l),
+                    Kind::LevelTo(l) => StepOp::LevelTo(*l),
                     Kind::Bootstrap(site) => {
                         let s = p.bts_sites.get(*site as usize).ok_or_else(|| berr(block, format!("bootstrap site {site} out of range")))?;
                         let kind = RouteKind::of(&s.route, lay.n);
@@ -747,6 +773,33 @@ impl<'a, W: DevWord> Bound<'a, W> {
             }
             unit_of[lo..hi].iter_mut().for_each(|x| *x = units.len() as u32);
             units.push(Unit { lo: lo as u32, hi: hi as u32, ins, kind: UnitKind::RotateSum { l, g }, chain: NONE, off: false });
+        }
+        // PC_KBATCH_ROT: K-batches of one rotation step, or of conjugations, as grids of one step (one ModUp launch, one
+        // read of the key for all of them), in chunks of at most `GRID_INPUTS`
+        for (oi, op) in p.ops.iter().enumerate().filter(|_| crate::compile::press::kbatch_rot()) {
+            let m = op.members();
+            let (lo0, hi0) = (first_step[oi], first_step[oi + 1]);
+            if m.len() < 2 || hi0 - lo0 != m.len() || unit_of[lo0..hi0].iter().any(|&u| u != NONE) {
+                continue;
+            }
+            let (step, g) = match &steps[lo0].op {
+                StepOp::Rotate { k, g } if *g != NONE => (*k, *g),
+                StepOp::Conjugate { g } if *g != NONE => (pc_gpu::rotate::CONJ, *g),
+                _ => continue,
+            };
+            let chunks = m.len().div_ceil(GRID_INPUTS);
+            for c in 0..chunks {
+                let (lo, hi) = (lo0 + c * m.len() / chunks, lo0 + (c + 1) * m.len() / chunks);
+                let span = &steps[lo..hi];
+                let ins: Vec<u32> = span.iter().map(|st| st.a).collect();
+                let apart = span.iter().enumerate().all(|(c, st)| !ins.contains(&st.out) && span[..c].iter().all(|x| x.out != st.out) && !ins[..c].contains(&st.a));
+                let same = span.iter().all(|st| st.op == steps[lo].op && st.a_meta.map(|m| m.level) == steps[lo].a_meta.map(|m| m.level));
+                if hi - lo < 2 || !apart || !same {
+                    continue;
+                }
+                unit_of[lo..hi].iter_mut().for_each(|x| *x = units.len() as u32);
+                units.push(Unit { lo: lo as u32, hi: hi as u32, ins, kind: UnitKind::Grid { steps: vec![step], g, at: (0..hi - lo).map(|c| (c as u8, 0)).collect(), fresh: true, held: false }, chain: NONE, off: false });
+            }
         }
         // rotation accumulations (`Program::rot_acc_chains`): each rotation's ModDown adds its output onto the
         // accumulator (no add, the same residues), or with `rotacc_lazy` a chain's rotations summed in the extended
@@ -872,10 +925,12 @@ impl<'a, W: DevWord> Bound<'a, W> {
             // a dense shipped-order refresh batch above `GRID_INPUTS` (the compiler's `bts.k_max` may be larger)
             // launches as balanced chunks of at most `GRID_INPUTS` (its members are mutually independent), when the
             // route takes them (`DenseRoute` is built for one ciphertext unless a remote device splits its batches);
-            // any other batch whole or not at all
+            // products too (PC_KBATCH_SPLIT=1); any other batch whole or not at all
             let chunks = if all.len() <= GRID_INPUTS {
                 1
-            } else if matches!(steps[lo0].op, StepOp::Bootstrap { kind: RouteKind::Dense, .. }) {
+            } else if matches!(steps[lo0].op, StepOp::Bootstrap { kind: RouteKind::Dense, .. })
+                || (kbatch_split() && matches!(steps[lo0].op, StepOp::Mult | StepOp::Square | StepOp::MultRescale { .. }))
+            {
                 all.len().div_ceil(GRID_INPUTS)
             } else {
                 continue;
@@ -1093,6 +1148,9 @@ impl<'a, W: DevWord> Bound<'a, W> {
             held: None,
             n_slots,
             dynamic: Default::default(),
+            free_args: false,
+            slot_home: vec![],
+            slot_keep: vec![],
             dyn_group: NONE,
             dyn_steps: vec![],
             dyn_metas: BTreeMap::new(),
@@ -1102,12 +1160,14 @@ impl<'a, W: DevWord> Bound<'a, W> {
             step_lists: lists,
             units,
             unit_of,
+            whole: None,
             pts,
             finishes,
             coeff_sums,
             mult_sums,
             streams,
             stream_base: std::ptr::null(),
+            stream_src: Default::default(),
             inputs: io(&p.inputs)?,
             outputs: io(&p.outputs)?,
             names: p.vars.iter().map(|v| v.name.clone()).collect(),
@@ -1159,6 +1219,13 @@ impl<'a, W: DevWord> Bound<'a, W> {
         let c = self.slots.get_mut(s as usize).ok_or_else(|| berr(&label, "slots not present (a shared block outside with_slab)"))?;
         c.meta = m;
         Ok(c)
+    }
+    /// Whether output `j` is block input `i` as it came in: the same slot, written by no step.
+    pub fn kept(&self, i: usize, j: usize) -> bool {
+        match (self.inputs.get(i), self.outputs.get(j)) {
+            (Some(x), Some(y)) => x.1 == y.1 && !self.steps.iter().any(|st| crate::schedule::rw(self, st).1.contains(&y.1)),
+            _ => false,
+        }
     }
 
     /// Output `i` (0 = the exit var) after a run.
@@ -1234,6 +1301,34 @@ impl<'a, W: DevWord> Bound<'a, W> {
         (0..self.steps.len()).filter(|&i| self.names[self.steps[i].var as usize].split('~').next() == Some(name)).collect()
     }
 
+    /// Whether step `i` cuts the block in two: a dynamic step of a block that runs as graphs (every lane joins there).
+    pub fn cuts(&self, i: usize) -> bool {
+        !self.free_args && self.dynamic.contains(&(i as u32))
+    }
+
+    /// The first step of the region holding step `i`, at least `lo`.
+    pub fn region_start(&self, i: usize, lo: usize) -> usize {
+        if self.free_args {
+            return lo;
+        }
+        self.dynamic.range(..i as u32).next_back().map_or(lo, |&d| (d as usize + 1).max(lo))
+    }
+
+    /// The first cut at or after step `i`, at most `hi`.
+    pub fn next_cut(&self, i: usize, hi: usize) -> usize {
+        if self.free_args {
+            return hi;
+        }
+        self.dynamic.range(i as u32..).next().map_or(hi, |&d| (d as usize).min(hi))
+    }
+
+    /// The per-run arguments of `from` (the same program bound on another device).
+    pub fn take_args(&mut self, from: &Self) {
+        for &i in &from.dynamic {
+            self.steps[i as usize].op = from.steps[i as usize].op.clone();
+        }
+    }
+
     pub(crate) fn make_dynamic(&mut self, i: usize) -> Result<()> {
         if !self.dynamic.contains(&(i as u32)) {
             if !self.graphs.is_empty() {
@@ -1251,6 +1346,21 @@ impl<'a, W: DevWord> Bound<'a, W> {
             }
         }
         Ok(())
+    }
+
+    /// The units as bound, then `parts`: members of some of them launching as batches of their own
+    /// (`replica::ReplicaSched::parts`).
+    pub fn regroup(&mut self, parts: &[Unit]) {
+        if let Some((n, of)) = &self.whole {
+            self.units.truncate(*n);
+            self.unit_of.clone_from(of);
+        } else if !parts.is_empty() {
+            self.whole = Some((self.units.len(), self.unit_of.clone()));
+        }
+        for u in parts {
+            self.unit_of[u.lo as usize..u.hi as usize].fill(self.units.len() as u32);
+            self.units.push(u.clone());
+        }
     }
 
     /// The unit step `i` heads (an enabled unit starting at step `i`; a held chain's link only with the held
@@ -1368,4 +1478,11 @@ impl Program {
         b.resolve_pts(store)?;
         Ok(b)
     }
+}
+
+/// PC_KBATCH_SPLIT=1: a batch of more than `GRID_INPUTS` products launches in chunks of at most that many instead of one
+/// by one (a decode's attention scores: one product per key bucket).
+fn kbatch_split() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PC_KBATCH_SPLIT").is_ok_and(|v| v.trim() == "1"))
 }

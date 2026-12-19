@@ -260,6 +260,15 @@ class FakeFhe:
         """Value-preserving modulus reduction to `level` (fakecap's, unrecorded)."""
         a.meta = self.shadow.drop_to_level(a.meta, int(level)).out
 
+    def level_to(self, a, level):
+        """drop_to_level onto `level`'s own scale (fakecap's, unrecorded)."""
+        if a.level < int(level):
+            a.meta = self.shadow.level_to(a.meta, int(level)).out
+
+    def fresh_at(self, a, level, deg=2):
+        """`a`, a fresh encryption, as one made at (`level`, `deg`)."""
+        a.meta = type(a.meta)(int(level), int(deg), 0.0, a.meta.slots)
+
     # bookkeeping for ops computed outside the recorded primitives (pcmm)
     def var_name(self, a):
         return "x"

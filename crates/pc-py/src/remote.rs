@@ -80,6 +80,22 @@ pub(crate) struct ReplicaSpec {
     pub group_bytes: usize,
     /// The plaintext mirror (PC_REPLICA_PT): the session store's slot range (first byte address, bytes), mirrored whole.
     pub pt_span: Option<(usize, usize)>,
+    /// Streamed weights (a decoder's linears): the expander's scratch rows, a weight frame's rows, the frames.
+    /// (expander rows, frame rows, frames, weight rows kept instead of the frames (0: frames))
+    pub stream: Option<(usize, usize, usize, usize)>,
+    /// PC_KV_HOMES: the session's KV units this device keeps, (unit, live rows): a page each here (`ReplicaDev::kv`).
+    pub kv: Vec<(usize, usize)>,
+}
+
+/// The replica's own streamed-weight sums: the expander and the weight frames, filled from the session's pinned host
+/// rows on this device's copy stream. Field order = drop order.
+pub(crate) struct ReplicaStream {
+    pub coeff: pc_gpu::encode_dev::CoeffRowsDevice<'static, W>,
+    /// (None: the rows its sums read are kept, `CoeffRowsDevice::held`)
+    pub ring: Option<pc_program::residency::StreamRing<'static, 'static>>,
+    /// the frame the running block reads
+    frame: usize,
+    _events: Box<pc_cuda::EventPool>,
 }
 
 /// The replica's copy of the session's plaintext store (PC_REPLICA_PT): one buffer as large as the store's slot range,
@@ -112,6 +128,7 @@ pub(crate) fn pt_mirror_async() -> bool {
 
 pub(crate) struct ReplicaDev {
     pub bounds: Vec<pc_program::bind::Bound<'static, W>>,
+    pub stream: Option<ReplicaStream>,
     pub pts: Option<PtMirror>,
     pub slab: pc_program::bind::Slab<'static, W>,
     pub ev: Vec<Event>,
@@ -123,6 +140,9 @@ pub(crate) struct ReplicaDev {
     pub work: Option<BtsWork<'static, W>>,
     /// PC_REPLICA_DMA: the copy stream here, an event per copy of a block, its join event
     pub dma: Option<(Stream<Compute>, Vec<Event>, Event)>,
+    /// PC_KV_HOMES: the session's KV units kept here, a page each (unit -> page), swapped into the replica binding's
+    /// slot of the block that reads it for the run (`program::replica_lane`)
+    pub kv: std::collections::HashMap<usize, Ct<'static, W>>,
     pub ops: Ops<'static, W>,
     pub ex: Executor<'static, W>,
 }
@@ -303,6 +323,46 @@ impl RemoteDev {
         back
     }
 
+
+    /// The replica's weight frame of the streaming block `idx` at `pos` of the run order: staged (now if it was not)
+    /// and joined into its compute stream, the next streaming block's rows enqueued behind it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn replica_stream<'n>(&mut self, idx: usize, pos: usize, order: &[usize], layouts: &[pc_program::bind::StreamLayout], host: &dyn pc_program::residency::StreamHost, need: &dyn Fn(usize) -> Option<&'n pc_program::residency::Rows>, here: &Device) -> PyResult<()> {
+        let err = |x: pc_program::Error| pyo3::exceptions::PyRuntimeError::new_err(x.to_string());
+        let Some(ReplicaDev { bounds, stream: Some(ReplicaStream { ring: Some(ring), frame, .. }), ex, .. }) = self.replica.as_mut() else { return Ok(()) };
+        let Some(b) = bounds.get_mut(idx) else { return Ok(()) };
+        self.device.make_current().map_err(|x| gerr(x.into()))?;
+        let mut go = || -> Result<(), pc_program::Error> {
+            let tag = order[pos];
+            let f = pos % ring.cfg.frames;
+            if !ring.ready(f, tag, need(tag)) {
+                ring.stage(ex, f, tag, &layouts[tag], host, need(tag))?;
+                ring.stats.cold += 1;
+            }
+            *frame = f;
+            b.stream_base = ring.adopt(ex, f, tag)?;
+            for np in ring.ahead(pos, order.len()) {
+                let (ntag, nf) = (order[np], np % ring.cfg.frames);
+                if !ring.ready(nf, ntag, need(ntag)) {
+                    ring.stage(ex, nf, ntag, &layouts[ntag], host, need(ntag))?;
+                }
+            }
+            Ok(())
+        };
+        let r = go().map_err(err);
+        here.make_current().map_err(|x| gerr(x.into()))?;
+        r
+    }
+
+    /// `replica_stream`'s frame back to the copy stream, behind the block's last read there.
+    pub(crate) fn replica_stream_done(&mut self, here: &Device) -> PyResult<()> {
+        let Some(ReplicaDev { stream: Some(ReplicaStream { ring: Some(ring), frame, .. }), ex, .. }) = self.replica.as_mut() else { return Ok(()) };
+        self.device.make_current().map_err(|x| gerr(x.into()))?;
+        let r = ring.release(ex, *frame).map_err(|x| pyo3::exceptions::PyRuntimeError::new_err(x.to_string()));
+        here.make_current().map_err(|x| gerr(x.into()))?;
+        r
+    }
+
     /// PC_PT_MIRROR_ASYNC: the session stream `here_s` (current device) after the last block's mirror copies (issued
     /// after the block: the copies ran long before), so its next staging cannot overwrite rows they read.
     pub(crate) fn replica_pts_done(&mut self, here_s: &Stream<Compute>) -> PyResult<()> {
@@ -317,6 +377,19 @@ impl RemoteDev {
 
     pub(crate) fn freeze(&self) {
         self.arena.freeze();
+    }
+
+    /// PC_KV_HOMES: `ct` (the session device's, complete) into the page of KV unit `u` kept here, on the replica's
+    /// stream (synchronous: setup only).
+    pub(crate) fn kv_put(&mut self, u: usize, ct: &Ct<'static, W>, here: &Device) -> PyResult<()> {
+        let ce = |x: pc_cuda::Error| gerr(x.into());
+        let ctx = &self.ctx;
+        let rp = self.replica.as_mut().ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err(format!("kv_put: unit {u} kept on a device without a replica lane")))?;
+        let page = rp.kv.get_mut(&u).ok_or_else(|| pyo3::exceptions::PyRuntimeError::new_err(format!("kv_put: unit {u} has no page on device {}", self.device.ordinal())))?;
+        self.device.make_current().map_err(ce)?;
+        let r = pc_program::replay::copy_ct(ctx, &rp.ex.compute, page, ct).map_err(|x| pyo3::exceptions::PyRuntimeError::new_err(x.to_string())).and_then(|_| rp.ex.compute.sync().map_err(ce));
+        here.make_current().map_err(ce)?;
+        r
     }
 
     /// A joint linear's far planes (`PcmmRt::joint_far_planes`) uploaded here (synchronous on this device).
@@ -411,12 +484,27 @@ impl Drop for RemoteDev {
     }
 }
 
-/// `PC_REMOTE_DEVICE`: the visible ordinal of the remote refresh device, if set.
-pub(crate) fn requested() -> PyResult<Option<i32>> {
+/// `PC_REMOTE_DEVICE`: the visible ordinals of the helper devices, comma separated (empty: none).
+pub(crate) fn helpers() -> PyResult<Vec<i32>> {
     match std::env::var("PC_REMOTE_DEVICE").ok().filter(|v| !v.trim().is_empty()) {
-        None => Ok(None),
-        Some(v) => v.trim().parse().map(Some).map_err(|_| PyValueError::new_err(format!("PC_REMOTE_DEVICE={v}: a visible device ordinal (e.g. 1)"))),
+        None => Ok(vec![]),
+        Some(v) => v.split(',').map(|x| x.trim().parse().map_err(|_| PyValueError::new_err(format!("PC_REMOTE_DEVICE={v}: visible device ordinals (e.g. 1, or 1,2,3)")))).collect(),
     }
+}
+
+/// The first helper (the remote refresh device of a two-device run), if any.
+pub(crate) fn requested() -> PyResult<Option<i32>> {
+    Ok(helpers()?.first().copied())
+}
+
+/// PC_REPLICA_SPRU=1: the one-slot refresh (SPRU) on the helpers too, with a copy of its key material.
+pub(crate) fn spru_on() -> bool {
+    std::env::var("PC_REPLICA_SPRU").is_ok_and(|v| v.trim() == "1")
+}
+
+/// The devices of a run: the session's and its helpers.
+pub(crate) fn devices() -> usize {
+    1 + helpers().map_or(0, |v| v.len())
 }
 
 impl RemoteDev {
@@ -441,16 +529,20 @@ impl RemoteDev {
         pcmm: Option<crate::pcmm::RemotePcmmSpec>,
         replica: Option<ReplicaSpec>,
         ccmm: Option<RemoteCcmmSpec>,
+        spru: Option<&pc_gpu::bts::sparse::SpruRoute<'static, W>>,
     ) -> PyResult<RemoteDev> {
         let e = gerr;
         let ce = |x: pc_cuda::Error| gerr(x.into());
         let t0 = std::time::Instant::now();
-        if ordinal == here.ordinal() {
+        // PC_REMOTE_SAME=1 (diagnostic): the "remote" device is this one, with its own arena, keys, routes and streams
+        // (the two-device program checked on one GPU; its times mean nothing)
+        let same = ordinal == here.ordinal();
+        if same && !std::env::var("PC_REMOTE_SAME").is_ok_and(|v| v.trim() == "1") {
             return Err(PyValueError::new_err(format!("PC_REMOTE_DEVICE={ordinal}: the session's own device")));
         }
         let back = Back(Device::open_ordinal(here.ordinal()).map_err(ce)?);
         let device = Device::open_ordinal(ordinal).map_err(ce)?;
-        let peer = (here.enable_peer(&device).map_err(ce)?, device.enable_peer(here).map_err(ce)?);
+        let peer = if same { (true, true) } else { (here.enable_peer(&device).map_err(ce)?, device.enable_peer(here).map_err(ce)?) };
         device.make_current().map_err(ce)?;
         let mut mp = MemPlan::build::<W, M>(chain, MemCfg { k_max, pool: vec![PoolClass { k: 1, count: 1 }], events: 64, scratch_cts: 2 }).map_err(e)?;
         let lay = mp.lay;
@@ -465,6 +557,10 @@ impl RemoteDev {
         mp.reserve("relin.rr", pc_gpu::relin::RelinRescaler::<W>::bytes(chain, &lay, k_max).map_err(e)?);
         let w = crate::routes::reserve(&mut mp, chain, &lay, plans)?.unwrap_or(BtsWorkShape { k_max: 1, g_max: 1, em_slots: 0, em_kk: 1, spare: 0 });
         mp.reserve("bts.work", BtsWork::<W>::bytes(&lay, w));
+        if let Some(x) = spru {
+            let c = x.spru.borrow().cfg;
+            mp.reserve("bts.spru", pc_gpu::bts::spru::Spru::<W>::bytes(&lay, &c, chain).map_err(e)? + pc_gpu::bts::spru::Spru::<W>::bind_bytes(&c, lay.n));
+        }
         mp.reserve("remote.gather", Arena::bytes_for::<W>(CtBuf::<Compute, W>::words(&lay, GRID_INPUTS)));
         mp.reserve("remote.ring", 2 * RING * Arena::bytes_for::<W>(CtBuf::<Compute, W>::words(&lay, 1)));
         if let Some(sp) = &pcmm {
@@ -480,9 +576,19 @@ impl RemoteDev {
             Ops::<W>::reserve(&mut mp, &ocfg);
             mp.reserve("replica.rr", pc_gpu::relin::RelinRescaler::<W>::bytes(chain, &lay, k_max).map_err(e)?);
             mp.reserve("replica.slab", pc_program::bind::Slab::<W>::bytes(&lay, rs.n_slab, rs.held_words));
+            if !rs.kv.is_empty() {
+                mp.reserve("replica.kv", rs.kv.iter().map(|&(_, r)| Arena::bytes_for::<W>(CtBuf::<Compute, W>::words(&pc_gpu::Layout { n: lay.n, nq: r, kp: 0 }, 1))).sum());
+            }
             mp.reserve("replica.groups", rs.group_bytes);
             if let Some((_, bytes)) = rs.pt_span {
                 mp.reserve("replica.pts", bytes);
+            }
+            if let Some((rows, frame_rows, frames, held)) = rs.stream {
+                mp.reserve("replica.coeff", pc_gpu::encode_dev::CoeffRowsDevice::<W>::bytes(&lay, rows));
+                mp.reserve("replica.stream", match held {
+                    0 => pc_program::residency::StreamRing::bytes(lay.n, &pc_program::residency::StreamRingCfg { frames, frame_rows }),
+                    rows => pc_gpu::encode_dev::HeldRows::bytes(lay.n, rows),
+                });
             }
             if pc_program::replica::bts() {
                 // PC_REPLICA_BTS: the replica's own refresh workspaces (its refreshes run on its stream)
@@ -515,7 +621,13 @@ impl RemoteDev {
         let tk = tk.elapsed().as_secs_f64();
         let mut ops = Ops::new(a, &device, &ex.compute, &ctx, ocfg).map_err(e)?;
         ops.rr = Some(pc_gpu::relin::RelinRescaler::new(a, &ex.compute, &ctx, k_max).map_err(e)?);
-        let routes = crate::routes::build(a, &device, &ex.compute, &ctx, &keys, ex.ks.stage_ptrs(), plans)?;
+        let mut routes = crate::routes::build(a, &device, &ex.compute, &ctx, &keys, ex.ks.stage_ptrs(), plans)?;
+        if let Some(x) = spru {
+            // SAFETY: as the keys above: complete since `here_s` synchronized, never written again
+            let mut sp = unsafe { x.spru.borrow().on_peer(a, &ctx, &ex.compute, &device, here) }.map_err(e)?;
+            sp.bind(a, &ex.compute, &keys, ex.ks.stage_ptrs()).map_err(e)?;
+            routes.spru = Some(pc_gpu::bts::sparse::SpruRoute { spru: std::cell::RefCell::new(sp), ring_n: x.ring_n, cf_default: x.cf_default, deg: x.deg, carved: x.carved });
+        }
         let work = BtsWork::<W>::new(a, lay, w).map_err(e)?;
         let gather = Ct::new(CtMeta::new(0, 1), CtBuf::new(a, "remote.gather", lay, GRID_INPUTS).map_err(e)?);
         let rpcmm = match pcmm {
@@ -585,8 +697,29 @@ impl RemoteDev {
                     Some((base, bytes)) => Some(PtMirror { pool: a.alloc("replica.pts", bytes.div_ceil(std::mem::size_of::<W>())).map_err(ce)?, base, owner: std::collections::HashMap::new(), copies: 0, left: std::collections::HashSet::new(), why: Default::default(), ev_in: None, ev_out: None, pending: false }),
                     None => None,
                 };
+                let stream = match rs.stream {
+                    Some((rows, frame_rows, frames, held)) => {
+                        let events = Box::new(pc_cuda::EventPool::new(&device, frames + 16).map_err(ce)?);
+                        // SAFETY: boxed and owned by the ReplicaStream after the ring that borrows it
+                        let pool: &'static pc_cuda::EventPool = unsafe { &*(events.as_ref() as *const pc_cuda::EventPool) };
+                        let mut coeff = pc_gpu::encode_dev::CoeffRowsDevice::new(a, &rx.compute, lay, rows).map_err(e)?;
+                        let cfg = pc_program::residency::StreamRingCfg { frames, frame_rows };
+                        let ring = if held > 0 {
+                            coeff.held = Some(pc_gpu::encode_dev::HeldRows::new(a, lay.n, held).map_err(e)?);
+                            None
+                        } else {
+                            Some(pc_program::residency::StreamRing::new(a, &device, lay.n, cfg, pool).map_err(|x| pyo3::exceptions::PyRuntimeError::new_err(x.to_string()))?)
+                        };
+                        Some(ReplicaStream { coeff, ring, frame: 0, _events: events })
+                    }
+                    None => None,
+                };
+                let kv = rs.kv.iter().map(|&(u, r)| Ok((u, Ct::new(CtMeta::new(0, 1), CtBuf::new(a, "replica.kv", pc_gpu::Layout { n: lay.n, nq: r, kp: 0 }, 1).map_err(e)?)))).collect::<PyResult<std::collections::HashMap<_, _>>>()?;
+                if !kv.is_empty() {
+                    eprintln!("[remote] device {ordinal}: {} K/V units kept here (PC_KV_HOMES), {:.2} GB", kv.len(), rs.kv.iter().map(|&(_, r)| 2 * r * lay.n * std::mem::size_of::<W>()).sum::<usize>() as f64 / 1e9);
+                }
                 rx.compute.sync().map_err(ce)?;
-                Some((rx, rops, slab, rev, rjoin, hand, rwork, pts, rdma))
+                Some((rx, rops, slab, rev, rjoin, hand, rwork, pts, rdma, stream, kv))
             }
             None => None,
         };
@@ -622,14 +755,14 @@ impl RemoteDev {
             t0.elapsed().as_secs_f64()
         );
         let replica = match rparts {
-            Some((rx, rops, slab, rev, rjoin, hand, rwork, pts, rdma)) => {
+            Some((rx, rops, slab, rev, rjoin, hand, rwork, pts, rdma, stream, kv)) => {
                 let rfork = Event::new(here).map_err(ce)?;
                 eprintln!(
                     "[remote] device {ordinal}: replica lane (PC_REPLICA): {} mirrored slots{}",
                     slab.slots.len(),
                     pts.as_ref().map_or(String::new(), |m| format!(", plaintext mirror {:.2} GB (PC_REPLICA_PT)", (m.pool.len() * std::mem::size_of::<W>()) as f64 / 1e9))
                 );
-                Some(ReplicaDev { bounds: vec![], pts, slab, ev: rev, join: rjoin, fork: rfork, hand, work: rwork, dma: rdma, ops: rops, ex: rx })
+                Some(ReplicaDev { bounds: vec![], stream, pts, slab, ev: rev, join: rjoin, fork: rfork, hand, work: rwork, dma: rdma, kv, ops: rops, ex: rx })
             }
             None => None,
         };

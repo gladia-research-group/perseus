@@ -654,7 +654,7 @@ fn run(o: &Opts) -> Res<bool> {
     }
     const KV_LAYERS: usize = 4;
     if o.kv {
-        mp.reserve("kv", pc_program::kv::PinnedKv::<W>::bytes(&lay, 2) + pc_program::kv::DeviceKv::<W>::bytes(&lay, KV_LAYERS));
+        mp.reserve("kv", pc_program::kv::PinnedKv::<W>::bytes(&lay, &[nq; KV_LAYERS], &pc_program::kv::PinnedKv::<W>::rotate(KV_LAYERS, 2)) + pc_program::kv::DeviceKv::<W>::bytes(&lay, KV_LAYERS));
     }
     mp.reserve("slack", 256 << 20);
     println!("[replay] {} rotation keys + conj/relin/encaps; MemPlan {}", steps.len(), mp.report());
@@ -756,7 +756,7 @@ fn run(o: &Opts) -> Res<bool> {
     }
     let kv_events = EventPool::new(&dev, 64)?;
     let mut kvs = if o.kv {
-        Some((pc_program::kv::PinnedKv::<W>::new(&arena, &dev, lay, KV_LAYERS, nq, 2, &kv_events)?, pc_program::kv::DeviceKv::<W>::new(&arena, lay, KV_LAYERS)?))
+        Some((pc_program::kv::PinnedKv::<W>::new(&arena, &dev, lay, vec![nq; KV_LAYERS], pc_program::kv::PinnedKv::<W>::rotate(KV_LAYERS, 2), &kv_events)?, pc_program::kv::DeviceKv::<W>::new(&arena, lay, KV_LAYERS)?))
     } else {
         None
     };
