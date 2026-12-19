@@ -632,22 +632,28 @@ def parse_plan_windows(spec):
 
 
 @functools.lru_cache(None)
-def v_state_levels(plan_dir, n):
-    """Per block, the level the V cache states are pushed and kept at under `plan_dir` (0: the refresh's own). One
-    product reads them, with the softmax's output: at its level they hold the limbs it reads and no more
-    (KV_V_LEVEL=0: off)."""
+def v_state_levels(plan_dirs, n):
+    """Per block, the level the V cache states are pushed and kept at under the plans `plan_dirs` (one dir, or a tuple:
+    the plan window a state is pushed under and every later one, which read it too; 0: the refresh's own). One product
+    reads them, with the softmax's output: at its level they hold the limbs it reads and no more; over several plans
+    the richest level any of them reads (a block one of them does not plan so: 0) (KV_V_LEVEL=0: off)."""
     out = [0] * n
     if os.environ.get("KV_V_LEVEL") == "0":
         return out
+    dirs = (plan_dirs,) if isinstance(plan_dirs, (str, os.PathLike)) else tuple(plan_dirs)
     for b in range(n):
-        path = os.path.join(str(plan_dir), f"block_{b}_placement.json")
-        if os.path.exists(path):
+        lv = []
+        for d in dirs:
+            path = os.path.join(str(d), f"block_{b}_placement.json")
+            if not os.path.exists(path):
+                lv.append(0)
+                continue
             with open(path) as f:
                 s = json.load(f)["summary"]
             name = f"sc_blk{b}_softmaxv_5"
             # the product's level with its rescale pending is its operands'; a state waits for its own
-            if s["final_named_degs"].get(name) == 2:
-                out[b] = int(s["final_named_levels"][name]) - 2
+            lv.append(int(s["final_named_levels"][name]) - 2 if s["final_named_degs"].get(name) == 2 else 0)
+        out[b] = 0 if not lv or 0 in lv else min(lv)
     return out
 
 
@@ -1258,6 +1264,12 @@ class StreamedPlannedRun:
         w = window_index(self.plan_windows, pos)
         return w, self.plan_windows[w][1]
 
+    def v_plans(self, pos):
+        """The plans that read a V state pushed at position `pos`: its window's and every later one's."""
+        if not self.plan_windows:
+            return self.plan_dir
+        return tuple(d for _b, d in self.plan_windows[window_index(self.plan_windows, pos):])
+
     def _ukey(self, b, key):
         """A cache key `impl.b<b>.vb.3` as its suffix `vb.3`."""
         pre = f"impl.b{b}."
@@ -1318,7 +1330,7 @@ class StreamedPlannedRun:
             if t in self.records:
                 continue
             tt = time.time()
-            for kv, lv in zip(getattr(self.rec.model, "kv", ()), v_state_levels(self.plan_for(t + self.rec.first)[1], self.n)):
+            for kv, lv in zip(getattr(self.rec.model, "kv", ()), v_state_levels(self.v_plans(t + self.rec.first), self.n)):
                 if hasattr(kv, "v_level"):
                     kv.v_level = lv
             rec = self.records[t] = self._record_tapped(t, rows) if self.tap and self.tap[0] == t else \

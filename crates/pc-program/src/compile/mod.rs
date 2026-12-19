@@ -494,7 +494,8 @@ pub struct CompileOpts {
     pub dense_fallback: bool,
 }
 
-/// One block: graph + its plan -> Program (`entry` = the block's entry state, None = plan_block's own seeds).
+/// One block: graph + its plan -> Program (`entry` = the block's entry state, None = plan_block's own seeds). A block
+/// the final check rejects with PC_SINK's maps moved is compiled again with the maps where the plan put them.
 #[allow(clippy::too_many_arguments)]
 pub fn compile_block(
     label: &str,
@@ -505,6 +506,36 @@ pub fn compile_block(
     pcmm_calib: &BTreeMap<String, f64>,
     entry: Option<(u32, u8)>,
     opts: &CompileOpts,
+) -> Result<Program> {
+    let sink = std::env::var("PC_SINK").map_or(true, |v| v != "0");
+    let again = || {
+        if std::env::var_os("PC_SINK_LOG").is_some() {
+            eprintln!("[sink] {label}: the final check fails with the maps moved: compiled with the maps in place");
+        }
+        compile_block_with(label, bg, plan, cfg, plan_cfg, pcmm_calib, entry, opts, false)
+    };
+    match compile_block_with(label, bg, plan, cfg, plan_cfg, pcmm_calib, entry, opts, sink) {
+        Err(Error::Check { .. }) if sink => again(),
+        // keep_going: the errors ride on the program; the fewer
+        Ok(p) if sink && !p.check.errors.is_empty() => match again() {
+            Ok(q) if q.check.errors.len() < p.check.errors.len() => Ok(q),
+            _ => Ok(p),
+        },
+        r => r,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compile_block_with(
+    label: &str,
+    bg: &BlockGraph,
+    plan: &BlockPlan,
+    cfg: &Config,
+    plan_cfg: &PlanConfig,
+    pcmm_calib: &BTreeMap<String, f64>,
+    entry: Option<(u32, u8)>,
+    opts: &CompileOpts,
+    sink: bool,
 ) -> Result<Program> {
     let sh = runtime_shadow(cfg, plan_cfg, plan.file.rules.bootstrap_level)?;
     let mut env = RouteEnv::from_config(cfg)?;
@@ -523,7 +554,7 @@ pub fn compile_block(
     let live = |lw: &apply_plan::Lowered| -> Vec<VarId> { opts.live_out.get(label).map(|ns| ns.iter().filter_map(|n| lw.cur.get(n).copied()).collect()).unwrap_or_default() };
     // PC_SINK: linear maps on the fewest limbs their refreshes accept
     let mut moved = HashSet::new();
-    if std::env::var("PC_SINK").map_or(true, |v| v != "0") {
+    if sink {
         let s = sink::find(&lw, &sh, &live(&lw), sh.cfg.bts.stc_first_entry);
         if !s.drops.is_empty() {
             let lw2 = apply_plan::lower(&sh, &env, plan, &res, &seeds, &s.drops);

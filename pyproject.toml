@@ -33,8 +33,9 @@ hf = [
     "scipy>=1.17",
     "mpmath>=1.3",
 ]
-# what the example drivers import for their plaintext references, tokenizers and checkpoints (BERT, ViT, Llama)
-examples = ["torch>=2.5", "transformers>=4.57", "safetensors", "huggingface_hub", "pillow", "scipy>=1.17"]
+# what the example drivers import for their plaintext references, tokenizers and checkpoints (BERT, ViT, Llama,
+# SANA-Sprint)
+examples = ["torch>=2.5", "transformers>=4.57", "safetensors", "huggingface_hub", "pillow", "scipy>=1.17", "diffusers>=0.42"]
 dev = ["pytest>=8", "ruff>=0.6", "maturin>=1.7", "scipy>=1.17", "nbformat", "nbclient", "ipykernel"]
 
 [project.urls]
