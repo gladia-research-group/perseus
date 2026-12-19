@@ -24,7 +24,7 @@
 % Llama-3.1-8B decode on the degree-47 EvalMod windows (llama31_8b_decode_ctx512_w*, 2026-11-23, GPU 3 alone,
 % scripts/repro/llama_decode.sh PP=500, 2 rounds: medians 6.117 / 6.110 s, 12/12 top-1; its 16-token memory run
 % PC_PT_CACHE=0 peaks at 54497 MiB used, both rounds)
-\newcommand{\llamapf}{53.6}\newcommand{\llamadec}{6.11}\newcommand{\gptpf}{6.04}\newcommand{\gptdec}{1.55}
+\newcommand{\llamapf}{53.6}\newcommand{\llamadec}{5.42}\newcommand{\gptpf}{6.04}\newcommand{\gptdec}{1.41}
 \newcommand{\vitimg}{17.7}\newcommand{\bertin}{7.36}
 % ResNet-20 on CIFAR-10, the default plan resnet20_folded (scripts/repro/resnet20.sh, 2026-11-18, GPU 3 alone: 2 runs of
 % 64 test images, CUDA graphs, medians 0.320 and 0.322 s, 64/64 argmax agreement with the float64 model; peak used 35.5
@@ -32,7 +32,7 @@
 \newcommand{\resnetimg}{0.321}\newcommand{\resnetmem}{35.5}\newcommand{\resnettop}{92.5}
 % Gemma-2-2B on the decoder port (2026-11-19, GPU 4 alone, 2 rounds): prefill 29.70 / 29.71 s (lowest free 14.49 GiB),
 % decode 5.494 / 5.485 s per token at positions 500-511 (plans gemma2_2b_decode_ctx512_w*)
-\newcommand{\gemmapf}{29.7}\newcommand{\gemmadec}{5.49}\newcommand{\gemmapfmem}{80.5}\newcommand{\gemmadecmem}{63.5}
+\newcommand{\gemmapf}{29.7}\newcommand{\gemmadec}{5.23}\newcommand{\gemmapfmem}{80.5}\newcommand{\gemmadecmem}{57.1}
 % SANA-Sprint text to image (2026-11-19, the text encoder on the Gemma-2 decoder port, GPU 4 alone: forwards 2 and 3,
 % 266.59 and 266.58 s, after a 318 s first forward; lowest free 18.30 GiB)
 \newcommand{\sanaimg}{267}\newcommand{\sanamem}{76.7}
@@ -44,13 +44,13 @@
 % normalizer), the float64 greedy's beside it (2026-11-21 gate on these plans: 63/64 transcripts identical, the miss a
 % 0.035-logit near tie); memory per session: the encoder's lowest free 24.96 GiB (graphs), the decoder's 38.1 GiB
 % (PC_PT_CACHE=0 the same, 38.4 GiB on its first clip)
-\newcommand{\whisperenc}{19.2}\newcommand{\whisperdec}{1.39}\newcommand{\whisperencmem}{70.0}\newcommand{\whisperdecmem}{56.9}
+\newcommand{\whisperenc}{19.2}\newcommand{\whisperdec}{1.37}\newcommand{\whisperencmem}{70.0}\newcommand{\whisperdecmem}{56.9}
 \newcommand{\whisperwer}{4.87}\newcommand{\whisperfloatwer}{4.74}\newcommand{\whisperclips}{64}
 % peak GPU memory, GiB: total (94.97) minus the lowest free of the run (the prefills replay CUDA graphs, captured in
 % the first forward after setup); the decode rows at a short context (the repro scripts' 16 tokens), without the
 % optional position cache (PC_PT_CACHE=0), Llama's and Gemma's the GPU's peak used memory over the run (their runner reports no free
 % memory)
-\newcommand{\llamapfmem}{85.1}\newcommand{\llamadecmem}{53.2}\newcommand{\gptpfmem}{59.3}\newcommand{\gptdecmem}{63.3}
+\newcommand{\llamapfmem}{85.1}\newcommand{\llamadecmem}{49.7}\newcommand{\gptpfmem}{59.3}\newcommand{\gptdecmem}{60.8}
 \newcommand{\vitmem}{68.1}\newcommand{\bertmem}{57.9}
 % Two GPUs (PC_REMOTE_DEVICE; GPUs 4+5 alone, PCIe Gen5 on one switch, no NVLink): scripts/repro/* with and without
 % REMOTE=5, Gemma by PERSEUS_DECODER=gemma2_2b llama run_prefill, the Whisper encoder by whisper.run_encoder (4 clips,
@@ -69,6 +69,22 @@
 \newcommand{\tgwhisperone}{19.2}\newcommand{\tgwhispertwo}{13.6}\newcommand{\tgwhisperx}{1.41}
 \newcommand{\tgsanaone}{266}\newcommand{\tgsanatwo}{185}\newcommand{\tgsanax}{1.44}
 \newcommand{\tgresnetone}{0.322}\newcommand{\tgresnettwo}{0.323}\newcommand{\tgresnetx}{1.00}
+% The decodes retimed on the release's runtime (linear maps on the fewest limbs their refreshes accept, the V cache at its
+% reader's level, unchanged K/V states not written back, a pinned staging ring; 2026-12-19, Slurm job 6339, one GPU,
+% the one next to the job's CPUs, alone): scripts/repro/llama_decode.sh PP=500 TOKENS=508 (Gemma MODEL=gemma2_2b),
+% 2 rounds: Llama 5.410 / 5.427 s, Gemma 5.232 / 5.233 s (a third 5.231), 9/9 top-1 each; gpt2_decode_ctx.sh CTX=512
+% PP=500, 2 rounds: e2e medians 1.414 / 1.414 s, 12/12 top-1; Whisper decode 1.37 s/token (4 clips, transcripts
+% identical to the float greedy); 16-token memory runs PC_PT_CACHE=0, the GPU's peak used memory by nvidia-smi (every
+% 0.5 s): Llama 49.7, Gemma 57.1, GPT-2 60.8 GiB. The prefill rows retimed on the same runtime agree with the rows above
+% within 0.5% (Llama 52.31 / 52.32, Gemma 29.52 / 29.57, GPT-2 5.91 / 5.92, ViT 17.35 / 17.35, BERT 7.19 / 7.20,
+% ResNet 0.323 / 0.322, Whisper encoder 19.2) and stay as they are.
+% Two-GPU decode (PC_REMOTE_DEVICE, the release defaults: the steps placed by search, the K cache split over both GPUs),
+% same script and positions, the same job: the pair sat on two CPU sockets (SYS), where the decode runs as fast as on one
+% PCIe switch (the same 2-GPU Llama command: 4.206 s cross-socket, 4.207-4.273 s on one switch, 2026-12-18/19). Each
+% token class's placement searched by a first run and kept (PERSEUS_DATA/placements); medians of 9 tokens, 9/9 top-1:
+% Llama 4.318 s (1.25x over 5.4185), Gemma 4.418 s (1.18x over 5.2325).
+\newcommand{\tgllamadectwo}{4.32}\newcommand{\tgllamadecx}{1.25}
+\newcommand{\tggemmadectwo}{4.42}\newcommand{\tggemmadecx}{1.18}
 \newcommand{\oursrow}{\rowcolor{ours}}
 \newcommand{\oc}{\cellcolor{ours}}
 \newcommand{\yes}{\textcolor{yescol}{\ding{51}}}
@@ -90,9 +106,9 @@
 \textbf{Model} & \textbf{Task} & \textbf{Peak memory} & \textbf{1 GPU} & \textbf{2 GPUs} & \textbf{Speedup} \\
 \midrule
 Llama-3-8B & prefill, 128-token prompt & \llamapfmem\ GiB & \tgllamaone\ s & \textbf{\tgllamatwo\ s} & \tgllamax$\times$ \\
-Llama-3-8B & decode, one token (512-token context) & \llamadecmem\ GiB\nt{\dagger} & \llamadec\ s & -- & -- \\
+Llama-3-8B & decode, one token (512-token context) & \llamadecmem\ GiB\nt{\dagger} & \llamadec\ s & \textbf{\tgllamadectwo\ s} & \tgllamadecx$\times$ \\
 Gemma-2-2B & prefill, 128-token prompt & \gemmapfmem\ GiB & \tggemmaone\ s & \textbf{\tggemmatwo\ s} & \tggemmax$\times$ \\
-Gemma-2-2B & decode, one token (512-token context) & \gemmadecmem\ GiB\nt{\dagger} & \gemmadec\ s & -- & -- \\
+Gemma-2-2B & decode, one token (512-token context) & \gemmadecmem\ GiB\nt{\dagger} & \gemmadec\ s & \textbf{\tggemmadectwo\ s} & \tggemmadecx$\times$ \\
 GPT-2 small & prefill, 128-token prompt & \gptpfmem\ GiB & \tggptone\ s & \textbf{\tggpttwo\ s} & \tggptx$\times$ \\
 GPT-2 small & decode, one token (512-token context) & \gptdecmem\ GiB\nt{\dagger} & \gptdec\ s & -- & -- \\
 ViT-B/16 & one $224\times224$ image & \vitmem\ GiB & \tgvitone\ s & \textbf{\tgvittwo\ s} & \tgvitx$\times$ \\
@@ -103,8 +119,8 @@ Whisper base.en & decode, one token of the transcript & \whisperdecmem\ GiB & \w
 SANA-Sprint 0.6B & one $768\times768$ image from a text prompt & \sanamem\ GiB & \tgsanaone\ s & \textbf{\tgsanatwo\ s} & \tgsanax$\times$ \\
 \bottomrule
 \end{tabularx}
-\tcap{End to end on one and on two NVIDIA RTX PRO 6000 (96 GB, PCIe Gen5, no NVLink), 128-bit security. Decode runs on
-one GPU. Peak memory is for one GPU, $^\dagger$when decoding 16 tokens, the optional position cache off.
+\tcap{End to end on one and on two NVIDIA RTX PRO 6000 (96 GB, PCIe Gen5, no NVLink), 128-bit security. GPT-2 small
+and Whisper decode on one GPU. Peak memory is for one GPU, $^\dagger$when decoding 16 tokens, the optional position cache off.
 Llama-3-8B and Gemma-2-2B stream their weights from host memory one block at a time, while GPT-2 small keeps its weights
 on the GPU. SANA-Sprint runs two steps with its Gemma-2-2B text encoder, both encrypted.}
 \end{tbl}
