@@ -298,9 +298,10 @@ class PcmmLinear:
     t: int = 0                  # token lanes (0: the runtime's)
 
     @classmethod
-    def encode(cls, W, t, scale=1.0, bias=None, shift=0, name=None, wbits=None, ws=None):
+    def encode(cls, W, t, scale=1.0, bias=None, shift=0, name=None, wbits=None, ws=None, defer=True):
         """`ws`: the weight scale (a power of two; default: the largest that keeps W in the digits' reach), for a linear
-        split into parts that must share one scale and stamp (sana.fold's folded outputs)."""
+        split into parts that must share one scale and stamp (sana.fold's folded outputs). `defer=False`: the planes
+        now even inside deferred_planes (a caller that writes them out)."""
         sh = Shape(t)
         wbits = wbits or weight_bits()
         W = np.asarray(W, dtype=np.float64) * scale
@@ -325,7 +326,7 @@ class PcmmLinear:
         if bias is not None:
             bias = np.asarray(bias, dtype=np.float64) * scale
             bvec = [np.repeat(bias[m * sh.nch:(m + 1) * sh.nch], t) for m in range(n_out)]
-        if _DEFER is not None:               # deferred_planes: the planes on its workers, Wd set when it exits
+        if _DEFER is not None and defer:     # deferred_planes: the planes on its workers, Wd set when it exits
             lin = cls(n_in, n_out, None, ws, int(shift), bvec, name, int(t))
             _DEFER[1].append((lin, _DEFER[0].submit(planes)))
             return lin

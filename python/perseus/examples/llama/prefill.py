@@ -443,7 +443,8 @@ class LlamaPrefill(LlamaModel):
                 tg += "hv."
             f = self.w.dir / f"pcmm3.w{wb}.{tg}b{b}.{name}.npz"
             if not f.exists():
-                lin = PcmmLinear.encode(build(), t_enc, 1.0, name=name, wbits=wb)
+                # the planes now, also under deferred_planes (SANA's recording twin): they are written out here
+                lin = PcmmLinear.encode(build(), t_enc, 1.0, name=name, wbits=wb, defer=False)
                 tmp = self.w.dir / f".pcmm3.w{wb}.{tg}b{b}.{name}.{os.getpid()}.tmp.npz"
                 np.savez(tmp, Wd=lin.Wd, ws=lin.w_scale, n=np.array([lin.n_in, lin.n_out]))
                 os.replace(tmp, f)
