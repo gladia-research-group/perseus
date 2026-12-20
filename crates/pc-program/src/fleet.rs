@@ -335,10 +335,6 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Fleet<'r, '
     fn replica_join(&mut self, d: u8, here: &Stream<Compute>) -> Result<()> {
         self.rep(d)?.replica_join(d, here)
     }
-    fn replica_keep(&mut self, here: &Stream<Compute>) -> Result<()> {
-        self.first.replica_keep(here)?;
-        self.more.iter_mut().try_for_each(|r| r.replica_keep(here))
-    }
     fn replica_wait(&mut self, d: u8, ev: &Event) -> Result<()> {
         self.rep(d)?.replica_wait(d, ev)
     }
@@ -391,13 +387,6 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Fleet<'r, '
     }
     fn replica_copy_in(&mut self, d: u8, s: u32, src: &Ct<'a, W>) -> Result<()> {
         self.rep(d)?.replica_copy_in(d, s, src)
-    }
-    fn replica_regroup(&mut self, parts: &[crate::bind::Unit]) {
-        (1..self.devices() as u8).for_each(|d| {
-            if let Some(r) = self.rep(d).ok() {
-                r.replica_regroup(parts);
-            }
-        });
     }
     fn replica_slot(&self, d: u8, s: u32) -> Option<&Ct<'a, W>> {
         self.rep_ref(d)?.replica_slot(d, s)

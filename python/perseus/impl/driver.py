@@ -14,13 +14,14 @@ import collections
 import functools
 import json
 import os
-import re
 import resource
 import threading
 import time
 
 import numpy as np
 
+from . import kv_homes
+from .attention import pv_product_name
 from .layout import Dims
 from .ops import FheOps
 from .pt_classes import stage_levels, store_spare
@@ -631,30 +632,36 @@ def parse_plan_windows(spec):
     return out
 
 
-@functools.lru_cache(None)
-def v_state_levels(plan_dirs, n):
+def v_state_levels(plan_dirs, n, unit):
     """Per block, the level the V cache states are pushed and kept at under the plans `plan_dirs` (one dir, or a tuple:
     the plan window a state is pushed under and every later one, which read it too; 0: the refresh's own). One product
-    reads them, with the softmax's output: at its level they hold the limbs it reads and no more; over several plans
-    the richest level any of them reads (a block one of them does not plan so: 0) (KV_V_LEVEL=0: off)."""
-    out = [0] * n
+    reads them, with the softmax's output (attention.pv_product_name): at its level they hold the limbs it reads and no
+    more; over several plans the richest level any of them reads (a block one of them does not plan so: 0).
+    `unit`: primes per level (FheOps.unit). KV_V_LEVEL=0: off."""
     if os.environ.get("KV_V_LEVEL") == "0":
-        return out
+        return [0] * n
     dirs = (plan_dirs,) if isinstance(plan_dirs, (str, os.PathLike)) else tuple(plan_dirs)
+    return list(_v_state_levels(tuple(str(d) for d in dirs), n, unit))
+
+
+@functools.lru_cache(None)
+def _v_state_levels(dirs, n, unit):
+    out = [0] * n
     for b in range(n):
         lv = []
         for d in dirs:
-            path = os.path.join(str(d), f"block_{b}_placement.json")
+            path = os.path.join(d, f"block_{b}_placement.json")
             if not os.path.exists(path):
                 lv.append(0)
                 continue
             with open(path) as f:
                 s = json.load(f)["summary"]
-            name = f"sc_blk{b}_softmaxv_5"
-            # the product's level with its rescale pending is its operands'; a state waits for its own
-            lv.append(int(s["final_named_levels"][name]) - 2 if s["final_named_degs"].get(name) == 2 else 0)
+            name = pv_product_name(b)
+            # the product's level with its rescale pending is its operands' (one unit under the rescaled level); a
+            # state waits for its own rescale
+            lv.append(int(s["final_named_levels"][name]) - unit if s["final_named_degs"].get(name) == 2 else 0)
         out[b] = 0 if not lv or 0 in lv else min(lv)
-    return out
+    return tuple(out)
 
 
 def window_index(windows, pos):
@@ -1279,40 +1286,6 @@ class StreamedPlannedRun:
         """The K/V unit of cache key `key` read or written by stage b."""
         return b * self.U + self.unit[self._ukey(b, key)]
 
-    def _kv_home_units(self):
-        """PC_KV_HOMES: per K/V unit, the helper that keeps it between tokens (a complete K bucket `kb.<c>`:
-        attention.k_bucket_home, the device complex_qkt sums its scores on), 0 = this device; [] without."""
-        from perseus.impl.attention import k_bucket_home, kv_homes, kv_vhomes, v_bucket_home
-        homes = kv_homes()
-        if not homes:
-            return []
-        vh = kv_vhomes()       # PC_KV_VHOMES: the V pair buckets `vb.<p>` too (v_bucket_home)
-        rt = self.rec.model.rt
-        out = []
-        for b in range(self.n):
-            for key in self.kv_keys:
-                m = re.fullmatch(r"kb\.(\d+)", key)
-                mv = re.fullmatch(r"vb\.(\d+)", key) if vh else None
-                if m and b < self.rec.n_layers:
-                    out.append(k_bucket_home(rt, int(m.group(1)), homes))
-                elif mv and b < self.rec.n_layers:
-                    out.append(v_bucket_home(int(mv.group(1)), vh))
-                else:
-                    out.append(0)
-        return out
-
-    def _kv_pages(self, rows):
-        """The device page of each K/V unit: the stage that runs and the next one's, loading."""
-        return [u % (2 * self.U) for u in range(len(rows))]
-
-    def _units_per_stage(self, n_keys):
-        """K/V units a stage takes, of `n_keys` distinct cache key suffixes: one each."""
-        return n_keys
-
-    def _entry_meta(self, c, b, key, meta):
-        """(level, deg) state `key` enters stage b at: the twin's, when the state was read."""
-        return meta
-
     def prepare(self, rows):
         """Record every token, group them into program classes, compile each class. A token joins its class as it is
         recorded: its diff against the class's reference is taken then (and, `slim`, its op stream dropped)."""
@@ -1326,11 +1299,13 @@ class StreamedPlannedRun:
         # while recording, `_close_class`, reads them)
         fixed_keys = getattr(self.rec.model, "fixed_cache_keys", lambda b: ())
         self.fixed = {b: set(fixed_keys(b)) for b in range(self.n)}
+        unit = self.rec.model.rt.ops.unit
         for t in range(len(rows)):
             if t in self.records:
                 continue
             tt = time.time()
-            for kv, lv in zip(getattr(self.rec.model, "kv", ()), v_state_levels(self.v_plans(t + self.rec.first), self.n)):
+            levels = v_state_levels(self.v_plans(t + self.rec.first), self.n, unit)
+            for kv, lv in zip(getattr(self.rec.model, "kv", ()), levels):
                 if hasattr(kv, "v_level"):
                     kv.v_level = lv
             rec = self.records[t] = self._record_tapped(t, rows) if self.tap and self.tap[0] == t else \
@@ -1385,7 +1360,7 @@ class StreamedPlannedRun:
                 suffixes |= {self._ukey(b, k) for k in rec[b].kv_post if k not in self.fixed[b]}
                 suffixes |= {self._ukey(b, k) for k in rec[b].kv_pre.values() if k not in self.fixed[b]}
         self.kv_keys = sorted(suffixes, key=lambda k: (k.split(".")[0], int(k.split(".")[1]) if k.split(".")[-1].isdigit() else 0))
-        self.U = self._units_per_stage(len(self.kv_keys))
+        self.U = len(self.kv_keys)
         self.unit = {k: i for i, k in enumerate(self.kv_keys)}
         self.log(f"[planned] {len(rows)} tokens in {len(self.classes)} program classes: "
                  + " ".join(f"{[x + self.rec.first for x in c['members']]}" for c in self.classes))
@@ -1531,8 +1506,7 @@ class StreamedPlannedRun:
                 self.taps = self._pick_taps(r.nodes, set(live[lab]))
                 live[lab] += self.taps
             metas[lab] = c["ref_info"][b][1] if closed else \
-                {**{ins[i]: self._entry_meta(c, b, key, r.metas[ins[i]]) for i, key in kv_in},
-                 **{ins[i]: r.metas[ins[i]] for i in list(fixed_in[b].values()) + ([0] if b == 0 else [])}}
+                {ins[i]: r.metas[ins[i]] for i in [i for i, _ in kv_in] + list(fixed_in[b].values()) + ([0] if b == 0 else [])}
             io[b] = kv_in
             stage_in[b] = ins[0]
         # a variant enters at its own landing (block_0_feedback: the feedback's refresh), not block 0's encoding
@@ -1621,7 +1595,10 @@ class StreamedPlannedRun:
                     kv_rows[u] = max(kv_rows[u], limbs(lv))
         held = collections.Counter(kv_rows)
         self.log("[planned] K/V units (limbs x units) " + ", ".join(f"{r} x {held[r]}" for r in sorted(held)))
-        page_of = list(range(n * self.U)) if os.environ.get("PC_KV_DEVICE") == "1" else self._kv_pages(kv_rows)
+        # the device page of each K/V unit: the running stage's and the next one's, loading (PC_KV_DEVICE=1: a page of
+        # its own, the whole cache on the device)
+        units = range(n * self.U)
+        page_of = list(units) if os.environ.get("PC_KV_DEVICE") == "1" else [u % (2 * self.U) for u in units]
         pages = max(page_of, default=-1) + 1
         # plaintext slots: the most (value, level) pairs one token's class programs read (`_patch`'s keys). `_patch`
         # evicts the values a token no longer reads before it stages the new ones, so the store never holds more than
@@ -1668,15 +1645,18 @@ class StreamedPlannedRun:
         # weight frames: the Config's host.n_in_flight (default 2), raised until the last block and the next token's
         # first one sit in different frames
         streaming = sum(1 for p in self.classes[0]["progs"].values() if p.coeff_sums)
-        frames = self.frames or self._frames(streaming, int(os.environ.get("PC_FRAMES") or self.cfg["host.n_in_flight"] or 2))
-        kv_home = self._kv_home_units()
+        frames = self.frames or self._frames(streaming, int(self.cfg["host.n_in_flight"] or 2))
+        # PC_KV_HOMES: per K/V unit, the device that keeps it between tokens (kv_homes.state_home; [] = all on this one)
+        homes = kv_homes.devices()
+        kv_home = [kv_homes.state_home(k, homes) for k in self.kv_keys] * n if homes else []
         if kv_home:
             held = collections.Counter(h for h in kv_home if h)
-            self.log(f"[planned] K/V units kept on helpers (PC_KV_HOMES): " + ", ".join(f"device {d} {held[d]}" for d in sorted(held)))
+            self.log("[planned] K/V units kept on helpers (PC_KV_HOMES): "
+                     + ", ".join(f"device {d} {held[d]}" for d in sorted(held)))
         self.sess = _pc.Session(self.cfg, self.keys, size=self.size, pool=self.pool, pt_slots=n_slots + self.extra_pt_slots, programs=progs,
                                 regs=regs, pt_rows=limbs(pt_level), pt_levels=pt_levels, dyn_rot=self.dyn_rot, stc_cache=self.stc_cache,
                                 streams=self.streams, stream_frames=frames, kv=(kv_rows, page_of),
-                                check_meta=self.check_meta, **({"kv_home": kv_home} if kv_home else {}))
+                                check_meta=self.check_meta, kv_home=kv_home)
         self.store = self.sess.pt_store
         for c in self.classes:
             for b, p in c["progs"].items():
@@ -1694,7 +1674,7 @@ class StreamedPlannedRun:
         self.weights_s = time.time() - tw
         # the K/V states token 0 reads: the BOS prefix (each state encrypted at the twin's entry metadata of the first
         # token) or a hand-off's device states
-        rec0, kp, made = self.records[0], 0, set()
+        rec0, kp = self.records[0], 0
         ti = time.time()
         for b in range(n):
             r = rec0[b]
@@ -1705,8 +1685,6 @@ class StreamedPlannedRun:
                 if o is None or id(o) not in r.kv_pre or r.kv_pre[id(o)] in self.fixed.get(b, ()):
                     continue
                 key = self._ukey(b, r.kv_pre[id(o)])
-                if self._uid(b, key) in made:          # an earlier stage of token 0 writes it, or read it too
-                    continue
                 if given is None and vecs is None:
                     raise RuntimeError(f"block {b}: token 0 reads the cache state {key}, and the caches start empty")
                 lvl, deg = r.metas[x]
@@ -1718,8 +1696,6 @@ class StreamedPlannedRun:
                         raise RuntimeError(f"block {b} {key}: the handed state is at ({ct.level}, {ct.deg}), the twin read it at ({lvl}, {deg})")
                 self.sess.kv_put(self._uid(b, key), ct)
                 kp += 1
-                made.add(self._uid(b, key))            # a state two stages read is put once
-            made |= {self._uid(b, k) for k in r.kv_post if k not in self.fixed.get(b, ())}
             del given
         self.fhe.device_sync()
         self.kv_init_s = time.time() - ti
@@ -1732,15 +1708,6 @@ class StreamedPlannedRun:
             self.fhe.device_sync()
             self.log(f"[planned] position cache: {n_pre} plaintexts of {len(self.records)} positions staged in "
                      f"{time.time() - tp:.1f} s")
-            if os.environ.get("PC_PLACE_MAIN") == "1":
-                # the class most positions take placed first: where a layer's kept weights live is its choice
-                for c in sorted(self.classes, key=lambda c: -len(c["members"]))[:1]:
-                    for b in sorted(c["progs"], key=_block_order):
-                        c["progs"][b].place()
-            if os.environ.get("PC_PLACE_LOG"):       # diagnostic, with PC_REPLICA_LOG: every block placed now
-                for c in self.classes:
-                    for b in sorted(c["progs"], key=_block_order):
-                        c["progs"][b].place()
         self.setup_s = time.time() - t0 + getattr(self, "prepare_s", 0.0)
         st = self.sess.stream_stats()
         self.log(f"[planned] {len(progs)} programs in {len(self.classes)} classes, {regs} registers, K/V {n} x {self.U} "

@@ -8,7 +8,7 @@ from __future__ import annotations
 from perseus.impl.activation import gelu
 from perseus.impl.attention import mha, mha_gqa
 from perseus.impl.linear import linear, linear_multi
-from perseus.impl.norm import rms_norm, rms_norm_late
+from perseus.impl.norm import rms_norm
 from perseus.impl.poly import eval_chebyshev, eval_chebyshev_masked
 
 from .weights import mlp_mask
@@ -63,14 +63,6 @@ def softcap_map(sc):
     return f
 
 
-def _late_scale(ops, g, u, inv):
-    """RMS_LATE: the projections of the unnormalised residual refreshed (hints that always fire: the plan sizes them; the
-    compile pairs the two real refreshes on one device), then times the inverse root."""
-    ops.bootstrap_hint(g, 0)
-    ops.bootstrap_hint(u, 0)
-    return ops.mult(g, inv), ops.mult(u, inv)
-
-
 def llama_block(rt, x, w, kv, cfgs, pos: int, rope, last: bool = False, gqa=None, post=None, softcap=None,
                 act_step: str = "silu", k0=None):
     """``w``: weights.BlockWeights; ``cfgs``: (ln_1, ln_2, softmax, act) configs; ``pos``: the
@@ -82,33 +74,23 @@ def llama_block(rt, x, w, kv, cfgs, pos: int, rope, last: bool = False, gqa=None
     ln1, ln2, sm, act = cfgs
     smap = None if softcap is None or sm.cap_fold else softcap_map(softcap)     # cap_fold: in the exp's series
     skip = x
-    inv1 = None
     with rt.step("ln_1"):
-        if getattr(ops, "rms_late1", False):     # RMS_LATE_LN1: the inverse root joins after the push's refresh
-            if gqa is not None or post is not None:
-                raise ValueError("RMS_LATE_LN1: the plain MHA block only (no LLAMA_GQA, no post norms)")
-            x, inv1 = rms_norm_late(rt, x, ln1, pos)
-        else:
-            x = rms_norm(rt, x, ln1, pos)
+        x = rms_norm(rt, x, ln1, pos)
     _tap(rt, "ln_1", x)
     if gqa is not None:        # (sub-runtime, G): LLAMA_GQA
         x = mha_gqa(rt, gqa[0], gqa[1], x, w, kv, sm, rope=rope, pos=pos, pre_linear=_bottom(rt, "qkv"),
                     pre_out=_bottom(rt, "out_proj"), score_map=smap)
     else:
         x = mha(rt, x, w, kv, sm, rope=rope, pos=pos, pre_linear=_bottom(rt, "qkv"), pre_out=_bottom(rt, "out_proj"),
-                score_map=smap, k0=k0, inv=inv1)
+                score_map=smap, k0=k0)
     if post is not None:
         with rt.step("ln_1p"):
             x = rms_norm(rt, x, post[0], pos, gamma=w.post1, tag=f"{w.tag}post1")
     x = ops.add(x, skip)
     _tap(rt, "attn_res", x)
     skip = x
-    late = getattr(ops, "rms_late", False)
     with rt.step("ln_2"):
-        if late:        # RMS_LATE: the inverse root joins after the projections
-            x, inv = rms_norm_late(rt, x, ln2, pos)
-        else:
-            x = rms_norm(rt, x, ln2, pos)
+        x = rms_norm(rt, x, ln2, pos)
     with rt.step("gate_up"):
         # QKV_LANES: as the GPT-2 block's up projection
         ops.bootstrap_hint(x, ops.headroom(-1 if ops.qkv_lanes else 1), True)
@@ -119,8 +101,6 @@ def llama_block(rt, x, w, kv, cfgs, pos: int, rope, last: bool = False, gqa=None
             gu = [linear_multi(rt, x, [prt.gate, prt.up]) for prt in w.mlp]
         else:
             gu = [linear_multi(rt, x, [w.gate, w.up])]
-        if late:
-            gu = [_late_scale(ops, g, u, inv) for g, u in gu]
     with rt.step(act_step):
         # the THOR composite x (p2(p1(x / xmax)) + 1/2) of activation.gelu with the activation's
         # coefficients; the gate carries 1/xmax (GELU_FOLD), the mask zeroes the padded lanes (a slice's: its own)

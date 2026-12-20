@@ -68,7 +68,7 @@ fn host_buffer(py: Python<'_>, obj: &Bound<'_, PyAny>) -> PyResult<(PyBuffer<f64
 /// workers; off: one buffer, filled on this thread behind the previous plaintext's encode.
 fn stage_ring() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| !std::env::var("PC_STAGE_RING").is_ok_and(|v| matches!(v.trim(), "0" | "off")))
+    *V.get_or_init(|| pc_program::switch::default_on("PC_STAGE_RING"))
 }
 
 #[pyclass(name = "PtStore", module = "perseus._pc", unsendable)]

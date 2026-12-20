@@ -58,14 +58,13 @@ RUN_ENV: dict[str, dict[str, str]] = {
 
 _SCHED2 = {"PC_SCHED2": "1", "PC_SCHED2_FIN": "async"}
 _PART = {"PC_SCHED2_PART": "1", "PC_SCHED2_PART_ALL": "1"}
-# a token's steps placed by search over the GPUs; the weights kept where they are read (as many as fit), the K/V cache on
-# the first GPU, the position's plaintexts copied over without a stop, 2 GB of slots so that none is written again at once;
-# on two GPUs the K buckets dealt over both (PC_KV_HOMES), each GPU summing its own q.K^T scores
+# a token's steps placed by search over the GPUs; the weights kept where they are read (as many as fit), the K/V cache
+# on the first GPU, the position's plaintexts copied over without a stop, 2 GB of slots so that none is written again
+# at once; the K buckets dealt over both GPUs (PC_KV_HOMES), each summing its own q.K^T scores
 _DECODE2 = {"PC_REPLICA_SEARCH": "1", "PC_STREAM_HELD": "auto", "PC_KV_DEVICE": "1", "PC_PT_MIRROR_ASYNC": "1",
-            "PC_ALLOC_SPARE": "2"}
-_DECODE_HOMES2 = {"PC_KV_HOMES": "0,1"}
-# model -> switches of a two-GPU run (PC_REMOTE_DEVICE set) unless the environment sets them: the two-device compile
-# schedule where it beats the replica lane alone
+            "PC_ALLOC_SPARE": "2", "PC_KV_HOMES": "0,1"}
+# model -> switches of a run with helper GPUs (PC_REMOTE_DEVICE set) unless the environment sets them: the two-device
+# compile schedule where it beats the replica lane alone
 TWO_GPU_ENV: dict[str, dict[str, str]] = {
     "gpt2_prefill": {**_SCHED2, **_PART},
     "vit": {**_SCHED2, **_PART},
@@ -74,13 +73,19 @@ TWO_GPU_ENV: dict[str, dict[str, str]] = {
     "llama_decode": dict(_DECODE2),
     "gemma2_decode": dict(_DECODE2),
 }
+# TWO_GPU_ENV's switches only a run with exactly one helper GPU takes (PC_REMOTE_DEVICE one device): PC_KV_HOMES=0,1
+# names this GPU and that helper, and the K split was timed on two GPUs only; with more helpers it would leave the
+# others out of the split
+ONE_HELPER_ONLY = ("PC_KV_HOMES",)
 
 
 def apply_env(model: str) -> None:
-    """Set `model`'s default switches (RUN_ENV, and TWO_GPU_ENV on two GPUs) that the environment leaves unset; call
-    before the runtime starts (the switches are read once)."""
+    """Set `model`'s default switches (RUN_ENV, and TWO_GPU_ENV with helper GPUs) that the environment leaves unset;
+    call before the runtime starts (the switches are read once)."""
     remote = os.environ.get("PC_REMOTE_DEVICE", "").strip()
-    two = remote not in ("", "0")
-    homes = _DECODE_HOMES2 if two and "," not in remote and model in ("llama_decode", "gemma2_decode") else {}
-    for k, v in {**RUN_ENV.get(model, {}), **(TWO_GPU_ENV.get(model, {}) if two else {}), **homes}.items():
+    env = dict(RUN_ENV.get(model, {}))
+    if remote not in ("", "0"):
+        one = len(remote.split(",")) == 1
+        env.update({k: v for k, v in TWO_GPU_ENV.get(model, {}).items() if one or k not in ONE_HELPER_ONLY})
+    for k, v in env.items():
         os.environ.setdefault(k, v)

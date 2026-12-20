@@ -89,7 +89,7 @@ impl<'a> Lower<'a> {
         let in_meta = self.meta(input);
         let p = &self.plan.file;
         let mut route = self.env.route_tagged(site_var, self.plan, self.tags.get(name));
-        if route.slots > 0 && captured.is_none() && !self.tags.get(name).is_some_and(|t| t.known()) {
+        if route.slots > 0 && captured.is_none() && !self.tags.get(name).is_some_and(|t| t.known()) && std::env::var_os("PC_SHRINK_LOG").is_some() {
             eprintln!("[compile] {name}: refreshed on {} slots by the plan, its period unknown (a longer one is averaged away)", route.slots);
         }
         if captured.is_none() {

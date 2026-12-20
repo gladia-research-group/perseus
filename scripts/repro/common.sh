@@ -1,6 +1,7 @@
 # Shared setup of the result runs: the data paths from the repo root, the GPU (GPU=<index>, the device the run may
-# use), optional further GPUs for the prefills (REMOTE=<index>[,<index>...], the multi-GPU split, PC_REMOTE_DEVICE), and an optional
-# NUMA binding (NODE=host node, MEMS=its memory nodes) so the host side runs next to the GPU.
+# use), optional helper GPUs (REMOTE=<index>[,<index>...]: the multi-GPU split of the prefills and the decodes, numbered
+# 1, 2, ... in PC_REMOTE_DEVICE), and an optional NUMA binding (NODE=host node, MEMS=its memory nodes) so the host side
+# runs next to the GPU.
 set -eo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 export PYTHONUNBUFFERED=1

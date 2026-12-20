@@ -650,19 +650,17 @@ def goldschmidt_recip(ops, D, alpha: float, beta: float, iters: int, scale: floa
     `num` (SM_CHEB_GS on a complex payload only): a real numerator N the reciprocal multiplies, folded into the seed
     product, P = -i (G (i D + mu N)): the recursion's imaginary part carries N R, so the result is N / D with no final
     product (one level and one product less) and the running state is the one ciphertext P throughout (a refresh
-    anywhere inside the recursion refreshes all of it). A callable `num(ct, mu)` adds mu times a plaintext numerator to ct
-    instead (a mask: the result is mask / D, one product with a value made beside the recursion finishes the division)."""
+    anywhere inside the recursion refreshes all of it)."""
     a, b = alpha * scale, beta * scale * scale        # scale F_init(scale D) = a - b D
     if cheb is not None:
         kap, mu = cheb
         if ops.complex_payload:
             G = ops.add(ops.mult(D, 0.5 * b), -0.5 * a) if Dh is None else ops.add(Dh, -0.5 * a)
-            if callable(num):
-                X = num(ops.mult_i(D), mu)
+            if num is None:
+                m = mu
             else:
-                m = mu if num is None else (num if mu == 1.0 else ops.mult(num, mu))
-                X = ops.add(ops.mult_i(D), m)
-            P = ops.negate(ops.mult_i(ops.mult(G, X)))   # -kappa_0 D F / 2 + i mu kappa_0 F / 2 (x N)
+                m = num if mu == 1.0 else ops.mult(num, mu)
+            P = ops.negate(ops.mult_i(ops.mult(G, ops.add(ops.mult_i(D), m))))   # -kappa_0 D F / 2 + i mu kappa_0 F / 2 (x N)
             for j in range(iters - 1):
                 P = ops.mult(P, ops.add(ops.add(P, ops.conjugate(P)), 2.0 * kap[j]))
             return ops.mult_i(ops.sub(ops.conjugate(P), P))

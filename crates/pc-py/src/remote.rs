@@ -332,24 +332,11 @@ impl RemoteDev {
         let Some(ReplicaDev { bounds, stream: Some(ReplicaStream { ring: Some(ring), frame, .. }), ex, .. }) = self.replica.as_mut() else { return Ok(()) };
         let Some(b) = bounds.get_mut(idx) else { return Ok(()) };
         self.device.make_current().map_err(|x| gerr(x.into()))?;
-        let mut go = || -> Result<(), pc_program::Error> {
-            let tag = order[pos];
-            let f = pos % ring.cfg.frames;
-            if !ring.ready(f, tag, need(tag)) {
-                ring.stage(ex, f, tag, &layouts[tag], host, need(tag))?;
-                ring.stats.cold += 1;
-            }
+        let r = ring.stage_run(ex, pos, order, layouts, host, need).map(|(f, base)| {
             *frame = f;
-            b.stream_base = ring.adopt(ex, f, tag)?;
-            for np in ring.ahead(pos, order.len()) {
-                let (ntag, nf) = (order[np], np % ring.cfg.frames);
-                if !ring.ready(nf, ntag, need(ntag)) {
-                    ring.stage(ex, nf, ntag, &layouts[ntag], host, need(ntag))?;
-                }
-            }
-            Ok(())
-        };
-        let r = go().map_err(err);
+            b.stream_base = base;
+        });
+        let r = r.map_err(err);
         here.make_current().map_err(|x| gerr(x.into()))?;
         r
     }
@@ -484,11 +471,23 @@ impl Drop for RemoteDev {
     }
 }
 
-/// `PC_REMOTE_DEVICE`: the visible ordinals of the helper devices, comma separated (empty: none).
+/// `PC_REMOTE_DEVICE`: the visible ordinals of the helper devices, comma separated (empty: none). Read once.
 pub(crate) fn helpers() -> PyResult<Vec<i32>> {
-    match std::env::var("PC_REMOTE_DEVICE").ok().filter(|v| !v.trim().is_empty()) {
+    static V: std::sync::OnceLock<Result<Vec<i32>, String>> = std::sync::OnceLock::new();
+    V.get_or_init(|| match std::env::var("PC_REMOTE_DEVICE").ok().filter(|v| !v.trim().is_empty()) {
         None => Ok(vec![]),
-        Some(v) => v.split(',').map(|x| x.trim().parse().map_err(|_| PyValueError::new_err(format!("PC_REMOTE_DEVICE={v}: visible device ordinals (e.g. 1, or 1,2,3)")))).collect(),
+        Some(v) => v.split(',').map(|x| x.trim().parse().map_err(|_| format!("PC_REMOTE_DEVICE={v}: visible device ordinals (e.g. 1, or 1,2,3)"))).collect(),
+    })
+    .clone()
+    .map_err(PyValueError::new_err)
+}
+
+/// Helper device `d` of a run (1 = `remote`, the first; d >= 2 = `helpers[d - 2]`).
+pub(crate) fn helper<'h>(remote: &'h mut Option<RemoteDev>, helpers: &'h mut [RemoteDev], d: usize) -> Option<&'h mut RemoteDev> {
+    match d {
+        0 => None,
+        1 => remote.as_mut(),
+        _ => helpers.get_mut(d - 2),
     }
 }
 
@@ -499,7 +498,7 @@ pub(crate) fn requested() -> PyResult<Option<i32>> {
 
 /// PC_REPLICA_SPRU=1: the one-slot refresh (SPRU) on the helpers too, with a copy of its key material.
 pub(crate) fn spru_on() -> bool {
-    std::env::var("PC_REPLICA_SPRU").is_ok_and(|v| v.trim() == "1")
+    pc_program::switch::on("PC_REPLICA_SPRU", false)
 }
 
 /// The devices of a run: the session's and its helpers.
@@ -537,7 +536,7 @@ impl RemoteDev {
         // PC_REMOTE_SAME=1 (diagnostic): the "remote" device is this one, with its own arena, keys, routes and streams
         // (the two-device program checked on one GPU; its times mean nothing)
         let same = ordinal == here.ordinal();
-        if same && !std::env::var("PC_REMOTE_SAME").is_ok_and(|v| v.trim() == "1") {
+        if same && !pc_program::switch::on("PC_REMOTE_SAME", false) {
             return Err(PyValueError::new_err(format!("PC_REMOTE_DEVICE={ordinal}: the session's own device")));
         }
         let back = Back(Device::open_ordinal(here.ordinal()).map_err(ce)?);

@@ -12,7 +12,6 @@ pub mod apply_plan;
 pub mod batch;
 pub mod check;
 pub mod msum;
-pub mod press;
 pub mod resolve;
 pub mod rotacc;
 pub mod rotcancel;
@@ -22,7 +21,6 @@ pub mod sink;
 pub mod stream;
 pub mod tree;
 pub mod two;
-pub mod weave;
 
 use crate::error::{Error, Result};
 use crate::graph::BlockGraph;
@@ -507,7 +505,7 @@ pub fn compile_block(
     entry: Option<(u32, u8)>,
     opts: &CompileOpts,
 ) -> Result<Program> {
-    let sink = std::env::var("PC_SINK").map_or(true, |v| v != "0");
+    let sink = crate::switch::default_on("PC_SINK");
     let again = || {
         if std::env::var_os("PC_SINK_LOG").is_some() {
             eprintln!("[sink] {label}: the final check fails with the maps moved: compiled with the maps in place");
@@ -691,12 +689,7 @@ fn compile_block_with(
     if cfg.exec.mult_sum.unwrap_or(false) {
         msum::fuse(&mut p);
     }
-    let turns = if press::kbatch_rot() { press::rot_sums(&mut p) } else { 0 };
     batch::batch(&mut p, k_max, opts.schedule, opts.batch_cf_free, pair);
-    let sunk = if press::sink_pt() { press::sink(&mut p) } else { 0 };
-    if turns + sunk > 0 && std::env::var_os("PC_REPLICA_LOG").is_some() {
-        eprintln!("[press] {label}: {turns} rotations added onto their input as sums, {sunk} products and copies next to their sum");
-    }
     let word_bytes = 4u64;
     // PC_SCHED2: the ops reordered by a two-device list schedule, each op's device as a hint for the replica lane
     if two::on() {
@@ -722,12 +715,6 @@ fn compile_block_with(
         if std::env::var_os("PC_REPLICA_LOG").is_some() {
             eprintln!("[sched2] {label}: {} ops in {} atoms, {} ops on the remote device; static {:.1} ms -> {:.1} ms; live {:.2} -> {:.2} GB", r.ops, r.atoms, r.moved, r.one_ms, r.two_ms, r.live0_gb, r.live_gb);
             eprintln!("[sched2] {label}: regions: spans {:.1} ms, sum max(cp, w/2) {:.1}, sum w/2 {:.1}; {} chain-bound regions spanning {:.1} ms; idle copy {:.1} dep {:.1} join {:.1} ms, copies {:.1} ms (from inputs {:.1}, light {:.1}, heavy {:.1}, finishes {:.1})", r.spans, r.bound, r.half, r.chain_regions, r.chain_spans, r.idle[0], r.idle[1], r.idle[2], r.copies_ms, r.copies_by[0], r.copies_by[1], r.copies_by[2], r.copies_by[3]);
-        }
-    }
-    if weave::on() {
-        let k = weave::interleave(&mut p);
-        if k > 1 && std::env::var_os("PC_REPLICA_LOG").is_some() {
-            eprintln!("[interleave] {label}: {k} computations issued side by side");
         }
     }
     alloc::alloc(&mut p, sh.cfg.chain.n_q, env.ring_dim as u64 * word_bytes);
@@ -772,11 +759,6 @@ pub fn user_region_sites(chain: &ChainShape, sites: &[BtsSite]) -> Vec<String> {
         }
     }
     out
-}
-
-/// Whether the steps are reordered by their place in an ideal schedule (PC_INTERLEAVE=list:<n>).
-pub fn reorders() -> bool {
-    weave::lanes() > 0
 }
 
 /// Every block (and variant) of a plan dir, entries chained from the previous block's compiled exit.

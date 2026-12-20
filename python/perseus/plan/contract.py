@@ -52,8 +52,6 @@ LOAD_BEARING_ENV = (
     "SM_CHEB_GS",
     # mha_gqa decode: a different op sequence
     "LLAMA_GQA",
-    # ln_1's inverse root after the push's refresh (examples.llama.block): a different op sequence
-    "RMS_LATE_LN1",
 )
 
 

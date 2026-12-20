@@ -167,11 +167,12 @@ pub fn nf_key(nf: f64) -> i64 {
     (nf.log2() * 1e6).round() as i64
 }
 
-/// PC_STC_NF_EXACT=1 (diagnostic, the default of a PC_REPLICA_CHECK run, which compares two devices word for word): the cached last stage's key holds
-/// the exact input scale, so its plaintexts do not depend on which refresh of a key (`nf_key`) came first on a device.
+/// In a run that compares the devices word for word (PC_REPLICA_CHECK = `1` / `self` / `steps` / `units` / `graph`, the
+/// values pc-program's replay checks on), the cached last stage's key holds the exact input scale, so its plaintexts do
+/// not depend on which refresh of a key (`nf_key`) came first on a device.
 fn cache_nf(nf: f64) -> i64 {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *V.get_or_init(|| std::env::var("PC_STC_NF_EXACT").map_or_else(|_| std::env::var_os("PC_REPLICA_CHECK").is_some(), |v| v.trim() == "1")) {
+    static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *EXACT.get_or_init(|| std::env::var("PC_REPLICA_CHECK").is_ok_and(|v| matches!(v.as_str(), "1" | "self" | "steps" | "units" | "graph"))) {
         nf.to_bits() as i64
     } else {
         nf_key(nf)

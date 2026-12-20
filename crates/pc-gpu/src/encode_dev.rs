@@ -333,9 +333,6 @@ pub struct CoeffRowsDevice<'a, W: DevWord> {
 pub struct HostRows {
     pub tag: usize,
     pub linears: Vec<(u32, u32, *const PinnedBuf<f32>)>,
-    /// PC_STREAM_HELD=block: per linear the first of the devices its rows are kept on and how many they are (None: every
-    /// device that reads them); else empty
-    pub homes: Vec<Option<(u8, u8)>>,
 }
 
 impl HostRows {
@@ -346,10 +343,6 @@ impl HostRows {
     /// Row `r` whatever block reads it: its linear's floats and its place there.
     pub fn key(&self, r: u32) -> Option<(usize, u32)> {
         self.of(r).map(|i| (self.linears[i].2 as usize, r - self.linears[i].0))
-    }
-    /// The devices row `r` is kept on one of (PC_STREAM_HELD=block): the first and how many.
-    pub fn home(&self, r: u32) -> Option<(u8, u8)> {
-        self.homes.get(self.of(r)?).copied().flatten()
     }
 }
 

@@ -144,35 +144,6 @@ def linear(rt, x, w: EncodedLinear):
     return apply_linear_outputpack(rt, x_rot, w) if w.outputpack else apply_linear(rt, x_rot, w)
 
 
-def linear_sum(rt, xs, ws):
-    """sum_m linear(xs[m], ws[m]) for weights of one shape without biases: every input has its own baby steps, the giant
-    steps, the cascade and the output ladder run once on the sums (one pair: linear's op stream)."""
-    ops, w0 = rt.ops, ws[0]
-    if any((w.d_in, w.d_out, w.outputpack) != (w0.d_in, w0.d_out, False) or w.bias is not None for w in ws):
-        raise ValueError("linear_sum: weights of one shape, no bias, no output packing")
-    p = cm_params(rt.dims.N, w0.d_in, w0.d_out)
-    rots = [prepare_linear_input(rt, x, w0.d_in, w0.d_out) for x in xs]
-    giant_rot = p.bstep_c * p.t * p.t
-    cy = []
-    for k in range(p.r_o):
-        acc = None
-        for g in range(p.gstep_c):
-            idx = [(g * p.bstep_c + b) * p.r_o + k for b in range(p.bstep_c)]
-            tmp = _baby_sum(ops, rots[0], w0, idx)
-            for x_rot, w in zip(rots[1:], ws[1:]):
-                ops.inplace_add(tmp, _baby_sum(ops, x_rot, w, idx))
-            if g > 0:
-                tmp = ops.rotate(tmp, g * giant_rot)
-            if acc is None:
-                acc = tmp
-            else:
-                ops.inplace_add(acc, tmp)
-        cy.append(acc)
-    for k in range(p.r_o - 1, 0, -1):
-        ops.inplace_add(cy[k - 1], ops.rotate(cy[k], p.t * p.tp))
-    return ops.rotate_and_sum(cy[0], 1, p.tp_out) if p.tp_out > 1 else cy[0]
-
-
 def linear_multi(rt, x, ws):
     """linear.cu: one prepared input, one output per weight (K, V, Q share it)."""
     prep = prepare_linear_input(rt, x, ws[0].d_in, ws[0].d_out)

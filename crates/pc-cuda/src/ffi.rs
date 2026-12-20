@@ -18,8 +18,6 @@ pub const EVENT_DISABLE_TIMING: u32 = 2;
 pub const CAPTURE_MODE_GLOBAL: i32 = 0;
 /// cudaErrorPeerAccessAlreadyEnabled (not sticky, but left in the last-error slot the launchers read).
 pub const ERR_PEER_ACCESS_ALREADY_ENABLED: i32 = 704;
-/// cudaErrorNotReady (cudaEventQuery on work still running; not sticky, but left in the last-error slot).
-pub const ERR_NOT_READY: i32 = 600;
 
 extern "C" {
     pub fn cudaSetDevice(dev: i32) -> cudaError_t;
@@ -43,7 +41,6 @@ extern "C" {
     pub fn cudaEventRecord(e: cudaEvent_t, s: cudaStream_t) -> cudaError_t;
     pub fn cudaEventRecordWithFlags(e: cudaEvent_t, s: cudaStream_t, flags: u32) -> cudaError_t;
     pub fn cudaEventSynchronize(e: cudaEvent_t) -> cudaError_t;
-    pub fn cudaEventQuery(e: cudaEvent_t) -> cudaError_t;
     pub fn cudaEventElapsedTime(ms: *mut f32, a: cudaEvent_t, b: cudaEvent_t) -> cudaError_t;
     pub fn cudaDeviceSynchronize() -> cudaError_t;
     pub fn cudaGetLastError() -> cudaError_t;

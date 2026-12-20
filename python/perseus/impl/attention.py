@@ -17,7 +17,7 @@ from .layout import (active_mask, complex_vlane_mask, hrs_pos0, pair_offsets, pa
                      qkt_complex_odd_mask, qkt_group_mask, real_head_half_mask, real_head_tok0_mask, score_mask,
                      stride_mask, vlane_mask, vpair_mask_complex)
 from .linear import linear, linear_multi
-from . import smcheb
+from . import kv_homes, smcheb
 from .poly import (cheb_mask_scales, cheb_mask_scales_terms, eval_chebyshev, eval_chebyshev_masked, goldschmidt_inv_ndf,
                    goldschmidt_recip, im_cleanse, rotsum, rotsum_neg)
 
@@ -448,14 +448,6 @@ class Rope:
         return np.repeat(c, d.tH), np.repeat(sn, d.tH)
 
 
-class EncRope:
-    """RoPE at an encrypted position: the ciphertexts `c` and `s` hold cos and sin' (Rope.slot_vecs) on the selection
-    mask's slots and take its place, so the two products are ciphertext products at the masks' level."""
-
-    def __init__(self, c, s):
-        self.c, self.s = c, s
-
-
 def _rope_items(rt, rope, pos, site, base_build):
     d = rt.dims
     def build(k):
@@ -468,11 +460,6 @@ def rope_mask(rt, x, site, base_build, rope=None, pos=None):
     given: x (base cos) + rotate(x, N/2) (base sin')."""
     if rope is None:
         return rt.mult_mask(x, site, base_build)
-    if isinstance(rope, EncRope):
-        if site not in ("tok0", "kpush.tok0"):
-            raise ValueError(f"RoPE at an encrypted position: no mask of {site} (KV_LANES + QKV_LANES)")
-        a = rt.ops.mult(x, rope.c)
-        return rt.ops.add(a, rt.ops.mult(rt.ops.rotate(x, rt.dims.N // 2), rope.s))
     (kc, bc), (ks, bs) = _rope_items(rt, rope, pos, site, base_build)
     a = rt.mult_mask(x, kc, bc)
     b = rt.mult_mask(rt.ops.rotate(x, rt.dims.N // 2), ks, bs)
@@ -554,7 +541,7 @@ class ComplexKVCache:
     def cts(self, prefix: str):
         cts, keys = [], []
         for i, g in enumerate(self.k_buckets):
-            cts.append(g); keys.append(f"{prefix}kb.{i}")
+            cts.append(g); keys.append(f"{prefix}{kv_homes.K_BUCKET}{i}")
         for i, g in enumerate(self.k_pend):
             cts.append(g); keys.append(f"{prefix}kp.{i}")
         for i, v in enumerate(self.v_buckets):
@@ -588,16 +575,14 @@ def _kv_bts_scope():
     return _pyb.stc_first(False)
 
 
-def cache_kv_push_packed_complex(rt, kv: ComplexKVCache, P_in, q=None, rope=None, pos=None, inv=None):
+def cache_kv_push_packed_complex(rt, kv: ComplexKVCache, P_in, q=None, rope=None, pos=None):
     """cache_kv_push_packed_complex: the fused K + iV linear output refreshed by ONE
     bootstrap, split by conjugation (2K on the real axis, -2iV on the imaginary one), K
     masked and bucketed (odd groups packed by the monomial i), V realified (times i, the
     monomial: no level) and scattered into the pair buckets.
     `q` (KV_LANES + QKV_LANES): the Q linear output rides the same real payload on token lane
     2 and comes back refreshed, on lane 0 (the one refresh serves Q, K and V).
-    A centred cache (kv.centre) takes K minus key 0, held in kv.k_ref from the first token.
-    `inv` (RMS_LATE_LN1): ln_1's inverse root, a broadcast constant; the refreshed payload (Q, K and V alike: the
-    linear has no bias) is multiplied by it, so the linear never waited for the norm's series."""
+    A centred cache (kv.centre) takes K minus key 0, held in kv.k_ref from the first token."""
     ops, d = rt.ops, rt.dims
     kvl = getattr(ops, "kv_lanes", False)
     q_out = None
@@ -624,8 +609,6 @@ def cache_kv_push_packed_complex(rt, kv: ComplexKVCache, P_in, q=None, rope=None
                 X = ops.add(X, ops.rotate(Qc, -2 - i))
         with _kv_bts_scope():
             ops.bootstrap_real(X)
-        if inv is not None:
-            X = ops.mult(X, inv)
         if qpad is not None:
             # Q rode K's padding heads through the linear and this refresh (lane 0): its heads back down; complex_qkt's
             # tok0 mask keeps the real heads' lane 0
@@ -639,8 +622,6 @@ def cache_kv_push_packed_complex(rt, kv: ComplexKVCache, P_in, q=None, rope=None
         if kv.centre:
             K = _ref_push(rt, kv, X, K)
     else:
-        if inv is not None:
-            raise ValueError("cache_kv_push_packed_complex: RMS_LATE_LN1 needs KV_LANES")
         P = ops.copy(P_in)
         with _kv_bts_scope():
             ops.bootstrap(P)
@@ -698,16 +679,12 @@ def cache_kv_push_packed_complex(rt, kv: ComplexKVCache, P_in, q=None, rope=None
         if half:
             key, build = key + ("hp",), (lambda b=build: np.roll(b(), hp))
         keys.append(key); builds.append(build)
-    # PC_KV_VHOMES: one masked batch per device that keeps the buckets (v_bucket_home), so each batch runs there;
-    # without, one batch in pair order, the op stream as it always was
-    vh = kv_vhomes()
-    for _, ps in (_by_home(len(keys), lambda p: v_bucket_home(p, vh)) if vh else [(0, list(range(len(keys))))]):
-        tmps = rt.mult_masks(v, [keys[p] for p in ps], [builds[p] for p in ps])
-        for p, tmp in zip(ps, tmps):
-            if kv.v_buckets[p] is None:
-                kv.v_buckets[p] = ops.copy(tmp)
-            else:
-                ops.inplace_add(kv.v_buckets[p], tmp)
+    tmps = rt.mult_masks(v, keys, builds)
+    for p, tmp in enumerate(tmps):
+        if kv.v_buckets[p] is None:
+            kv.v_buckets[p] = ops.copy(tmp)
+        else:
+            ops.inplace_add(kv.v_buckets[p], tmp)
     kv.v_count += 1
     if late_pack:
         _pack_k_pair(ops, kv, d, hp)
@@ -744,16 +721,15 @@ def complex_qkt(rt, kv: ComplexKVCache, query, scale: float = 1.0, rope=None, po
     ops, d = rt.ops, rt.dims
     kc = kv.k_count
     q = query if prepared else qkt_query(rt, query, cfg, kc, rope, pos)
-    # PC_KV_HOMES: the scores summed per device that holds the buckets (k_bucket_home), the sums added at the end; one
-    # sum (device 0's) otherwise, the op stream as it always was. The additions are exact, so the scores are the same.
-    homes = kv_homes()
-    parts, home = {}, [0]
+    # PC_KV_HOMES: the scores summed per device that holds the buckets (kv_homes.k_bucket_home), the sums added at the
+    # end; one sum (device 0's) otherwise, the op stream as it always was. The additions are exact: the same scores.
+    homes = kv_homes.devices()
+    parts, home = {}, 0
     def accum(r):
-        h = home[0]
-        if h not in parts:
-            parts[h] = r
+        if home in parts:
+            ops.inplace_add(parts[home], r)
         else:
-            ops.inplace_add(parts[h], r)
+            parts[home] = r
     per = sm_periodic(rt, kc)
     # merge = (G, g): head g's group c goes to blocks b % (G Gp) == g Gp + c, so G heads share one ciphertext
     per_m, g0 = (merge[0] * per, merge[1] * per) if merge else (per, 0)
@@ -781,7 +757,7 @@ def complex_qkt(rt, kv: ComplexKVCache, query, scale: float = 1.0, rope=None, po
     for gc in range(len(kv.k_buckets)):
         if sh and gc % 2:
             continue
-        home[0] = k_bucket_home(rt, gc, homes)
+        home = kv_homes.k_bucket_home(gc, homes)
         result = ops.mult(q, kv.k_buckets[gc])
         two = sh and gc + 1 < len(kv.k_buckets)
         if two:      # SM_QKT_SHARE: the next bucket's product on the zero padding heads, one head-dimension sum for both
@@ -812,7 +788,7 @@ def complex_qkt(rt, kv: ComplexKVCache, query, scale: float = 1.0, rope=None, po
             if ref is not None:
                 result = ops.sub(result, ref)
         accum(im_cleanse(ops, result))
-    home[0] = 0
+    home = 0
     for j, pend in enumerate(kv.k_pend):
         if sh and j % 2:
             continue
@@ -835,59 +811,6 @@ def complex_qkt(rt, kv: ComplexKVCache, query, scale: float = 1.0, rope=None, po
     if pair:
         attn = ops.tag_reduce(attn, d.tH // 2)                  # the paired scores repeat every tH/2 slots
     return attn
-
-
-def kv_homes() -> tuple:
-    """PC_KV_HOMES=<d>,<d>,... (multi-GPU decode; unset, `0` or `off`: none): the devices the complete K buckets live
-    on between tokens, in runs of PC_KV_HOMES_RUN buckets (default 8) dealt round robin (k_bucket_home). Each device
-    runs the q.K^T of its buckets and sums their scores; device 0 adds the sums (complex_qkt). The driver keeps each
-    bucket on its device (driver.PlannedRun._kv_home_units)."""
-    v = os.environ.get("PC_KV_HOMES", "").strip()
-    if v in ("", "0", "off"):
-        return ()
-    return tuple(int(x) for x in v.split(",") if x.strip())
-
-
-def kv_vhomes() -> tuple:
-    """PC_KV_VHOMES=1 (with PC_KV_HOMES): the V pair buckets kept on the same devices as the K buckets (runs of
-    PC_KV_VHOMES_RUN, default 4, dealt over PC_KV_HOMES); PC_KV_VHOMES=<d>,<d>,...: over that list instead (e.g.
-    0,0,0,1: a quarter on device 1, whose memory is short on two GPUs). Each device adds the token's V into its own
-    buckets (cache_kv_push_packed_complex) and sums them per class for P.V; device 0 adds the partial sums and takes
-    the product (complex_softmax_v). Only the order of exact additions changes: the outputs are the same words."""
-    v = os.environ.get("PC_KV_VHOMES", "").strip()
-    if v in ("", "0", "off") or not kv_homes():
-        return ()
-    if "," in v:
-        return tuple(int(x) for x in v.split(",") if x.strip())
-    return kv_homes()
-
-
-def v_bucket_home(p: int, homes=None) -> int:
-    """The device V pair bucket `p` lives on (kv_vhomes; 0 without)."""
-    homes = kv_vhomes() if homes is None else homes
-    if not homes:
-        return 0
-    run = max(1, int(os.environ.get("PC_KV_VHOMES_RUN", "4")))
-    return homes[(p // run) % len(homes)]
-
-
-def _by_home(n: int, home) -> list:
-    """[(device, [index, ...])] of 0..n-1 by home(index), devices ascending, indices ascending within each."""
-    out = {}
-    for i in range(n):
-        out.setdefault(home(i), []).append(i)
-    return sorted(out.items())
-
-
-def k_bucket_home(rt, gc: int, homes=None) -> int:
-    """The device K bucket `gc` lives on (kv_homes; 0 without). The batching runs the head sums of 4 consecutive
-    products as one launch (8 buckets under SM_QKT_SHARE, whose pairs share a product): a run of 8 buckets keeps
-    each launch on one device."""
-    homes = kv_homes() if homes is None else homes
-    if not homes:
-        return 0
-    run = max(1, int(os.environ.get("PC_KV_HOMES_RUN", "8")))
-    return homes[(gc // run) % len(homes)]
 
 
 def _qkt_share(rt) -> int:
@@ -985,13 +908,18 @@ def _unpair_out(rt, res):
     return out
 
 
-def complex_softmax_v(rt, kv: ComplexKVCache, probs, lanes: int = 0, pair: bool = False, recip=None):
+def pv_product_name(block: int) -> str:
+    """The step-scoped graph name of block `block`'s P.V product on the SM_PERIODIC=2 path (complex_softmax_v's `res`,
+    the one product that reads the V states): the fifth value of the block's softmax_v step (copy, rotate, mult_i,
+    sub, then it; the class sums run in the gp sub-step)."""
+    return f"sc_blk{block}_softmaxv_5"
+
+
+def complex_softmax_v(rt, kv: ComplexKVCache, probs, lanes: int = 0, pair: bool = False):
     """complex_softmax_v: pair the scores of lanes 2j and 2j+1 as s_2j - i s_2j+1, so one
     product with the V pair bucket sums both lanes on the real axis; hoisted rotations feed
     the pair products, then the token ladder, 2 Re and the tok0 half mask.
-    `pair` (_pair): P is in the paired layout; the summed V is paired the same way (_pair_v), the output unpacked.
-    `recip` (SM_PV_BESIDE): `probs` are the scores before their division and this the reciprocal of their sum times the
-    tok0 half mask: it takes the mask's place in the last product."""
+    `pair` (_pair): P is in the paired layout; the summed V is paired the same way (_pair_v), the output unpacked."""
     ops, d = rt.ops, rt.dims
     n_pairs = d.d_head_real // 2
     per = sm_periodic(rt, kv.k_count)
@@ -1007,35 +935,13 @@ def complex_softmax_v(rt, kv: ComplexKVCache, probs, lanes: int = 0, pair: bool 
         rot1 = ops.rotate(scores_b, d.tH)
         conj_S_all = ops.sub(scores_b, ops.mult_i(rot1))   # s_2j - i s_2j+1 (monomial)
         with _gp_scope(rt, per):
-            vh = kv_vhomes()
-            if vh:
-                # PC_KV_VHOMES: each device sums its own buckets of every class (the placement keeps a sum of one
-                # device's buckets there: one ciphertext per class leaves it), the partial sums added after; the
-                # product below keeps its name (the plans pin it)
-                part = {}
-                for _, js in _by_home(n_pairs, lambda j: v_bucket_home(j, vh)):
-                    cl = {}
-                    for j in js:
-                        r = (2 * j) % per
-                        if r in cl:
-                            ops.inplace_add(cl[r], kv.v_buckets[j])
-                        else:
-                            cl[r] = ops.copy(kv.v_buckets[j])
-                    for r, x in cl.items():
-                        part.setdefault(r, []).append(x)
-                classes = {}
-                for r, xs in part.items():
-                    classes[r] = xs[0]
-                    for x in xs[1:]:
-                        ops.inplace_add(classes[r], x)
-            else:
-                classes = {}
-                for j in range(n_pairs):
-                    r = (2 * j) % per
-                    if r in classes:
-                        ops.inplace_add(classes[r], kv.v_buckets[j])
-                    else:
-                        classes[r] = ops.copy(kv.v_buckets[j])
+            classes = {}
+            for j in range(n_pairs):
+                r = (2 * j) % per
+                if r in classes:
+                    ops.inplace_add(classes[r], kv.v_buckets[j])
+                else:
+                    classes[r] = ops.copy(kv.v_buckets[j])
             rs = sorted(classes)
         res = ops.mult(classes[rs[0]], conj_S_all)
         with _gp_scope(rt, per):
@@ -1047,11 +953,7 @@ def complex_softmax_v(rt, kv: ComplexKVCache, probs, lanes: int = 0, pair: bool 
         res = im_cleanse(ops, res)
         if _hp(rt):
             res = ops.add(res, ops.rotate(res, _hp(rt)))   # SM_HEAD_PACK: the upper half's output folded down
-        if recip is not None:
-            return ops.mult(res, recip)
         return rt.mult_mask(res, "tok0.h", lambda: real_head_half_mask(d))
-    if recip is not None:
-        raise ValueError("SM_PV_BESIDE: P.V on the SM_PERIODIC=2 path only")
     if _hp(rt):
         raise ValueError("SM_HEAD_PACK: P.V on the SM_PERIODIC=2 path only")
     if per == 1:
@@ -1307,16 +1209,15 @@ def _num_raise(ops, rnd: int) -> int:
 
 def _num_refresh(ops, x, rnd: int):
     """A numerator refresh of gs_num_refresh (round `rnd`): the scores are real (im_cleanse right before), so it takes
-    the real route (one EvalMod chain). SM_REFRESH_REAL=0: the complex one."""
-    run = ops.bootstrap if os.environ.get("SM_REFRESH_REAL", "1").strip() in ("", "0") else ops.bootstrap_real
+    the real route (one EvalMod chain)."""
     d = _num_raise(ops, rnd)
     if not d:
-        return run(x)
+        return ops.bootstrap_real(x)
     fhe = ops.fhe
     old = getattr(fhe, "raise_drop", 0)
     fhe.raise_drop = d
     try:
-        return run(x)
+        return ops.bootstrap_real(x)
     finally:
         fhe.raise_drop = old
 
@@ -1332,22 +1233,12 @@ def first_iters(cfg: SoftmaxCfg, lean: bool) -> int:
     return cfg.gs_iters_first if lean and cfg.gs_iters_first else cfg.gs_iters_scaled
 
 
-def _pv_beside(rt, cfg: SoftmaxCfg, kc: int) -> bool:
-    """SM_PV_BESIDE=1 where it applies: the packed Chebyshev-scaled reciprocal (a complex payload, SM_CHEB_GS,
-    SM_DEN_RECIP) and the general periodic P.V of unpaired heads over full key blocks."""
-    ops = rt.ops
-    return (bool(getattr(ops, "pv_beside", False)) and ops.complex_payload and getattr(ops, "sm_cheb_gs", False)
-            and ops.sm_den_recip and _general(rt) and bool(sm_periodic(rt, kc)) and not _pair(rt, cfg, kc)
-            and _key_lanes(rt.dims, cfg, kc) in (0, rt.dims.t))
-
-
-def _softmax_recip(rt, z, cfg: SoftmaxCfg, kc: int, beside: bool = False):
+def _softmax_recip(rt, z, cfg: SoftmaxCfg, kc: int):
     """softmax_thor's divisions as z * (1/s) (SM_DEN_RECIP=1): the Goldschmidt iterations run
     on the head sum's own tH-periodic ciphertext (goldschmidt_recip), whose refreshes route
     sparse, and the scores take one product per round instead of one per iteration. The
     refinement scalar c leaves the scores, z / s = (c z) / (c s): it only calibrates the seed.
-    Same arithmetic as the default path. `beside` (_pv_beside): the last round's scores z and M / s, M the tok0 half
-    mask, instead of z / s: P.V reads z while the reciprocal runs."""
+    Same arithmetic as the default path."""
     ops = rt.ops
     fold = getattr(ops, "sm_fold", False) and not getattr(ops, "fused_sm_den", False)
     lanes = _key_lanes(rt.dims, cfg, kc)
@@ -1357,8 +1248,7 @@ def _softmax_recip(rt, z, cfg: SoftmaxCfg, kc: int, beside: bool = False):
     gs_num = bool(int(getattr(cfg, "gs_num", 0) or 0))
     if gs_num and not (ops.complex_payload and getattr(ops, "sm_cheb_gs", False)):
         raise ValueError("gs_num needs a complex payload and SM_CHEB_GS=1")
-    rounds = list(_recip_rounds_ops(ops, cfg, kc))
-    for k, (alpha, beta, iters, scale, cheb) in enumerate(rounds):
+    for k, (alpha, beta, iters, scale, cheb) in enumerate(_recip_rounds_ops(ops, cfg, kc)):
         fold_num = gs_num and k >= _gs_num_first(cfg)      # SoftmaxCfg.gs_num_first: earlier rounds keep the product
         if k:
             y = im_cleanse(ops, y)
@@ -1369,9 +1259,6 @@ def _softmax_recip(rt, z, cfg: SoftmaxCfg, kc: int, beside: bool = False):
             s, sh = head_reduce_sum(rt, z, s0_expected=2.0 / (alpha * scale), periodic=sm_periodic(rt, kc),
                                     seed=0.5 * beta * scale * scale, seed_site=_seed_site(cfg, k), lanes=lanes,
                                     pair=pair)
-            if beside and k == len(rounds) - 1:
-                return z, goldschmidt_recip(ops, s, alpha, beta, iters, scale, Dh=sh, cheb=cheb, num=lambda ct, mu: rt.add_mask(
-                    ct, ("tok0.h.num", mu), lambda: mu * real_head_half_mask(rt.dims)))
             if fold_num:
                 y = goldschmidt_recip(ops, s, alpha, beta, iters, scale, Dh=sh, cheb=cheb, num=z)
             else:
@@ -1386,14 +1273,13 @@ def _softmax_recip(rt, z, cfg: SoftmaxCfg, kc: int, beside: bool = False):
     return y
 
 
-def softmax_thor(rt, scores, cfg: SoftmaxCfg, kc: int, folded: bool = False, beside: bool = False):
+def softmax_thor(rt, scores, cfg: SoftmaxCfg, kc: int, folded: bool = False):
     """cachemir_attention.cu; with SM_DEN_RECIP=1 the divisions are _softmax_recip's. `folded`: the scores come from a
-    q.K^T scaled by sm_fold_affine's alpha (SM_FOLD), the exp's input map rides the score mask. `beside`:
-    _softmax_recip's (SM_PV_BESIDE)."""
+    q.K^T scaled by sm_fold_affine's alpha (SM_FOLD), the exp's input map rides the score mask."""
     ops = rt.ops
     z = _thor_exp(rt, scores, cfg, kc, folded)
     if ops.sm_den_recip:
-        return _softmax_recip(rt, z, cfg, kc, beside)
+        return _softmax_recip(rt, z, cfg, kc)
     if _pair(rt, cfg, kc):
         raise ValueError("pair_heads needs SM_DEN_RECIP=1")
     if getattr(ops, "sm_cheb_gs", False):
@@ -1472,20 +1358,20 @@ def _kv_raise(rt) -> int:
     return 0
 
 
-def kv_push(rt, kv, payload, q=None, rope=None, pos=None, inv=None):
+def kv_push(rt, kv, payload, q=None, rope=None, pos=None):
     d = _kv_raise(rt)
     if not d:
-        return _kv_push(rt, kv, payload, q, rope=rope, pos=pos, inv=inv)
+        return _kv_push(rt, kv, payload, q, rope=rope, pos=pos)
     fhe = rt.ops.fhe
     old = getattr(fhe, "raise_drop", 0)
     fhe.raise_drop = d
     try:
-        return _kv_push(rt, kv, payload, q, rope=rope, pos=pos, inv=inv)
+        return _kv_push(rt, kv, payload, q, rope=rope, pos=pos)
     finally:
         fhe.raise_drop = old
 
 
-def _kv_push(rt, kv, payload, q=None, rope=None, pos=None, inv=None):
+def _kv_push(rt, kv, payload, q=None, rope=None, pos=None):
     """Push one token into the caches: `payload` is the fused K + iV linear output (a ComplexKVCache) or (k, v).
     `q` (QKV_LANES): the Q linear output riding the same refresh; the refreshed Q is returned (else None).
     A cache with a `payload_log` list (the fake's prefix run) also keeps a copy of the payload's slot vectors, to
@@ -1493,16 +1379,12 @@ def _kv_push(rt, kv, payload, q=None, rope=None, pos=None, inv=None):
     leaves the K / V lanes and their levels as they are). `rope` / `pos`: RoPE of K at position `pos`."""
     ops = rt.ops
     log = getattr(kv, "payload_log", None)
-    if log is not None and inv is not None:
-        raise ValueError("_kv_push: a payload log replays unscaled payloads (RMS_LATE_LN1 is not supported there)")
     if log is not None:
         import numpy as np
         vec = lambda c: np.array(getattr(c, "vec", c))
         log.append(vec(payload) if isinstance(kv, ComplexKVCache) else tuple(vec(c) for c in payload))
     if isinstance(kv, ComplexKVCache):
-        return cache_kv_push_packed_complex(rt, kv, payload, q, rope=rope, pos=pos, inv=inv)
-    if inv is not None:
-        raise ValueError("_kv_push: RMS_LATE_LN1 needs the complex cache")
+        return cache_kv_push_packed_complex(rt, kv, payload, q, rope=rope, pos=pos)
     elif ops.complex_payload:
         cache_kv_push_pair(rt, kv, *payload, rope=rope, pos=pos)   # one bootstrap for K and V
     else:
@@ -1511,7 +1393,7 @@ def _kv_push(rt, kv, payload, q=None, rope=None, pos=None, inv=None):
 
 
 def mha(rt, x, w, kv, sm_cfg: SoftmaxCfg, rope: Rope | None = None, pos: int | None = None,
-        pre_linear=None, pre_out=None, score_map=None, k0=None, inv=None):
+        pre_linear=None, pre_out=None, score_map=None, k0=None):
     """src/model/mha.cu: qkv -> cache push -> attention core -> out projection.
     ``w`` has .q .k .v .out (EncodedLinear), or .kv (the fused K + iV linear) and .q for
     the cachemir_complex packing, whose ``kv`` is a ComplexKVCache. ``rope``: rotary position
@@ -1553,9 +1435,7 @@ def mha(rt, x, w, kv, sm_cfg: SoftmaxCfg, rope: Rope | None = None, pos: int | N
     tap("attn.kv", P if cplx else k)
     with rt.step("kv_push"):
         if qkvl:
-            q = kv_push(rt, kv, P, q, inv=inv, **rp)
-        elif inv is not None:
-            raise ValueError("mha: RMS_LATE_LN1 needs KV_LANES + QKV_LANES (one refresh for K, V and Q)")
+            q = kv_push(rt, kv, P, q, **rp)
         else:
             kv_push(rt, kv, P if cplx else (k, v), **rp)
     return attend(rt, q, kv, w, sm_cfg, rope, pos, pre_out, score_map, k0)
@@ -1602,14 +1482,12 @@ def attend(rt, q, kv, w, sm_cfg: SoftmaxCfg, rope: Rope | None = None, pos: int 
             if post:
                 scores = _centre_mapped(rt, scores, r0, score_map, affine, kv.k_count)
         tap("attn.scores_mapped", scores)
-    beside = cplx and folded and _pv_beside(rt, sm_cfg, kv.k_count)
     with rt.step("softmax"):
-        probs = softmax_thor(rt, scores, sm_cfg, kv.k_count, folded, beside)
-        probs, recip = probs if beside else (probs, None)
+        probs = softmax_thor(rt, scores, sm_cfg, kv.k_count, folded)
     tap("attn.probs", probs)
     with rt.step("softmax_v"):
         x = complex_softmax_v(rt, kv, probs, _key_lanes(rt.dims, sm_cfg, kv.k_count),
-                              pair=_pair(rt, sm_cfg, kv.k_count), recip=recip) if cplx else softmax_v(rt, kv, probs)
+                              pair=_pair(rt, sm_cfg, kv.k_count)) if cplx else softmax_v(rt, kv, probs)
     tap("attn.pv", x)
     with rt.step("out_proj"):
         ops.bootstrap_hint(x, ops.headroom(1), True)

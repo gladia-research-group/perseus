@@ -796,47 +796,15 @@ fn held_rows(ps: &PlanSpec) -> PyResult<Option<(usize, usize)>> {
     }
     let reg = StreamReg { rows: ps.streams.clone(), pinned: HashMap::new() };
     let mut seen: Vec<pc_program::bind::StreamLayout> = vec![];
-    let mut blocks: Vec<(u32, bool)> = vec![];
+    let (mut here, mut there) = (0usize, 0usize);
     for p in &ps.programs {
         let l = pc_program::bind::stream_layout(p, &reg).map_err(PyValueError::new_err)?;
         if l.total > 0 && !seen.contains(&l) {
-            blocks.push((l.total, pc_program::replica::mostly_sums(p)));
+            let room = pc_program::replica::held_room(l.total, devs);
+            here += room[0] as usize;
+            there += room[1] as usize;
             seen.push(l);
         }
-    }
-    if pc_program::replica::held_block() {
-        // every row the sums read once, whichever blocks read it: on its block's devices alike, else on every device
-        let mut read: std::collections::BTreeMap<&str, std::collections::BTreeSet<u32>> = Default::default();
-        for (p, pts) in ps.programs.iter().flat_map(|p| p.ops.iter().flat_map(|o| o.members()).filter_map(move |m| match &m.kind {
-            pc_program::program::Kind::CoeffSum { pts, .. } => Some((p, pts)),
-            _ => None,
-        })) {
-            let name = |&id: &u32| p.pt_refs.get(id as usize).map(|r| r.name.as_str());
-            for (lin, r) in pts.iter().filter_map(name).filter_map(pc_program::bind::split_stream) {
-                read.entry(lin).or_default().insert(r);
-            }
-        }
-        let mut blocks: std::collections::BTreeMap<(&str, u8, u8), usize> = Default::default();
-        let mut all = 0usize;
-        for (lin, rows) in &read {
-            match pc_program::replica::block_home(lin, devs) {
-                Some((first, n)) => *blocks.entry((lin.split('.').next().unwrap_or(lin), first, n)).or_default() += rows.len(),
-                None => all += rows.len(),
-            }
-        }
-        let mut held = vec![all; devs.max(1)];
-        for ((_, first, n), rows) in blocks {
-            let part = if n == 1 { rows } else { rows.div_ceil(n as usize) + pc_program::replica::HELD_SPARE as usize + 32 };
-            held[first as usize..(first + n) as usize].iter_mut().for_each(|x| *x += part);
-        }
-        return Ok(Some((held[0], held[1..].iter().copied().max().unwrap_or(0))));
-    }
-    pc_program::replica::pool_rooms(&blocks, devs);
-    let (mut here, mut there) = (0usize, 0usize);
-    for (rows, _) in blocks {
-        let room = pc_program::replica::held_room(rows, devs);
-        here += room[0] as usize;
-        there += room[1] as usize;
     }
     Ok(Some((here, if devs > 1 { there } else { 0 })))
 }
@@ -1763,7 +1731,7 @@ fn setup(cfg: &pc_config::Config, ks: &PyKeySource, origin: &Origin, sizes: Size
             // PC_REMOTE_DEVICE: a second device for the refresh batches (its own copy of the keys and the routes)
             let mut remote_pcmm = remote_pcmm.into_iter();
             // device d (1: the remote, 2..: the helpers in order) keeps the KV units homed there (PC_KV_HOMES)
-            let rspec = |d: u8| (pc_program::lanes::mode() > 0).then(|| crate::remote::ReplicaSpec { n_slab: slab.slots.len(), held_words: held_words(&ps, &lay, chain.dnum(), k_max), group_bytes, pt_span: pc_program::replica::pt_mirror().then(|| pts.span()), stream: (coeff_rows > 0 && pc_program::replica::sums()).then_some((coeff_rows, frame_rows, ps.stream_frames, held.map_or(0, |h| h.1))), kv: ps.kv_home.iter().enumerate().filter(|(_, h)| h.0 == d).map(|(u, h)| (u, h.1)).collect() });
+            let rspec = |d: u8| (pc_program::switch::mode() > 0).then(|| crate::remote::ReplicaSpec { n_slab: slab.slots.len(), held_words: held_words(&ps, &lay, chain.dnum(), k_max), group_bytes, pt_span: pc_program::replica::pt_mirror().then(|| pts.span()), stream: (coeff_rows > 0).then_some((coeff_rows, frame_rows, ps.stream_frames, held.map_or(0, |h| h.1))), kv: ps.kv_home.iter().enumerate().filter(|(_, h)| h.0 == d).map(|(u, h)| (u, h.1)).collect() });
             let remote = match crate::remote::requested()? {
                 Some(ord) => {
                     let rplans = crate::routes::RoutePlans { splan: &splan, dplan: &dplan, sb_cfgs: &sb_cfgs, cplans: &cplans };
@@ -2419,8 +2387,7 @@ impl PySession {
         let home = pl.spec.kv_home.get(u).map_or(0, |h| h.0);
         if home > 0 {
             let d = home as usize;
-            let r = if d == 1 { pl.remote.as_mut() } else { pl.helpers.get_mut(d - 2) };
-            let r = r.ok_or_else(|| PyRuntimeError::new_err(format!("kv_put: unit {u} is kept on helper {d}, which the session does not have")))?;
+            let r = crate::remote::helper(&mut pl.remote, &mut pl.helpers, d).ok_or_else(|| PyRuntimeError::new_err(format!("kv_put: unit {u} is kept on helper {d}, which the session does not have")))?;
             ex.compute.sync().map_err(|x| PyRuntimeError::new_err(x.to_string()))?;
             r.kv_put(u, ct.ct_ref(), &self.dev.device)?;
             if !pc_program::replay::replica_check() {

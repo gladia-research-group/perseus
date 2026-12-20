@@ -229,12 +229,26 @@ pub fn join_rows(a: &Rows, b: &Rows) -> Rows {
 }
 
 /// Whether a frame holding `have` (None = every row) serves a reader of `need` (None = every row).
-fn covers(have: &Option<Rows>, need: Option<&Rows>) -> bool {
+pub fn covers(have: &Option<Rows>, need: Option<&Rows>) -> bool {
     match (have, need) {
         (None, _) => true,
         (Some(_), None) => false,
         (Some(h), Some(n)) => n.iter().all(|&(lo, hi)| h.iter().any(|&(a, b)| a <= lo && hi <= b)),
     }
+}
+
+/// Of `frames` weight frames, the run-order positions (of `blocks`) after `pos` whose frames can load while its block
+/// runs: the next ones, up to the first whose frame is taken by one before it.
+pub fn ahead(frames: usize, pos: usize, blocks: usize) -> Vec<usize> {
+    let mut used = vec![pos % frames];
+    (1..frames)
+        .map(|k| (pos + k) % blocks.max(1))
+        .take_while(|&p| {
+            let new = !used.contains(&(p % frames));
+            used.push(p % frames);
+            new
+        })
+        .collect()
 }
 
 pub struct StreamRing<'a, 'e> {
@@ -289,12 +303,24 @@ impl<'a, 'e> StreamRing<'a, 'e> {
         self.staged(f, tag) && covers(&self.have[f], need)
     }
 
-    /// The run-order positions after `pos` whose frames can load while its block runs: the next ones, up to the first
-    /// whose frame is taken by one before it.
-    pub fn ahead(&self, pos: usize, blocks: usize) -> Vec<usize> {
-        let n = self.cfg.frames;
-        let mut used = vec![pos % n];
-        (1..n).map(|k| (pos + k) % blocks.max(1)).take_while(|&p| { let new = !used.contains(&(p % n)); used.push(p % n); new }).collect()
+    /// The frame of the streaming block at `pos` of the run order `order` (block tags): staged unless it is (a cold
+    /// stage), joined into compute; then the frames `ahead` of it staged on Copy behind it. `need`: the rows a block's
+    /// sums read here (None = every row). Returns the frame and its base address.
+    pub fn stage_run<'n, W: DevWord>(&mut self, ex: &Executor<'a, W>, pos: usize, order: &[usize], layouts: &[StreamLayout], host: &dyn StreamHost, need: &dyn Fn(usize) -> Option<&'n Rows>) -> Result<(usize, *const f32)> {
+        let tag = order[pos];
+        let f = pos % self.cfg.frames;
+        if !self.ready(f, tag, need(tag)) {
+            self.stage(ex, f, tag, &layouts[tag], host, need(tag))?;
+            self.stats.cold += 1;
+        }
+        let base = self.adopt(ex, f, tag)?;
+        for np in ahead(self.cfg.frames, pos, order.len()) {
+            let (ntag, nf) = (order[np], np % self.cfg.frames);
+            if !self.ready(nf, ntag, need(ntag)) {
+                self.stage(ex, nf, ntag, &layouts[ntag], host, need(ntag))?;
+            }
+        }
+        Ok((f, base))
     }
 
     /// Hand frame `f` to Copy behind everything compute issued so far (right after the block that read it).

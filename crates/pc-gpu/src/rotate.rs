@@ -514,9 +514,6 @@ pub enum SumForm {
     InModDown,
 }
 
-/// The step of a `rotate_grid` that stands for the conjugation.
-pub const CONJ: i64 = i64::MIN;
-
 /// A grid of rotations of up to `KEY_KMAX` ciphertexts: `outs[j].2 = rot(xs[outs[j].0], steps[outs[j].1])`. One ModUp
 /// per input (hoisted), each key's inner product over every input in one launch (K-batched: one read or regeneration
 /// of the key for all of them), the ModDown of every input at every step an output takes; every output is
@@ -525,7 +522,6 @@ pub const CONJ: i64 = i64::MIN;
 /// an (input, step) pair are computed once. `group` holds the steps' keys in order; the outputs are distinct buffers,
 /// none of them an input. `fresh` false: `gather` and the ModUp workspace still hold these inputs' copies and ModUp
 /// from an earlier grid of the same inputs (nothing switched keys on this executor since), so both are reused.
-/// A step `CONJ` is the conjugation.
 #[allow(clippy::too_many_arguments)]
 pub fn rotate_grid<W: DevWord, M: DevStrategy<W>>(
     ctx: &Context<'_, W, M>,
@@ -553,14 +549,14 @@ pub fn rotate_grid<W: DevWord, M: DevStrategy<W>>(
     }
     let mut key = Vec::with_capacity(steps.len());
     for &st in steps {
-        let g = if st == CONJ { pc_core::galois::conj_galois(lay.n)? } else { pc_core::galois::rotation_galois(st, lay.n)? };
+        let g = pc_core::galois::rotation_galois(st, lay.n)?;
         key.push(if g == 1 { None } else { Some(key_index(group, g)?) });
     }
     for (c, s, o) in outs.iter_mut() {
         if *c >= k || *s >= steps.len() || o.k() != 1 || o.buf.lay != lay {
             return Err(shape("rotate_grid", format!("output of input {c}, step {s}: {k} inputs, {} steps, one ciphertext each", steps.len())));
         }
-        o.meta = if steps[*s] == CONJ { sh.conjugate(&xs[*c].meta).out } else { sh.rotate(&xs[*c].meta, steps[*s]).out };
+        o.meta = sh.rotate(&xs[*c].meta, steps[*s]).out;
         if key[*s].is_none() {
             ew(ctx, &ex.compute, Ew::Copy, View::of(&o.buf, 0), View::of(&xs[*c].buf, 0), None, lay.rs_q(top), 1, 2)?;
         }

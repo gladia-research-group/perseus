@@ -1,4 +1,4 @@
-//! Linear maps on fewer limbs (PC_SINK, off with 0). A plan's refresh takes an input down to its route's entry level,
+//! Linear maps on fewer limbs (PC_SINK, on unless `0` / `off`). A plan's refresh takes an input down to its route's entry level,
 //! and a linear map whose result goes only to refreshes often runs levels above it: its rotations and weight sums then
 //! work on limbs nobody reads. This pass, after the lowering, finds every such map (the rotations of one value, the
 //! products with plaintexts, their sums, up to the refreshes) and the levels its input can be dropped by with every
@@ -74,9 +74,7 @@ pub fn find(lw: &Lowered, sh: &Shadow, keep: &[VarId], stc_entry: Option<u32>) -
         m.0.push(i);
         m.1.extend(via);
     }
-    // PC_SINK_ONLY=<text> (diagnostic): only the maps whose input's name contains it
-    let only = std::env::var("PC_SINK_ONLY").ok();
-    maps.retain(|&x, (t, _)| t.len() >= MIN_TERMS && only.as_ref().is_none_or(|o| name(x).contains(o.as_str())));
+    maps.retain(|_, (t, _)| t.len() >= MIN_TERMS);
     // a map's outputs may have different room (one half feeds a refresh, the other a product): the products joined by
     // the ops below them drop together
     let n = lw.ops.len();

@@ -105,7 +105,7 @@ pub(crate) fn rows_here(n_in: usize) -> usize {
 /// `0` / `off` = off.
 pub(crate) fn joint_linear() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PC_REMOTE_DEVICE").is_ok_and(|v| !v.trim().is_empty()) && remote_finish() && finish_balance() && pc_program::lanes::default_on("PC_JOINT_LINEAR"))
+    *ON.get_or_init(|| std::env::var("PC_REMOTE_DEVICE").is_ok_and(|v| !v.trim().is_empty()) && remote_finish() && finish_balance() && pc_program::switch::default_on("PC_JOINT_LINEAR"))
 }
 
 /// What the remote device needs for joint linears: its engine's shapes (the far sub-shapes), the keys, each linear's
@@ -607,7 +607,7 @@ pub(crate) fn finish_balance() -> bool {
 /// (SANA 2 GPUs: -6.9 % per image, ABBA 11-24).
 pub(crate) fn per_input_far() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| pc_program::lanes::default_on("PC_PER_INPUT_FAR"))
+    *ON.get_or_init(|| pc_program::switch::default_on("PC_PER_INPUT_FAR"))
 }
 
 /// `PC_FINISH_PROFILE=1` (eager runs only: it waits for each finish): per PCMM / CCMM finish, a `[finprof]` line with
