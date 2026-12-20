@@ -1,12 +1,11 @@
 //! The bootstrap routes one device holds for a planned session (StC-first, dense, SparseB, classic sparse): their
 //! arena reservations and their device tables, built the same way on every device that refreshes (the session's own
-//! and a remote refresh device, `remote.rs`). SPRU is built by the session, whose key material it is; a remote device
-//! takes a copy (`RemoteDev::build`, PC_REPLICA_SPRU=1).
+//! and a remote refresh device, `remote.rs`). SPRU stays with the session: its key material is the session's.
 use crate::session::{gerr, M, W};
 use pc_core::params::Chain;
 use pc_cuda::{Arena, Compute, Device, Stream};
 use pc_gpu::bts::dense::{DensePlan, DenseRoute};
-use pc_gpu::bts::sparse::{chain_deg, SparseBRoute, SpruRoute};
+use pc_gpu::bts::sparse::{chain_deg, SparseBRoute};
 use pc_gpu::bts::sparse_b::{SparseBCfg, SparseBPrecomp};
 use pc_gpu::bts::sparse_classic::{ClassicPlan, SparseClassicRoute};
 use pc_gpu::bts::stc_first::{StcFirstPlan, StcFirstRoute};
@@ -31,7 +30,6 @@ pub(crate) struct RouteSet {
     pub plain: Option<DenseRoute<'static, W, M>>,
     pub sparse: Vec<SparseBRoute<'static, W>>,
     pub classic: Vec<SparseClassicRoute<'static, W, M>>,
-    pub spru: Option<SpruRoute<'static, W>>,
 }
 
 impl RouteSet {
@@ -47,9 +45,6 @@ impl RouteSet {
             r.add(x);
         }
         for x in &self.classic {
-            r.add(x);
-        }
-        if let Some(x) = &self.spru {
             r.add(x);
         }
         r
@@ -123,5 +118,5 @@ pub(crate) fn build(a: &'static Arena, device: &Device, s: &Stream<Compute>, ctx
         r.check_mem().map_err(e)?;
         classic.push(r);
     }
-    Ok(RouteSet { dense, plain, sparse, classic, spru: None })
+    Ok(RouteSet { dense, plain, sparse, classic })
 }

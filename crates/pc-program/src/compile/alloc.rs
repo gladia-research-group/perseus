@@ -33,7 +33,7 @@ fn fifo() -> bool {
     *V.get_or_init(|| matches!(std::env::var("PC_ALLOC_FIFO").as_deref().map(str::trim), Ok("1") | Ok("on")))
 }
 
-/// PC_ALLOC_SPARE=<GB> (default 0; the two-GPU decodes set 2): the bytes of extra slots a block may take so
+/// PC_ALLOC_SPARE=<GB> (default 0; the two-GPU decodes set 1): the bytes of extra slots a block may take so
 /// that none is written again while a slot freed longer ago, or a new one, would do. Devices hold a block's slots by the
 /// same numbers: a value on its way to another device keeps its slot there and here from being written, and a slot
 /// reused right after its last read makes one device wait for a copy the other is not ready to take.

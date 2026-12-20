@@ -59,10 +59,10 @@ RUN_ENV: dict[str, dict[str, str]] = {
 _SCHED2 = {"PC_SCHED2": "1", "PC_SCHED2_FIN": "async"}
 _PART = {"PC_SCHED2_PART": "1", "PC_SCHED2_PART_ALL": "1"}
 # a token's steps placed by search over the GPUs; the weights kept where they are read (as many as fit), the K/V cache
-# on the first GPU, the position's plaintexts copied over without a stop, 2 GB of slots so that none is written again
+# on the first GPU, the position's plaintexts copied over without a stop, 1 GB of slots so that none is written again
 # at once; the K buckets dealt over both GPUs (PC_KV_HOMES), each summing its own q.K^T scores
 _DECODE2 = {"PC_REPLICA_SEARCH": "1", "PC_STREAM_HELD": "auto", "PC_KV_DEVICE": "1", "PC_PT_MIRROR_ASYNC": "1",
-            "PC_ALLOC_SPARE": "2", "PC_KV_HOMES": "0,1"}
+            "PC_ALLOC_SPARE": "1", "PC_KV_HOMES": "0,1"}
 # model -> switches of a run with helper GPUs (PC_REMOTE_DEVICE set) unless the environment sets them: the two-device
 # compile schedule where it beats the replica lane alone
 TWO_GPU_ENV: dict[str, dict[str, str]] = {

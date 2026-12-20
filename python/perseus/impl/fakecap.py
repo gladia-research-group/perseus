@@ -340,7 +340,7 @@ class CapFhe(FakeFhe):
 
     def inner_bootstrap(self, ct):
         """Refresh in place on the auto-routed slot count; returns the route's args for the graph."""
-        # a deliberate refresh under a raise variant (PF_SM_R_RAISE, SM_NUM_RAISE, CapFhe.raise_drop) is a dense one
+        # a deliberate refresh under a raise variant (PF_SM_R_RAISE, CapFhe.raise_drop) is a dense one
         s = 0 if int(getattr(self, "raise_drop", 0) or 0) else self.auto_route(ct)
         if s and self._sparse_exact and not CapCt.novec:       # a sparse route returns the s-periodic projection
             x = np.asarray(ct.vec).reshape(-1, s)

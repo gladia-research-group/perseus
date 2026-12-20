@@ -291,7 +291,7 @@ fn runtime_shadow_lands_built_sparse_b_routes() {
     assert_eq!(classic.cfg.bts.landings[&128], pc_shadow::route::multi_stage_landing(budget, 2));
 }
 
-/// A refresh recorded on the dense route under a raise variant (SM_NUM_RAISE, KV_PUSH_RAISE) compiles to that variant
+/// A refresh recorded on the dense route under a raise variant (KV_PUSH_RAISE) compiles to that variant
 /// at every built drop, the one where the sparse route lands too (FIDESLIB_BTS_RAISE_DROP=256:1) included.
 #[test]
 fn recorded_dense_raise_stays_dense() {

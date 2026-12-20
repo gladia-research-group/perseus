@@ -496,11 +496,6 @@ pub(crate) fn requested() -> PyResult<Option<i32>> {
     Ok(helpers()?.first().copied())
 }
 
-/// PC_REPLICA_SPRU=1: the one-slot refresh (SPRU) on the helpers too, with a copy of its key material.
-pub(crate) fn spru_on() -> bool {
-    pc_program::switch::on("PC_REPLICA_SPRU", false)
-}
-
 /// The devices of a run: the session's and its helpers.
 pub(crate) fn devices() -> usize {
     1 + helpers().map_or(0, |v| v.len())
@@ -528,7 +523,6 @@ impl RemoteDev {
         pcmm: Option<crate::pcmm::RemotePcmmSpec>,
         replica: Option<ReplicaSpec>,
         ccmm: Option<RemoteCcmmSpec>,
-        spru: Option<&pc_gpu::bts::sparse::SpruRoute<'static, W>>,
     ) -> PyResult<RemoteDev> {
         let e = gerr;
         let ce = |x: pc_cuda::Error| gerr(x.into());
@@ -556,10 +550,6 @@ impl RemoteDev {
         mp.reserve("relin.rr", pc_gpu::relin::RelinRescaler::<W>::bytes(chain, &lay, k_max).map_err(e)?);
         let w = crate::routes::reserve(&mut mp, chain, &lay, plans)?.unwrap_or(BtsWorkShape { k_max: 1, g_max: 1, em_slots: 0, em_kk: 1, spare: 0 });
         mp.reserve("bts.work", BtsWork::<W>::bytes(&lay, w));
-        if let Some(x) = spru {
-            let c = x.spru.borrow().cfg;
-            mp.reserve("bts.spru", pc_gpu::bts::spru::Spru::<W>::bytes(&lay, &c, chain).map_err(e)? + pc_gpu::bts::spru::Spru::<W>::bind_bytes(&c, lay.n));
-        }
         mp.reserve("remote.gather", Arena::bytes_for::<W>(CtBuf::<Compute, W>::words(&lay, GRID_INPUTS)));
         mp.reserve("remote.ring", 2 * RING * Arena::bytes_for::<W>(CtBuf::<Compute, W>::words(&lay, 1)));
         if let Some(sp) = &pcmm {
@@ -620,13 +610,7 @@ impl RemoteDev {
         let tk = tk.elapsed().as_secs_f64();
         let mut ops = Ops::new(a, &device, &ex.compute, &ctx, ocfg).map_err(e)?;
         ops.rr = Some(pc_gpu::relin::RelinRescaler::new(a, &ex.compute, &ctx, k_max).map_err(e)?);
-        let mut routes = crate::routes::build(a, &device, &ex.compute, &ctx, &keys, ex.ks.stage_ptrs(), plans)?;
-        if let Some(x) = spru {
-            // SAFETY: as the keys above: complete since `here_s` synchronized, never written again
-            let mut sp = unsafe { x.spru.borrow().on_peer(a, &ctx, &ex.compute, &device, here) }.map_err(e)?;
-            sp.bind(a, &ex.compute, &keys, ex.ks.stage_ptrs()).map_err(e)?;
-            routes.spru = Some(pc_gpu::bts::sparse::SpruRoute { spru: std::cell::RefCell::new(sp), ring_n: x.ring_n, cf_default: x.cf_default, deg: x.deg, carved: x.carved });
-        }
+        let routes = crate::routes::build(a, &device, &ex.compute, &ctx, &keys, ex.ks.stage_ptrs(), plans)?;
         let work = BtsWork::<W>::new(a, lay, w).map_err(e)?;
         let gather = Ct::new(CtMeta::new(0, 1), CtBuf::new(a, "remote.gather", lay, GRID_INPUTS).map_err(e)?);
         let rpcmm = match pcmm {

@@ -196,8 +196,8 @@ impl RouteEnv {
                 return Some(r);
             }
         }
-        // a dense refresh the code ran under a raise variant (CapFhe.raise_drop: KV_PUSH_RAISE, PF_SM_R_RAISE,
-        // SM_NUM_RAISE) lands that many units deeper: the dense route at the built drop that lands there
+        // a dense refresh the code ran under a raise variant (CapFhe.raise_drop: KV_PUSH_RAISE, PF_SM_R_RAISE) lands
+        // that many units deeper: the dense route at the built drop that lands there
         let raised = || -> Option<Route> {
             sh.cfg.bts.landings.contains_key(&0).then_some(())?;
             sh.cfg.bts.raise_drops.iter().map(|&d| Route { raise_drop: d, ..self.base(0) }).find(|r| lands(r))

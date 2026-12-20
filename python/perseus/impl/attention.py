@@ -655,7 +655,8 @@ def cache_kv_push_packed_complex(rt, kv: ComplexKVCache, P_in, q=None, rope=None
     c = kv.v_count // d.t
     half = c % 2 if hp else 0
     up = half * hp                                     # SM_HEAD_PACK: an odd group's V on the upper head slots
-    if kvl and kv.v_level and kv.v_level > X.level + ops.unit:     # past the masks' own level
+    # past the masks' own level and short of the reactive ceiling (a stored state there is no planned state)
+    if kvl and kv.v_level and X.level + ops.unit < kv.v_level < ops.level_limit():
         X = ops.level_to(ops.copy(X), kv.v_level)
     if kvl:
         if hp:
@@ -1181,7 +1182,7 @@ def _thor_exp(rt, scores, cfg: SoftmaxCfg, kc: int, folded: bool = False):
     refresh = _gs_num_refresh(ops, cfg) and _gs_num_first(cfg) == 0      # only when round 0 is folded
     for i in range(cfg.log2delta1):
         if refresh and i == cfg.log2delta1 - 1:
-            z = _num_refresh(ops, z, 0)     # SoftmaxCfg.gs_num_refresh: before the last squaring
+            z = _num_refresh(ops, z)     # SoftmaxCfg.gs_num_refresh: before the last squaring
         z = ops.square(z)
     z = im_cleanse(ops, z)
     return z if cfg.exp_mask_fold else rt.mult_mask(z, *items[1])
@@ -1193,33 +1194,10 @@ def _gs_num_refresh(ops, cfg: SoftmaxCfg) -> bool:
         and ops.complex_payload and getattr(ops, "sm_cheb_gs", False)
 
 
-def _num_raise(ops, rnd: int) -> int:
-    """SM_NUM_RAISE="5:1:4,...": block 5's numerator refresh of round 1 raises 4 composite levels below the top (the
-    dense route's raise variant, as KV_PUSH_RAISE) where the round has the slack (the planner's PLAN_RAISE_DELIB)."""
-    spec = os.environ.get("SM_NUM_RAISE", "")
-    if not spec:
-        return 0
-    for st in getattr(ops.fhe, "steps", None) or ():
-        m = re.fullmatch(r"blk(\d+)", str(st))
-        if m:
-            return {tuple(int(v) for v in e.split(":")[:2]): int(e.split(":")[2]) for e in spec.split(",") if e}.get(
-                (int(m.group(1)), rnd), 0)
-    return 0
-
-
-def _num_refresh(ops, x, rnd: int):
-    """A numerator refresh of gs_num_refresh (round `rnd`): the scores are real (im_cleanse right before), so it takes
-    the real route (one EvalMod chain)."""
-    d = _num_raise(ops, rnd)
-    if not d:
-        return ops.bootstrap_real(x)
-    fhe = ops.fhe
-    old = getattr(fhe, "raise_drop", 0)
-    fhe.raise_drop = d
-    try:
-        return ops.bootstrap_real(x)
-    finally:
-        fhe.raise_drop = old
+def _num_refresh(ops, x):
+    """A numerator refresh of gs_num_refresh: the scores are real (im_cleanse right before), so it takes the real route
+    (one EvalMod chain)."""
+    return ops.bootstrap_real(x)
 
 
 def _gs_num_first(cfg: SoftmaxCfg) -> int:
@@ -1253,7 +1231,7 @@ def _softmax_recip(rt, z, cfg: SoftmaxCfg, kc: int):
         if k:
             y = im_cleanse(ops, y)
             if fold_num and _gs_num_refresh(ops, cfg):
-                y = _num_refresh(ops, y, k)     # SoftmaxCfg.gs_num_refresh: before the round's square
+                y = _num_refresh(ops, y)     # SoftmaxCfg.gs_num_refresh: before the round's square
             z = ops.square(y)
         if fold:
             s, sh = head_reduce_sum(rt, z, s0_expected=2.0 / (alpha * scale), periodic=sm_periodic(rt, kc),

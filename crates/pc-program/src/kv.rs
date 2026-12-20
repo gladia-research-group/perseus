@@ -7,7 +7,7 @@
 //! robin: long contexts) and `DeviceKv` (every layer resident on the device: small contexts; the choreography
 //! calls are no-ops). The choreography diagram is in docs/ARCHITECTURE.md "pc-program kv".
 //!
-//! The policy of a block run (`hold_on`, `keep_on`, `lend_on`, `write_back`, `lent_pages`, `KvHomes`): which states
+//! The policy of a block run (`keep_on`, `lend_on`, `write_back`, `lent_pages`, `KvHomes`): which states
 //! stay on the device for the next block, which are written back, which run in their page, which a helper keeps.
 use crate::bind::Bound;
 use crate::error::{Error, Result};
@@ -362,13 +362,6 @@ impl<'a, 'e, W: DevWord> KvStore<'a, W> for PinnedKv<'a, 'e, W> {
     }
 }
 
-/// PC_KV_HOLD (on by default, `0` / `off` off): a K/V state the next block reads stays on the device, that block stores
-/// it.
-pub fn hold_on() -> bool {
-    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *V.get_or_init(|| crate::switch::default_on("PC_KV_HOLD"))
-}
-
 /// PC_KV_KEEP (on by default, `0` / `off` off): a K/V state the block does not change is not written back.
 pub fn keep_on() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -383,9 +376,9 @@ pub fn lend_on() -> bool {
 }
 
 /// K/V state `u`, which the block just wrote into its page: held on the device when one of the `next` block's states
-/// (`hold_on`), else written back to the host.
+/// (that block stores it), else written back to the host.
 pub fn write_back<'a, W: DevWord>(k: &mut impl KvStore<'a, W>, ex: &Executor<'a, W>, u: usize, next: &[usize]) -> Result<()> {
-    if hold_on() && next.contains(&u) {
+    if next.contains(&u) {
         k.hold(ex, u)
     } else {
         k.store(ex, u)

@@ -1735,7 +1735,7 @@ fn setup(cfg: &pc_config::Config, ks: &PyKeySource, origin: &Origin, sizes: Size
             let remote = match crate::remote::requested()? {
                 Some(ord) => {
                     let rplans = crate::routes::RoutePlans { splan: &splan, dplan: &dplan, sb_cfgs: &sb_cfgs, cplans: &cplans };
-                    Some(crate::remote::RemoteDev::build(ord, &device, &keys, &ex.compute, &chain, k_max, layout, &spec, &extra, &levels, ocfg, &rplans, side.as_ref().map_or(0, |sl| sl.ev.len()), remote_pcmm.next().flatten(), rspec(1), remote_ccmm.take(), spru.as_ref().filter(|_| crate::remote::spru_on()))?)
+                    Some(crate::remote::RemoteDev::build(ord, &device, &keys, &ex.compute, &chain, k_max, layout, &spec, &extra, &levels, ocfg, &rplans, side.as_ref().map_or(0, |sl| sl.ev.len()), remote_pcmm.next().flatten(), rspec(1), remote_ccmm.take())?)
                 }
                 None => None,
             };
@@ -1743,7 +1743,7 @@ fn setup(cfg: &pc_config::Config, ks: &PyKeySource, origin: &Origin, sizes: Size
             let mut helpers: Vec<crate::remote::RemoteDev> = vec![];
             for (hi, &ord) in crate::remote::helpers()?.iter().enumerate().skip(1) {
                 let rplans = crate::routes::RoutePlans { splan: &splan, dplan: &dplan, sb_cfgs: &sb_cfgs, cplans: &cplans };
-                helpers.push(crate::remote::RemoteDev::build(ord, &device, &keys, &ex.compute, &chain, k_max, layout, &spec, &extra, &levels, ocfg, &rplans, side.as_ref().map_or(0, |sl| sl.ev.len()), remote_pcmm.next().flatten(), rspec(hi as u8 + 1), None, spru.as_ref().filter(|_| crate::remote::spru_on()))?);
+                helpers.push(crate::remote::RemoteDev::build(ord, &device, &keys, &ex.compute, &chain, k_max, layout, &spec, &extra, &levels, ocfg, &rplans, side.as_ref().map_or(0, |sl| sl.ev.len()), remote_pcmm.next().flatten(), rspec(hi as u8 + 1), None)?);
             }
             // the replicas copy between helpers too
             let all: Vec<&crate::remote::RemoteDev> = remote.iter().chain(&helpers).collect();

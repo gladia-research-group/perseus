@@ -317,20 +317,6 @@ impl<'a, W: DevWord> Spru<'a, W> {
         Ok((atob, cs, conjrot))
     }
 
-    /// This route on another device (`arena` / `ctx` / `s` of `dd`): its key material copied over from this one (memory
-    /// of `sd`), its tables built there; unbound (`bind` on that device's keys).
-    ///
-    /// # Safety
-    /// As `DBuf::copy_from_peer`: `s` is ordered after the writes of this route's material, which nothing writes again.
-    pub unsafe fn on_peer<'b, M: DevStrategy<W>>(&self, arena: &'b Arena, ctx: &Context<'_, W, M>, s: &Stream<Compute>, dd: &pc_cuda::Device, sd: &pc_cuda::Device) -> Result<Spru<'b, W>> {
-        let (mut atob, mut cs, mut conjrot) = Spru::<'b, W>::carve_material(arena, ctx, &self.cfg)?;
-        atob.copy_from_peer(s, dd, &self.atob, sd)?;
-        conjrot.copy_from_peer(s, dd, &self.conjrot, sd)?;
-        let words = self.cs.buf.buf.len();
-        cs.buf.buf.copy_from_peer(s, dd, 0, &self.cs.buf.buf, sd, 0, words)?;
-        Spru::from_material(arena, ctx, s, self.cfg, atob, cs, conjrot)
-    }
-
     /// The route from filled key material (`carve_material`): tables, masks and workspaces; no secret involved.
     pub fn from_material<M: DevStrategy<W>>(
         arena: &'a Arena,
