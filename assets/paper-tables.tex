@@ -24,7 +24,7 @@
 % Llama-3.1-8B decode on the degree-47 EvalMod windows (llama31_8b_decode_ctx512_w*, 2026-11-23, GPU 3 alone,
 % scripts/repro/llama_decode.sh PP=500, 2 rounds: medians 6.117 / 6.110 s, 12/12 top-1; its 16-token memory run
 % PC_PT_CACHE=0 peaks at 54497 MiB used, both rounds)
-\newcommand{\llamapf}{53.6}\newcommand{\llamadec}{5.42}\newcommand{\gptpf}{6.04}\newcommand{\gptdec}{1.41}
+\newcommand{\llamapf}{53.6}\newcommand{\llamadec}{5.16}\newcommand{\gptpf}{6.04}\newcommand{\gptdec}{1.41}
 \newcommand{\vitimg}{17.7}\newcommand{\bertin}{7.36}
 % ResNet-20 on CIFAR-10, the default plan resnet20_folded (scripts/repro/resnet20.sh, 2026-11-18, GPU 3 alone: 2 runs of
 % 64 test images, CUDA graphs, medians 0.320 and 0.322 s, 64/64 argmax agreement with the float64 model; peak used 35.5
@@ -50,7 +50,7 @@
 % the first forward after setup); the decode rows at a short context (the repro scripts' 16 tokens), without the
 % optional position cache (PC_PT_CACHE=0), Llama's and Gemma's the GPU's peak used memory over the run (their runner reports no free
 % memory)
-\newcommand{\llamapfmem}{85.1}\newcommand{\llamadecmem}{49.7}\newcommand{\gptpfmem}{59.3}\newcommand{\gptdecmem}{60.8}
+\newcommand{\llamapfmem}{85.1}\newcommand{\llamadecmem}{48.9}\newcommand{\gptpfmem}{59.3}\newcommand{\gptdecmem}{60.8}
 \newcommand{\vitmem}{68.1}\newcommand{\bertmem}{57.9}
 % Two GPUs (PC_REMOTE_DEVICE; GPUs 4+5 alone, PCIe Gen5 on one switch, no NVLink): scripts/repro/* with and without
 % REMOTE=5, Gemma by PERSEUS_DECODER=gemma2_2b llama run_prefill, the Whisper encoder by whisper.run_encoder (4 clips,
@@ -83,7 +83,13 @@
 % PCIe switch (the same 2-GPU Llama command: 4.206 s cross-socket, 4.207-4.273 s on one switch, 2026-12-18/19). Each
 % token class's placement searched by a first run and kept (PERSEUS_DATA/placements); medians of 9 tokens, 9/9 top-1:
 % Llama 4.318 s (1.25x over 5.4185), Gemma 4.418 s (1.18x over 5.2325).
-\newcommand{\tgllamadectwo}{4.32}\newcommand{\tgllamadecx}{1.25}
+% Llama's decode plans cut again with each block's exit refresh landing as high as the next block leaves room for
+% (PLAN_EXIT_RAISE=1, llama31_8b_decode_ctx512_w*: 213 refreshes per token), retimed on the release with 1 GB of spare
+% slots on two GPUs (2026-12-20, Slurm job 6407, GPUs on one PCIe switch, alone; same script and positions): one GPU
+% 5.155 / 5.160 s, two GPUs 4.070 / 4.083 / 4.078 s (1.26x over 5.1575), 9/9 top-1 each, median KL 1.7e-6 to 2.5e-6;
+% Gemma one GPU 5.236 s, two GPUs with 1 GB of spare slots 4.436 / 4.420 s and with 2 GB 4.414 / 4.437 s, so its rows
+% stay; the Llama 16-token memory run PC_PT_CACHE=0 peaks at 50047 MiB used (nvidia-smi every 0.5 s), 15/16 top-1.
+\newcommand{\tgllamadectwo}{4.08}\newcommand{\tgllamadecx}{1.26}
 \newcommand{\tggemmadectwo}{4.42}\newcommand{\tggemmadecx}{1.18}
 \newcommand{\oursrow}{\rowcolor{ours}}
 \newcommand{\oc}{\cellcolor{ours}}
