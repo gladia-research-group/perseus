@@ -22,11 +22,6 @@
     {
       "type": "bootstrap_after_node",
       "node_op": "add",
-      "target_var": "sc_blk3_1"
-    },
-    {
-      "type": "bootstrap_after_node",
-      "node_op": "add",
       "target_var": "sc_blk3_2"
     },
     {
@@ -36,8 +31,8 @@
     },
     {
       "type": "bootstrap_after_node",
-      "node_op": "mult",
-      "target_var": "sc_blk3_ln1_3"
+      "node_op": "add",
+      "target_var": "sc_blk3_ln2_2"
     },
     {
       "type": "bootstrap_after_node",
@@ -56,7 +51,6 @@
   "hint_fire": [],
   "hint_decisions_bound": true,
   "rescale_after": [
-    "sc_blk3_1",
     "sc_blk3_2",
     "sc_blk3_down_10",
     "sc_blk3_down_11",
@@ -135,6 +129,7 @@
     "sc_blk3_ln1_33",
     "sc_blk3_ln2_15",
     "sc_blk3_ln2_18",
+    "sc_blk3_ln2_2",
     "sc_blk3_ln2_21",
     "sc_blk3_ln2_24",
     "sc_blk3_ln2_27",
@@ -219,33 +214,31 @@
     "sc_blk3_softmax_55": 256
   },
   "correction_factor": {
-    "sc_blk3_1": 7,
     "sc_blk3_2": 6,
     "sc_blk3_gateup_2125": 5,
-    "sc_blk3_ln1_3": 9,
+    "sc_blk3_ln2_2": 8,
     "sc_blk3_softmax_55": 9,
     "sc_blk3_softmax_82": 8
   },
   "raise_drop": {
-    "sc_blk3_1": 1,
+    "sc_blk3_2": 1,
     "sc_blk3_gateup_2125": 5,
-    "sc_blk3_ln1_3": 3,
+    "sc_blk3_ln2_2": 1,
     "sc_blk3_softmax_55": 5
   },
   "real_route": [
-    "sc_blk3_1",
     "sc_blk3_2",
     "sc_blk3_gateup_2125",
-    "sc_blk3_ln1_3"
+    "sc_blk3_ln2_2"
   ],
   "summary": {
-    "num_placements": 5,
+    "num_placements": 4,
     "num_hint_bootstraps": 0,
     "num_hints_total": 6,
     "num_deliberate_bootstrap_nodes": 2,
     "final_named_levels": {
-      "sc_blk3_ln1_1": 44,
-      "sc_blk3_ln1_2": 44,
+      "sc_blk3_ln1_1": 28,
+      "sc_blk3_ln1_2": 28,
       "sc_blk3_ln1_3": 30,
       "sc_blk3_ln1_4": 30,
       "sc_blk3_ln1_5": 30,
@@ -3889,8 +3882,8 @@
       "sc_blk3_outproj_1070": 48,
       "sc_blk3_outproj_1071": 48,
       "sc_blk3_outproj_1072": 48,
-      "sc_blk3_1": 26,
-      "sc_blk3_ln2_1": 26,
+      "sc_blk3_1": 48,
+      "sc_blk3_ln2_1": 48,
       "sc_blk3_ln2_2": 26,
       "sc_blk3_ln2_3": 28,
       "sc_blk3_ln2_4": 28,
@@ -10373,12 +10366,12 @@
       "sc_blk3_down_2123": 48,
       "sc_blk3_down_2124": 48,
       "sc_blk3_down_2125": 48,
-      "sc_blk3_2": 24,
-      "sc_blk3_3": 24
+      "sc_blk3_2": 26,
+      "sc_blk3_3": 26
     },
     "final_named_degs": {
-      "sc_blk3_ln1_1": 2,
-      "sc_blk3_ln1_2": 2,
+      "sc_blk3_ln1_1": 1,
+      "sc_blk3_ln1_2": 1,
       "sc_blk3_ln1_3": 1,
       "sc_blk3_ln1_4": 2,
       "sc_blk3_ln1_5": 2,
@@ -14022,8 +14015,8 @@
       "sc_blk3_outproj_1070": 2,
       "sc_blk3_outproj_1071": 2,
       "sc_blk3_outproj_1072": 2,
-      "sc_blk3_1": 1,
-      "sc_blk3_ln2_1": 1,
+      "sc_blk3_1": 2,
+      "sc_blk3_ln2_1": 2,
       "sc_blk3_ln2_2": 1,
       "sc_blk3_ln2_3": 1,
       "sc_blk3_ln2_4": 2,
@@ -20509,107 +20502,91 @@
       "sc_blk3_2": 1,
       "sc_blk3_3": 1
     },
-    "total_bootstraps": 7,
+    "total_bootstraps": 6,
     "num_weight_levels": 5,
     "exit_var": "sc_blk3_3",
-    "exit_level": 24,
+    "exit_level": 26,
     "exit_deg": 1,
     "bts_quality": {
       "err_target": 0.01,
       "table_measured": true,
-      "num_sites": 5,
+      "num_sites": 4,
       "predicted_rel_err": {
-        "median": 0.002975708419391328,
-        "p90": 0.005080970118615253,
-        "p99": 0.005080970118615253,
-        "max": 0.005080970118615253
+        "median": 0.003066977507739813,
+        "p90": 0.005080969574181248,
+        "p99": 0.005080969574181248,
+        "max": 0.005080969574181248
       },
       "num_sites_missing_target": 0,
       "cf_histogram": {
         "5": 1,
         "6": 1,
-        "7": 1,
-        "8": 1,
-        "9": 2
+        "8": 2,
+        "9": 1
       },
       "out_level_histogram": {
-        "24": 1,
-        "26": 1,
-        "30": 1,
+        "26": 2,
         "34": 2
       },
       "num_offset": 0,
       "num_prescale": 0,
       "num_raise_drop": 4,
-      "num_real_route": 4,
+      "num_real_route": 3,
       "num_sparse": 1,
       "worst_sites": [
         {
           "var": "sc_blk3_2",
-          "rel_err": 0.005080970118615253,
-          "max_abs": 0.8892401342365684,
+          "rel_err": 0.005080969574181248,
+          "max_abs": 0.889240086594822,
           "pack_period": null,
           "step": "blk3"
         },
         {
-          "var": "sc_blk3_1",
-          "rel_err": 0.004220250972435572,
-          "max_abs": 0.9770916326895328,
+          "var": "sc_blk3_ln2_2",
+          "rel_err": 0.003066977507739813,
+          "max_abs": 1.9541830891243706,
           "pack_period": null,
-          "step": "blk3"
-        },
-        {
-          "var": "sc_blk3_ln1_3",
-          "rel_err": 0.002975708419391328,
-          "max_abs": 4.352426664126017,
-          "pack_period": 32768,
-          "step": "blk3.ln_1"
+          "step": "blk3.ln_2"
         },
         {
           "var": "sc_blk3_gateup_2125",
-          "rel_err": 0.002501348514555424,
-          "max_abs": 0.29846347544702134,
+          "rel_err": 0.0025013487083900944,
+          "max_abs": 0.2984634808642441,
           "pack_period": 32768,
           "step": "blk3.gate_up"
         },
         {
           "var": "sc_blk3_softmax_55",
-          "rel_err": 0.00010899913545354079,
-          "max_abs": 1.0865573345418706,
+          "rel_err": 0.00010899913452135555,
+          "max_abs": 1.0865573350500468,
           "pack_period": 256,
           "step": "blk3.softmax"
         }
       ],
       "placed_input_level_hist": {
         "46": 1,
-        "48": 1,
         "50": 2,
         "52": 1
       },
       "raise_drop_hist": {
-        "1": 2,
-        "3": 1,
+        "1": 3,
         "5": 1
       },
-      "raise_drop_skipped": {
-        "no_slack": 1
-      },
+      "raise_drop_skipped": {},
       "blind_branches": {
         "count": 0,
         "vars": []
       },
       "placed_input_levels": {
-        "sc_blk3_1": 48.0,
         "sc_blk3_2": 48.0,
         "sc_blk3_gateup_2125": 44.0,
-        "sc_blk3_ln1_3": 46.0,
+        "sc_blk3_ln2_2": 48.0,
         "sc_blk3_softmax_55": 50.0
       },
       "placed_input_degs": {
-        "sc_blk3_1": 2,
         "sc_blk3_2": 2,
         "sc_blk3_gateup_2125": 2,
-        "sc_blk3_ln1_3": 2,
+        "sc_blk3_ln2_2": 2,
         "sc_blk3_softmax_55": 2
       },
       "env_cap": {
