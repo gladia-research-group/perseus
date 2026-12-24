@@ -6,7 +6,7 @@
   inv_sqrt  Chebyshev seed + Newton on the pre-scaled statistic c^2 z (refit_norm_cheb.fit_site)
   recip     Goldschmidt from the Chebyshev-optimal linear seed on [lo, hi]
   exp       one Chebyshev series of exp((x / 2 - c) 2^-r) (x = 2 s, the split's)
-  silu      THOR composite (examples/llama/calibrate.fit_silu) in the Chebyshev basis
+  silu      THOR composite (decoder/calibrate.fit_silu) in the Chebyshev basis
   ln        the LayerNorm's NormCfg (center scale, the inverse sqrt's seed + Newton) for blocked.norm_blocked
 
     .venv/bin/python -m perseus.examples.sana.fit --stats stats_ref.npz --out configs.json
@@ -217,7 +217,7 @@ def fit_exp(lo, hi, c, rounds, target=1e-9, max_deg=63):
 
 def fit_silu_site(gmax, safety=1.5, d1=31, d2=27):
     from perseus.calibrate.thor_to_cheb import convert_site
-    from perseus.examples.llama.calibrate import fit_silu
+    from perseus.decoder.calibrate import fit_silu
     s = fit_silu(gmax, safety, d1, d2)
     convert_site(s, "silu")
     return s
@@ -252,7 +252,7 @@ def fit_gelu_clip(xmax, C=10.0, degs=(15, 15, 15, 27), eps_bits=11):
 
 def calibrate_text(summ_g, summ_s):
     """The caption stage's sites: Gemma's final norm (g.norm, stats.py --gemma) and the caption projection's (ref.py:
-    caption.*). Gemma's layers are the general encoder's (examples/llama/encoder: examples/llama/calibrate.py
+    caption.*). Gemma's layers are the general encoder's (decoder/encoder: decoder/calibrate.py
     --first 207, its own configs: impl_text.TEXT_CONFIGS)."""
     cfg = {"ln": {}}
     st = summ_g["g.norm"]

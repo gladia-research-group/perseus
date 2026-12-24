@@ -29,6 +29,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from perseus.settings import switch
 from . import levers
 
 _NOT_CT = ("pt_", "const(", "rot(", "hint_lev(", "lvl_cap(")
@@ -36,7 +37,7 @@ SCHEDULE = "siblings"                    # the runs' (impl.prefill.PlannedPrefil
 
 
 def recipe(G):
-    r = {k: os.environ.get(k, v) for k, v in levers.RECIPE.items()}
+    r = {k: switch(k, v) for k, v in levers.RECIPE.items()}
     if (G / "pcmm_stamps.json").exists():
         r["PLAN_PCMM_STAMPS"] = str(G / "pcmm_stamps.json")
     return r
@@ -104,7 +105,7 @@ class Binder:
         deep = max(emap.values(), key=lambda v: v[0] + (2 if v[1] == 2 else 0))
         o = f"{self.out}__m{b}"
         env = dict(os.environ, **self.recipe, PYTHONPATH=str(self.repo / "python"),
-                   PYTHON=os.environ.get("PYTHON", sys.executable), BLOCKS_ENTRY_LEVEL=str(deep[0]),
+                   PYTHON=switch("PYTHON", sys.executable), BLOCKS_ENTRY_LEVEL=str(deep[0]),
                    BLOCKS_ENTRY_DEG=str(deep[1]), PLAN_ENTRY_MAP=str(self.tmp / f"map{b}.json"))
         with open(self.tmp / f"s{b}.log", "w") as log:
             r = subprocess.run(["bash", str(self.repo / "python/perseus/examples/gpt2/make_plan.sh"), str(t), o],
@@ -243,7 +244,7 @@ class Binder:
         os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
         levers.runtime(str(self.D), [])
         from perseus import _pc
-        from perseus.examples.bert.planned import plan_config
+        from perseus.runner.planned import plan_config
         from perseus.plan.placer.planner import _stage_outputs, stage_n_inputs, stage_outputs_ordered
         from .planned import program_digest
         cfg = plan_config(str(self.D), False)

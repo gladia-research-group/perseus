@@ -83,6 +83,8 @@ def fit_sink(top, low, base, kmax, tau, margin, lo_margin=0.05, d0=5.0, tgt=1e-3
     ustar, ulo = float(top.max()), float(low.min())
     U = margin * ustar
     lo = ulo - lo_margin * (U - ulo)
+    if U - lo < 1e-3:       # a layer without query or key weights: every score 0
+        U, lo = 0.5, -0.5
     W = U - lo
     delta2 = next_pow2(ustar / tau)
     delta1 = max(next_pow2(W / (d0 * delta2)), 1)

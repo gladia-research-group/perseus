@@ -20,6 +20,7 @@ import time
 
 import numpy as np
 
+from perseus.settings import switch
 from . import weights as _W
 
 _ENV0 = dict(os.environ)          # the launch env: the encoder's process starts from it, not from the decoder's switches
@@ -35,7 +36,7 @@ DEC_ENTRY = (26, 2)
 def decoder_env(plan=None, sets=(), device=None):
     """The decode's session env: the plan's runtime switches (default DECODE_TEMPLATE's), the complex payload, the
     cachemir_complex packing; `sets` KEY=VALUE overrides. Returns the overrides applied."""
-    from perseus.examples.gpt2 import env
+    from perseus.runner import env
     over = {**env.plan_runtime(plan or DECODE_TEMPLATE, "n32"), "GPT2_PACKING": "cachemir_complex",
             **dict(kv.split("=", 1) for kv in sets)}
     env.export_env(device, chain="n32", CKKS_COMPLEX="1", **over)
@@ -44,12 +45,12 @@ def decoder_env(plan=None, sets=(), device=None):
 
 def fake_decoder(a):
     """The decoder on the CPU twin: (model, inf); a capture's session when a.capture (at position a.capture_pos)."""
-    from perseus.examples.gpt2 import env
+    from perseus.runner import env
     from perseus.impl import config, fake, fakecap
     from .decoder import WhisperDecoder
     from .run_encoder import dims
     from . import weights as W
-    cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    cvd = switch("CUDA_VISIBLE_DEVICES", "")
     over = decoder_env(a.plan, a.set, getattr(a, "device", None))
     # the twin alone (a check, a capture) hides the GPUs; a planned run's twin keeps the device the run uses
     os.environ["CUDA_VISIBLE_DEVICES"] = "" if (a.fake or getattr(a, "capture", None)) else cvd
@@ -210,12 +211,13 @@ def client_secret():
     """The client's secret (ClientSecret.to_bytes()): the encoder's and the decoder's sessions generate their keys from
     it, so the encoder's ciphertexts are the decoder's (one client, one key)."""
     from perseus import _pc
-    return _pc.ClientSecret.generate(chain=os.environ.get("CHAIN_PRESET") or "n32").to_bytes()
+    return _pc.ClientSecret.generate(chain=switch("CHAIN_PRESET") or "n32").to_bytes()
 
 
 def encoder_caches(plan, files, device=None, work_dir=None, secret=None):
     """The encrypted encoder's cross caches of `files` (run_encoder.export_caches) from a spawned process (its env
-    and its session apart from the decoder's): {file: [limbs]}, each state as the plan hands it (XKV_METAS)."""
+    and its session apart from the decoder's): ({file: [limbs]}, {file: seconds}), each state as the plan hands it
+    (XKV_METAS)."""
     import multiprocessing as mp
     cur = dict(os.environ)
     os.environ.clear()
@@ -228,20 +230,28 @@ def encoder_caches(plan, files, device=None, work_dir=None, secret=None):
         os.environ.update(cur)
 
 
-def import_cts(run, model, b, limbs):
-    """Block b's cross cache states imported into the decoder's session from the encoder's limbs, {cache key: Ct}
-    (the same chain: the limbs are residues of the same primes)."""
-    from perseus import _pc
-    top = _pc.chain_limbs(run.cfg["chain.preset"]) - 1
+def import_pool(run, model):
+    """The decoder session's ciphertexts the cross cache states are imported into, {(block, cache key): Ct}: one per
+    state at the twin's (level, deg), encrypted once per session, overwritten in place for every clip (import_cts)."""
+    pool = {}
+    for b in range(model.n_layers):
+        for c, k in zip(*model.xkv[b].cts(f"impl.b{b}.x")):
+            pool[b, k] = run.fhe.encrypt(np.zeros(model.rt.dims.N, dtype=np.complex128), int(c.level),
+                                         int(c.noise_deg))
+    return pool
+
+
+def import_cts(run, model, b, limbs, pool):
+    """Block b's cross cache states imported into the decoder's session (`pool`'s ciphertexts, import_pool) from the
+    encoder's limbs (uint64), {cache key: Ct} (the same chain: the limbs are residues of the same primes)."""
     cts, keys = model.xkv[b].cts(f"impl.b{b}.x")
     out = {}
     for c, k, x in zip(cts, keys, limbs):
-        ct = run.fhe.encrypt(np.zeros(model.rt.dims.N, dtype=np.complex128), top - x["level"], x["noise_level"])
-        run.fhe.import_limbs(ct, x["c0"].astype(np.uint64), x["c1"].astype(np.uint64), x["noise_factor"],
-                             x["noise_level"])
-        if (int(ct.level), int(ct.deg)) != (int(c.level), int(c.noise_deg)):
-            raise RuntimeError(f"block {b} {k}: the encoder hands it at ({ct.level}, {ct.deg}), the decoder reads it at "
+        ct = pool[b, k]
+        if int(x["noise_level"]) != int(c.noise_deg):      # a level apart, import_limbs refuses the limbs
+            raise RuntimeError(f"block {b} {k}: the encoder hands it at deg {x['noise_level']}, the decoder reads it at "
                                f"({c.level}, {c.noise_deg}): re-capture the decoder with --enc-plan")
+        run.fhe.import_limbs(ct, x["c0"], x["c1"], x["noise_factor"], x["noise_level"])
         out[k] = ct
     return out
 
@@ -250,13 +260,16 @@ def transcribe(run, model, dmodel, rows, n_new, log=print, ref=None, check=None)
     """One utterance on the planned run (its cross caches given): the forced start's rows, then per token CutMax's
     argmax fed back encrypted until end-of-text or n_new tokens. Returns (the tokens, the client's decryptions of z;
     each token's server seconds: its forward from the feedback's issue to drained on the device, plus its argmax drained,
-    the client's decryptions apart); `ref`: the float greedy transcript to report against, `check(pos, logits, out)`:
-    a debug hook."""
+    the client's decryptions apart; the forced start's positions before the first token's, drained); `ref`: the float
+    greedy transcript to report against, `check(pos, logits, out)`: a debug hook."""
     gen, P = model.gen, len(model.gen.start)
+    run.fhe.device_sync()
+    t0 = time.time()
     for p in range(P - 1):
         run.token(p, rows, argmax=True)
     run.fhe.device_sync()
     ts = time.time()
+    forced = ts - t0
     reg, _ = run.token(P - 1, rows, argmax=True)
     out, server = [], []
     for j in range(n_new):
@@ -283,20 +296,22 @@ def transcribe(run, model, dmodel, rows, n_new, log=print, ref=None, check=None)
             f"{zdec[cm]:.3f} {'OK' if tok == want else 'MISS'} server {server[-1]:.2f}s")
         if tok == gen.eot:
             break
-    return out, server
+    return out, server, forced
 
 
 def run_planned(a, log=lambda *x: print(*x, flush=True)):
     """The decoder planned on the device over the clips, the cross caches the encrypted encoder's (--enc-plan) or the
     float encoder's (encrypted as public values); each transcript checked against the float greedy (and scored against
     --refs). With the encoder, the clips go in chunks of --chunk: the encoder's session over a chunk, closed, then the
-    decoder's over it (both do not fit on one GPU; a chunk's handed states stay in host memory)."""
+    decoder's over it (both do not fit on one GPU; a chunk's handed states stay in host memory). With the encoder,
+    each clip's server wall end to end: the encoder's forward, the hand-off's export and import (the uint32 narrowing
+    and widening for the pipe between the two processes apart), the forced start, the tokens (transcribe's)."""
     from perseus import _pc
     from perseus._paths import resolve
     from . import score as S
     from . import weights as W
     from .decoder import WhisperDecoder
-    work = a.work_dir or os.path.join(os.environ.get("PC_WORK_DIR", "/tmp"), f"whisper_dec_{os.getpid()}")
+    work = a.work_dir or os.path.join(switch("PC_WORK_DIR", "/tmp"), f"whisper_dec_{os.getpid()}")
     secret = client_secret() if a.enc_plan else None
     model, _inf = fake_decoder(a)
     gen = model.gen
@@ -305,30 +320,41 @@ def run_planned(a, log=lambda *x: print(*x, flush=True)):
     n_new = min(a.tokens or a.max_new, a.max_new, max_new(model))
     rows = teacher_rows(model, [gen.eot] * n_new)      # the forced start's rows, then placeholders the twin records
     refs = S.references(a.refs) if a.refs else None
-    res, rates, texts = [], [], []
+    res, rates, texts, walls = [], [], [], []
     step = a.chunk if a.enc_plan else len(a.clips)
     for c0 in range(0, len(a.clips), step):
         chunk = a.clips[c0:c0 + step]
-        handed = None
+        handed = pool = None
         if a.enc_plan:      # the encrypted encoder first, in a process and a device session of its own
             t0 = time.time()
-            handed = encoder_caches(resolve(a.enc_plan), chunk, a.device, os.path.join(work, "encoder"), secret)
+            handed, times = encoder_caches(resolve(a.enc_plan), chunk, a.device, os.path.join(work, "encoder"), secret)
             log(f"[asr] encoder: {len(handed)} clips' cross caches handed over in {time.time() - t0:.0f}s (incl. setup)")
         run = planned_run(model, a.plan, rows, work, log, debug=a.debug, secret=secret)
         # the client's decrypt helpers on the device session, at the model's geometry (the session's default: GPT-2's)
         dmodel = WhisperDecoder(run.fhe, model.store, model.cfgs, core=_pc, kv_offload=False, dims=model.rt.dims)
+        if handed is not None:
+            pool = import_pool(run, model)
         for clip in chunk:
             enc_out, ref = first if clip == a.clips[0] else utterance(model, clip, a.max_new)
             if handed is not None:
-                vecs = handed[clip]
+                t0 = time.time()          # back to uint64 (import_limbs reads uint64): the pipe's, apart
+                vecs = [{**x, "c0": x["c0"].astype(np.uint64), "c1": x["c1"].astype(np.uint64)}
+                        for x in handed.pop(clip)]
+                widen = time.time() - t0
             else:
                 vecs = [np.nan_to_num(re) + 1j * np.nan_to_num(im) for K, V in W.cross_kv(model.store, enc_out)
                         for re, im in W.cross_cache_ref(K, V, len(enc_out), model.rt.dims)]
             per = len(vecs) // model.n_layers
+            run.fhe.device_sync()
+            t0 = time.time()
             for b in range(model.n_layers):
                 run.kv_first.pop(b, None)        # the last utterance's states freed first: the pool holds one set
                 part = vecs[b * per:(b + 1) * per]
-                run.give_kv(b, import_cts(run, model, b, part) if handed is not None else cross_cts(run, model, b, part))
+                run.give_kv(b, import_cts(run, model, b, part, pool) if handed is not None else
+                            cross_cts(run, model, b, part))
+            run.fhe.device_sync()
+            imported = time.time() - t0
+            del vecs
             check = None
             if a.debug:                  # the device logits' top 3 against the float model's at each position
                 def check(pos, lg, out, enc_out=enc_out):
@@ -337,12 +363,19 @@ def run_planned(a, log=lambda *x: print(*x, flush=True)):
                     log(f"[asr:debug] pos {pos} device top {top(lg)} float top {top(fl)}")
             log(f"[asr] {os.path.basename(clip)}: float greedy {len(ref)} tokens; device free "
                 f"{run.fhe.mem_info()[0] / 2 ** 30:.1f} GB")
-            out, server = transcribe(run, model, dmodel, rows, n_new, log, ref, check)
+            out, server, forced = transcribe(run, model, dmodel, rows, n_new, log, ref, check)
             k = min(len(out), len(ref))
             same = out[:k] == ref[:k]
             rates.extend(server)
             log(f"[asr] {os.path.basename(clip)}: {len(out)} tokens {'IDENTICAL' if same else 'DIFFER'} to the float "
                 f"greedy over {k}; {np.median(server):.2f} s/token (server, median)")
+            if handed is not None:
+                tm = times[clip]
+                walls.append((tm["encoder_s"], tm["export_s"], imported, forced, sum(server)))
+                log(f"[asr] {os.path.basename(clip)}: e2e {sum(walls[-1]):.2f}s = encoder {tm['encoder_s']:.2f} + export "
+                    f"{tm['export_s']:.2f} + import {imported:.2f} + forced start {forced:.2f} + {len(server)} tokens "
+                    f"{sum(server):.2f} (server; the pipe's narrowing {tm['narrow_s']:.2f} + widening {widen:.2f} "
+                    f"apart{'; the encoder session first: its CUDA graphs captured' if clip == chunk[0] else ''})")
             cid = S.clip_id(clip)
             texts.append(((refs or {}).get(cid), S.text(out), S.text(ref)))
             log(f"[asr] {cid} encrypted: {texts[-1][1]}")
@@ -352,12 +385,15 @@ def run_planned(a, log=lambda *x: print(*x, flush=True)):
                 log(f"[asr] {cid} reference: {texts[-1][0]}")
             res.append(same)
         run.close()
-        del run, dmodel, handed        # the session's device memory goes with its last holder: the next chunk's
+        del run, dmodel, handed, pool  # the session's device memory goes with its last holder: the next chunk's
         gc.collect()                   # encoder session needs the GPU
     scored = [t for t in texts if t[0] is not None]
     wers = (f" WER encrypted {S.wer([(r, e) for r, e, _ in scored]):.2f} % float "
             f"{S.wer([(r, f) for r, _, f in scored]):.2f} % over {len(scored)} clips" if scored else "")
-    log(f"[asr] SUMMARY clips={len(res)} identical={sum(res)} s/token median={np.median(rates):.2f} (server, {len(rates)} tokens){wers}")
+    med = np.median(walls, axis=0) if walls else None
+    e2e = (f" e2e median={np.median([sum(w) for w in walls]):.2f}s/clip (encoder {med[0]:.2f} export {med[1]:.2f} "
+           f"import {med[2]:.2f} forced start {med[3]:.2f} tokens {med[4]:.2f})" if walls else "")
+    log(f"[asr] SUMMARY clips={len(res)} identical={sum(res)} s/token median={np.median(rates):.2f} (server, {len(rates)} tokens){e2e}{wers}")
     return 0 if all(res) else 1
 
 
@@ -405,7 +441,7 @@ def main(argv=None, clips=None):
     a.clips = list(clips_given) if clips_given else select(a.audio, a.n, spread=a.spread, max_s=W.MAX_CLIP_S)
     if a.fake or a.capture:
         return capture(a) if a.capture else run_fake(a)
-    from perseus.examples.gpt2.run_decode import gpu_busy
+    from perseus.runner.env import gpu_busy
     busy = gpu_busy(a.device)
     if busy and not a.force:
         print(f"GPU {a.device} has other processes: {busy}; refusing (use --force)", file=sys.stderr)

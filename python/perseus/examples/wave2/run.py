@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import sys
 
+from perseus.settings import switch
 from perseus.examples.mathlib import run as base
 
 from . import tasks as T
@@ -63,10 +64,10 @@ def run_auto(a, argv):
     subprocess.run([*me, *cap, *noise, "--fake", "--capture", graph], check=True, env=cpu)
     bp = os.path.join(ASSETS, "bootstrap_placements")
     name = os.path.relpath(plan, bp)
-    pe = os.environ.get("PLAN_ERR_TARGET", "1e-3")
-    band = os.environ.get("PLAN_DELIBERATE_BAND_CF", "1")     # code refreshes past the default CF's band: priced
+    pe = switch("PLAN_ERR_TARGET", "1e-3")
+    band = switch("PLAN_DELIBERATE_BAND_CF", "1")     # code refreshes past the default CF's band: priced
     caps = [os.environ["PLAN_HARD_ENV_CAP"]] if "PLAN_HARD_ENV_CAP" in os.environ else ["1", "0"]
-    for recut in (os.environ.get("PLAN_DRIFT_RECUT", "0"), "1"):
+    for recut in (switch("PLAN_DRIFT_RECUT", "0"), "1"):
         for cap_ in caps:
             r = subprocess.run(["bash", os.path.join(PKG, "examples", "gpt2", "make_plan.sh"), graph, name],
                                env=dict(cpu, PLAN_SPARSE_SLOTS=a.sparse, PYTHON=sys.executable, PLAN_HARD_ENV_CAP=cap_,

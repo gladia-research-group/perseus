@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 
 import networkx as nx
 
+from perseus.settings import switch
 from .ir import Graph, Node, is_kv_cache_read
 from .refresh import RefreshPlanner, RefreshSpec
 from .sim import Budget, SimResult, simulate
@@ -35,19 +36,19 @@ def refresh_env_cap(step: str | None = None, route: int | None = None) -> float:
     import os as _os
     caps = []
     if route is not None:
-        for kv in (_os.environ.get("PLAN_REFRESH_ENV_CAP_ROUTES") or "").split(","):
+        for kv in (switch("PLAN_REFRESH_ENV_CAP_ROUTES") or "").split(","):
             r, _, c = kv.partition(":")
             if c.strip() and int(r) == route:
                 caps.append(float(c))
     if step:
         bare = step.split(".", 1)[1] if step.startswith("blk") and "." in step else step
-        for kv in (_os.environ.get("PLAN_REFRESH_ENV_CAP_STEPS") or "").split(","):
+        for kv in (switch("PLAN_REFRESH_ENV_CAP_STEPS") or "").split(","):
             name, _, c = kv.partition(":")
             if name.strip() and c.strip() and name.strip() in bare:
                 caps.append(float(c))
     if caps:
         return min(caps)
-    e = _os.environ.get("PLAN_REFRESH_ENV_CAP")
+    e = switch("PLAN_REFRESH_ENV_CAP")
     if e and e.strip():
         try:
             return float(e)
@@ -328,7 +329,7 @@ class Placer:
         if not hasattr(self, "_forced"):
             self._forced = set(self.placed)
         import os as _os
-        _ov = _os.environ.get("PLAN_HARD_ENV_CAP")
+        _ov = switch("PLAN_HARD_ENV_CAP")
         if _ov in ("0", "1"):
             self._env_cap_hard = (_ov == "1")
             return self._run_with_hint_veto()
@@ -391,7 +392,7 @@ class Placer:
         """
         res = self._run_once()
         import os as _os
-        if _os.environ.get("PLAN_HINT_ENV_VETO") != "1" or not self.hint_veto:
+        if switch("PLAN_HINT_ENV_VETO") != "1" or not self.hint_veto:
             return res
         for _ in range(passes):
             deep = [v for v in self._deep_hints(res) if v not in self.vetoed_hints]
@@ -416,7 +417,7 @@ class Placer:
                  self.ever_eligible, self.ever_pressured) = (set(saved_state[0]),
                     set(saved_state[1]), set(saved_state[2]), set(saved_state[3]))
                 if self.verbose:
-                    log.info(f"[plan] veto refusal: {str(_e)[:700]} | deep={deep}") if _os.environ.get("PLAN_DEBUG_SITES") == "1" else None
+                    log.info(f"[plan] veto refusal: {str(_e)[:700]} | deep={deep}") if switch("PLAN_DEBUG_SITES") == "1" else None
                     log.info(f"[plan] hint veto taken back for {len(deep)} hint(s): the cut "
                              "cannot cover the branch, so the deep hint stays")
                 return self._run_once()
@@ -433,7 +434,7 @@ class Placer:
 
         max_iters = 2 * len(self.g.nodes)
         import os as _os
-        recut = _os.environ.get("PLAN_DRIFT_RECUT") == "1" and self._env_cap_hard
+        recut = switch("PLAN_DRIFT_RECUT") == "1" and self._env_cap_hard
         for it in range(max_iters):
             sim = self._sim()
             if not sim.over_budget:
@@ -509,7 +510,7 @@ class Placer:
         room), a sparse site past it is refused like a dense one.
         """
         import os as _os
-        sparse = _os.environ.get("PLAN_ENV_EFFECTIVE") == "1"
+        sparse = switch("PLAN_ENV_EFFECTIVE") == "1"
         out = []
         for v in self.placed:
             p = self.g.producer_of.get(v)
@@ -541,7 +542,7 @@ class Placer:
         target: dict[str, float] = {}
         over_idx = {i for i, _ in sim.over_budget}
         import os as _os
-        env_eff = _os.environ.get("PLAN_ENV_EFFECTIVE") == "1"
+        env_eff = switch("PLAN_ENV_EFFECTIVE") == "1"
         for i, _ in sim.over_budget:
             n = g.nodes[i]
             B = self.budget.node_budget(
@@ -681,7 +682,7 @@ class Placer:
                     for i, _ in list(sim.over_budget)[:6]]
             finite = [v for v in sorted(in_net)
                       if not self.refresh.spec(v).hopeless and not self._forbidden(v)][:8]
-            if _os.environ.get("PLAN_DEBUG_SITES") == "1":
+            if switch("PLAN_DEBUG_SITES") == "1":
                 inf_g = nx.DiGraph([(a, b) for a, b, c in F.edges(data="capacity") if c == float("inf")])
                 try:
                     path = nx.shortest_path(inf_g, "S", "T")

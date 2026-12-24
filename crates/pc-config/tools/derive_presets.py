@@ -65,9 +65,9 @@ FLOW = r'''
 import json, os, sys
 plan, flow = sys.argv[1], sys.argv[2]
 if flow.startswith("gpt2"):
-    from perseus.examples.gpt2 import env
+    from perseus.runner import env
 else:
-    from perseus.examples.llama import env
+    from perseus.decoder import env
 from perseus.impl import fakecap
 if flow == "gpt2_decode":
     over = {**env.plan_runtime(plan, "n32"), "GPT2_PACKING": "cachemir_complex"}

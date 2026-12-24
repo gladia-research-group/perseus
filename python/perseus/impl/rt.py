@@ -9,16 +9,16 @@ records each site's use levels; later steps are staged at those levels; unstaged
 from __future__ import annotations
 
 import hashlib
-import os
 import re
 
 import numpy as np
 
+from perseus.settings import switch_on
 from .layout import Dims
 
 
 # IMPL_MASK_SUM=1: masked inner sums (the SinC conversions) as one fused call (rt.mult_mask_sum)
-_MASK_SUM = os.environ.get("IMPL_MASK_SUM", "0") not in ("", "0")
+_MASK_SUM = switch_on("IMPL_MASK_SUM", at_import=True)
 
 class Rt:
     def __init__(self, ops, dims: Dims):
@@ -37,7 +37,7 @@ class Rt:
         # earlier step issues more ops (the q.K^T over a cache with more groups)
         # (the op ORDER changes the scoping implies, e.g. attention's late pair pack, follow the
         # request even on a session without the binding, so the fake mirrors the device's stream)
-        self.scoped_names_requested = os.environ.get("IMPL_SCOPED_NAMES", "0") not in ("", "0")
+        self.scoped_names_requested = switch_on("IMPL_SCOPED_NAMES")
         self.scoped_names = (self.scoped_names_requested
                              and hasattr(getattr(ops, "fhe", None), "graph_scope"))
         if self.scoped_names and hasattr(ops.fhe, "graph_scope_strict"):
@@ -215,7 +215,7 @@ class Rt:
 
 # PF_NVTX_STEPS=1 (diagnostic): an NVTX range per step (torch's NVTX binding), for nsys per-step GPU time
 _NVTX = None
-if os.environ.get("PF_NVTX_STEPS", "0") not in ("", "0"):
+if switch_on("PF_NVTX_STEPS", at_import=True):
     from torch.cuda import nvtx as _NVTX
 
 

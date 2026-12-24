@@ -178,7 +178,7 @@ def test_threshold(method):
 
 @pytest.fixture(scope="module")
 def twin():
-    from perseus.examples.gpt2 import env
+    from perseus.runner import env
     from perseus.impl import fakecap
     from perseus.impl.layout import Dims
     from perseus.impl.ops import FheOps

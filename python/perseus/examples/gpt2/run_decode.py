@@ -13,18 +13,7 @@ import os
 import sys
 import time
 
-
-def gpu_busy(device=None):
-    import subprocess
-    from .env import physical_device
-    try:
-        out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,used_memory",
-                              "--format=csv,noheader", "-i", physical_device(device)],
-                             capture_output=True, text=True, timeout=20).stdout.strip()
-    except Exception:
-        return None
-    # this process's own context (an earlier run in the same process, e.g. a test session) is not another process
-    return [l for l in out.splitlines() if l.strip() and l.split(",")[0].strip() != str(os.getpid())]
+from perseus.settings import switch, switch_on
 
 
 class _Closer:
@@ -47,7 +36,7 @@ def _planned(a, rmodel, cfgs, store, inputs, gt_logits, on_token):
     if a.no_graphs:
         cfg["exec.use_graphs"] = False
     keys = _pc.KeySource.generate([], conj=True, layout=a.key_layout)
-    work = a.work_dir or os.path.join(os.environ.get("PC_WORK_DIR", "/tmp"), f"m7c_ref_{os.getpid()}")
+    work = a.work_dir or os.path.join(switch("PC_WORK_DIR", "/tmp"), f"m7c_ref_{os.getpid()}")
     labels = [f"block_{b}" for b in range(n + 2)]
     run = PlannedRun(Recorder(rmodel, n), resolve(a.plan), cfg, labels, keys, work_dir=work, pt_rows=a.pt_rows,
                      stc_cache=a.stc_cache, schedule=a.schedule)
@@ -76,7 +65,7 @@ def _planned_classed(a, rmodel, cfgs, store, inputs, gt_logits, on_token):
     # cannot follow
     cfg["exec.use_graphs"] = False
     keys = _pc.KeySource.generate([], conj=True, layout=a.key_layout)
-    work = a.work_dir or os.path.join(os.environ.get("PC_WORK_DIR", "/tmp"), f"ctx_ref_{os.getpid()}")
+    work = a.work_dir or os.path.join(switch("PC_WORK_DIR", "/tmp"), f"ctx_ref_{os.getpid()}")
     labels = [f"block_{b}" for b in range(n + 2)]
     base = tuple(int(x) for x in (cfg["bts.sparse_bts_slots"] or ["512", "1"]))
 
@@ -96,7 +85,7 @@ def _planned_classed(a, rmodel, cfgs, store, inputs, gt_logits, on_token):
         import hashlib
         key = hashlib.sha256(repr((a.configs, open(resolve(a.configs), "rb").read(), open(os.path.join(resolve(a.plan), "PLAN_CMD.txt")).read(), a.packing, first,
                                    np.asarray(a.all_inputs[:first]).tobytes())).encode()).hexdigest()[:16]
-        cpath = os.path.join(os.environ.get("PC_PREFIX_CACHE", os.path.expanduser("~/.cache/perseus_plain_prefix")),
+        cpath = os.path.join(switch("PC_PREFIX_CACHE", os.path.expanduser("~/.cache/perseus_plain_prefix")),
                              f"gpt2_{key}.npz")
         if os.path.exists(cpath):
             z = np.load(cpath)
@@ -114,7 +103,7 @@ def _planned_classed(a, rmodel, cfgs, store, inputs, gt_logits, on_token):
             np.savez(cpath + ".tmp.npz", **{f"b{b}_{p}": logs[b][p] for b in range(n) for p in range(first)})
             os.replace(cpath + ".tmp.npz", cpath)
             src = f"computed, cached at {cpath}"
-        if os.environ.get("PC_PREFIX_ONLY", "0") not in ("", "0"):
+        if switch_on("PC_PREFIX_ONLY"):
             print(f"[impl] plain prefix {src}; PC_PREFIX_ONLY: exit", flush=True)
             sys.exit(0)
         rmodel.start()
@@ -169,7 +158,7 @@ def steady_report(res):
 
 def main(argv=None, results=None):
     ap = argparse.ArgumentParser()
-    ap.add_argument("--tokens", type=int, default=int(os.environ.get("MULTI_T", "16")))
+    ap.add_argument("--tokens", type=int, default=int(switch("MULTI_T", "16")))
     ap.add_argument("--layers", type=int, default=None)
     ap.add_argument("--device", type=int, default=None,
                     help="GPU index (default: the first of CUDA_VISIBLE_DEVICES)")
@@ -191,9 +180,9 @@ def main(argv=None, results=None):
                          "Bi), the plans sharing one runtime (only their magnitudes differ); --plan defaults to the "
                          "first window's")
     ap.add_argument("--no-plan-argmax", action="store_true", help="run CutMax / feedback eager even if planned")
-    ap.add_argument("--weights", default=os.environ.get("WEIGHTS_PATH"))
-    ap.add_argument("--configs", default=os.environ.get("CONFIGS_PATH"))
-    ap.add_argument("--io-dir", default=os.environ.get("ALL_BLOCKS_IO_DIR"))
+    ap.add_argument("--weights", default=switch("WEIGHTS_PATH"))
+    ap.add_argument("--configs", default=switch("CONFIGS_PATH"))
+    ap.add_argument("--io-dir", default=switch("ALL_BLOCKS_IO_DIR"))
     ap.add_argument("--packing", choices=("cachemir", "cachemir_complex"), default="cachemir_complex",
                     help="cachemir_complex (default): fused K+iV linear, output-packed up/down "
                          "projections, complex K/V buckets and paired LM-head tile (needs the "
@@ -207,7 +196,7 @@ def main(argv=None, results=None):
                          "(perseus/impl/bootstrap.py); not with a SPRU plan")
     ap.add_argument("--py-bootstrap", action="store_true", help=argparse.SUPPRESS)  # the default now
     ap.add_argument("--chain", choices=("n32", "n64"),
-                    default=os.environ.get("CHAIN") or "n32",
+                    default=switch("CHAIN") or "n32",
                     help="CKKS chain; source scripts/local_env.sh for the SAME chain")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                     help="override one of the port's session env values (env.ENV), repeatable")
@@ -225,7 +214,7 @@ def main(argv=None, results=None):
                     help="planned: op order before K-batching (siblings, as the prefills: refresh pairs (PC_BTS_PAIR) "
                          "and independent rotate-sum / relinearization siblings in one K-batch)")
     ap.add_argument("--work-dir", default=None, help="planned: where the reference token's stream is written")
-    ap.add_argument("--pt-cache", type=int, default=int(os.environ.get("PC_PT_CACHE", "1") or 0),
+    ap.add_argument("--pt-cache", type=int, default=int(switch("PC_PT_CACHE", "1") or 0),
                     help="planned: every position's plaintexts staged at setup, none encoded in a token (default 1; 0 = off)")
     ap.add_argument("--debug-blocks", action="store_true", help="planned: decrypt every block output / K/V state vs the CPU twin (synchronous)")
     a = ap.parse_args(argv)
@@ -253,12 +242,13 @@ def main(argv=None, results=None):
         else:
             a.plan = default_plan("gpt2_decode_ctx1024")
 
+    from perseus.runner.env import gpu_busy
     busy = None if a.fake else gpu_busy(a.device)
     if busy and not a.force:
         print(f"GPU {a.device} has other processes: {busy}; refusing (use --force)", file=sys.stderr)
         return 2
 
-    from . import env
+    from perseus.runner import env
     # GPT2_PACKING is only read back by the plan contract: a plan cut under one packing
     # must not load under the other
     # the plan's landing-bound bootstrap levers (post-raise scaling, SPRU); --set wins

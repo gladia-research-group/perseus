@@ -21,6 +21,8 @@ import time
 
 import numpy as np
 
+from perseus.settings import switch
+
 DEFAULT_CONFIGS = "configs/model/approximation/vit_base_n32/configs.json"
 
 
@@ -33,13 +35,13 @@ def _planned(a, model, store, files, names, W1, results=None):
     inputs encrypted, every block issued, the device drained); s/image = the median of the image walls."""
     from perseus import _pc
     from perseus._paths import resolve
-    from perseus.examples.bert.planned import plan_config
+    from perseus.runner.planned import plan_config
     from perseus.examples.gpt2.prefill import report
     from . import weights as V
     from .planned import VitPlannedPrefill
     cfg = plan_config(a.plan, a.graphs)
     keys = _pc.KeySource.generate([], conj=True, layout=a.key_layout)
-    work = a.work_dir or os.path.join(os.environ.get("PC_WORK_DIR", "/tmp"), f"m10_vit_{os.getpid()}")
+    work = a.work_dir or os.path.join(switch("PC_WORK_DIR", "/tmp"), f"m10_vit_{os.getpid()}")
     run = VitPlannedPrefill(model, resolve(a.plan), cfg, keys, work_dir=work, pt_rows=a.pt_rows,
                             stc_cache=a.stc_cache, check_meta=a.check_meta, log=lambda m: print(m, flush=True),
                             ccmm_kappa=[float(x) for x in a.ccmm_kappa.split(",")],
@@ -72,7 +74,7 @@ def _planned(a, model, store, files, names, W1, results=None):
         frees.append(round(run.fhe.mem_info()[0] / 2 ** 30, 2))
         host = sum(i["host_us"] for i in info) / 1e6
         mm = sum(i["meta_mismatches"] for i in info)
-        if os.environ.get("PF_GRAPH_VERIFY") and a.graphs:
+        if switch("PF_GRAPH_VERIFY") and a.graphs:
             run.verify_graphs(vals)     # graph replay vs eager on one encryption, every block's output compared
         if a.check:
             for b in range(model.n_layers):
@@ -109,7 +111,7 @@ def _planned(a, model, store, files, names, W1, results=None):
 
 
 def main(argv=None, results=None):
-    from perseus.examples.gpt2.run_decode import gpu_busy
+    from perseus.runner.env import gpu_busy
     ap = argparse.ArgumentParser()
     ap.add_argument("--images", default="logs/vit/img")
     ap.add_argument("--n", type=int, default=None, help="first n images")
@@ -154,12 +156,12 @@ def main(argv=None, results=None):
         print(f"GPU {a.device} has other processes: {busy}; refusing (use --force)", file=sys.stderr)
         return 2
     from perseus._paths import resolve
-    from perseus.examples.gpt2 import env
+    from perseus.runner import env
     if a.plan:
         a.plan = resolve(a.plan)
     # the sync-free bundle + power-of-two StC-first cache keys (Llama prefill's, 2026-10-18: 129.4 vs 132.2-134.1
     # s/image here); the shell overrides each, the plan runtime and --set win after them
-    fast = {k: os.environ.get(k, v) for k, v in (("FIDESLIB_ENCODE_NOSYNC", "1"), ("FIDESLIB_CCMM_ASYNC", "1"),
+    fast = {k: switch(k, v) for k, v in (("FIDESLIB_ENCODE_NOSYNC", "1"), ("FIDESLIB_CCMM_ASYNC", "1"),
                                                  ("FIDESLIB_PCMM_NOSYNC", "1"), ("FIDESLIB_ENCODE_PINNED_RING", "256"),
                                                  ("FIDESLIB_STC_POW2_KEY", "1"))}
     over = {**fast, **env.plan_runtime(a.plan, "n32"), "GPT2_PACKING": "cachemir",
@@ -174,15 +176,15 @@ def main(argv=None, results=None):
             for line in open(cmd).read().splitlines():
                 if line.startswith("configs="):
                     a.configs = line[len("configs="):].split()[0]
-    pcmm = os.environ.get("PF_LINEAR", "") == "pcmm"
-    if pcmm and a.plan and not os.environ.get("PF_PCMM_CALIB_IN"):
+    pcmm = switch("PF_LINEAR", "") == "pcmm"
+    if pcmm and a.plan and not switch("PF_PCMM_CALIB_IN"):
         cal = os.path.join(a.plan, "pcmm_calib.json")
         if os.path.exists(cal):
             os.environ["PF_PCMM_CALIB_IN"] = cal
     if pcmm:
         over = {"FIDESLIB_BTS_STC_FIRST": "2", "FIDESLIB_BTS_STC_FIRST_ROUTES": "dense",
-                "FIDESLIB_BTS_STC_FIRST_STAGED_ONLY": os.environ.get("PF_PCMM_STAGED_ONLY", "1"), **over}
-    cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+                "FIDESLIB_BTS_STC_FIRST_STAGED_ONLY": switch("PF_PCMM_STAGED_ONLY", "1"), **over}
+    cvd = switch("CUDA_VISIBLE_DEVICES", "")
     env.export_env(a.device, chain="n32", CKKS_COMPLEX="1", **over)
     os.environ["CUDA_VISIBLE_DEVICES"] = "" if a.fake else cvd
     if a.capture:
@@ -198,8 +200,8 @@ def main(argv=None, results=None):
 
     d0 = Dims.gpt2()
     extra = prefill_rot_steps(d0) | diag_rot_steps(d0) | (pcmm_rot_steps() if pcmm else set()) \
-        | blocked_rot_steps(Blocks(d0, int(os.environ.get("PF_NCH", "512"))), ladder_radix_bits())
-    ccmm_on = os.environ.get("PF_ATTN", "") == "ccmm"
+        | blocked_rot_steps(Blocks(d0, int(switch("PF_NCH", "512"))), ladder_radix_bits())
+    ccmm_on = switch("PF_ATTN", "") == "ccmm"
     if ccmm_on:
         from perseus.impl import sinc_mha
         extra |= sinc_mha.rot_steps(2) | {16, -16}
@@ -261,7 +263,7 @@ def main(argv=None, results=None):
                 err = np.abs(h - ref[b]).max(1)
                 line += f" maxerr={err.max():.3g} (tok {int(err.argmax())}) |x|={np.abs(ref[b]).max():.3g}"
             print(line, flush=True)
-        if a.check and os.environ.get("VIT_TAPS"):
+        if a.check and switch("VIT_TAPS"):
             x0 = V.embed(store, rows)
             tb_ = int(os.environ["VIT_TAPS"])
             want = V.block0_taps(store, x0 if tb_ == 0 else ref[tb_ - 1], tb_)
@@ -277,7 +279,7 @@ def main(argv=None, results=None):
                       f"|x18| {np.abs(w_[18]).max():.3g}", flush=True)
                 print(f"[tap] {name}: scale {c:.4g} maxerr {e.max():.3g} (tok {int(e.argmax())}) "
                       f"median {np.median(e):.3g} |x| {np.abs(w_).max():.3g} (u_max {want['u_max']:.3g})", flush=True)
-            if os.environ.get("VIT_TAPS"):
+            if switch("VIT_TAPS"):
                 model.tap = tap
             model.dbg_embed = lambda h, x0=x0: print(f"[vit] embed maxerr={np.abs(h[:len(x0)] - x0).max():.3g} "
                                                      f"|x|={np.abs(x0).max():.3g}", flush=True)

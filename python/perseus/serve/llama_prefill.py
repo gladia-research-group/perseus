@@ -3,7 +3,7 @@
     python -m perseus.serve.llama_prefill server --addr SOCK -- --tokens 127 --plan bootstrap_placements/llama31_8b_prefill128 --force
     python -m perseus.serve.llama_prefill client --addr SOCK [--out res.json] -- <the same run_prefill arguments>
 
-Both processes build `examples.llama.run_prefill`'s CPU twin from the same arguments. The server records and
+Both processes build `decoder.run_prefill`'s CPU twin from the same arguments. The server records and
 compiles with placeholder tokens (BOS everywhere: the prefill's op stream depends on the prompt length only), asks
 for its keys (PCMM + CCMM included), calibrates the CCMM on its own (`c_unit` under a throwaway secret of its own:
 nothing the client decrypts ever goes back to the server) and runs forwards on the client's encrypted block-0
@@ -21,11 +21,12 @@ import time
 
 import numpy as np
 
+from perseus.settings import switch
 from . import export_frame, private_dir
 
 
 def _work_dir():
-    return private_dir(os.path.join(os.environ.get("PC_WORK_DIR", "/tmp"), "m12_llama"))
+    return private_dir(os.path.join(switch("PC_WORK_DIR", "/tmp"), "m12_llama"))
 
 
 def _pack(model, toks):
@@ -47,8 +48,8 @@ def _pack(model, toks):
 def _server(addr, a, model, toks, gt, ref, results=None):
     from perseus import _pc
     from perseus._paths import resolve
-    from perseus.examples.llama import run_prefill as RP
-    from perseus.examples.llama.planned import LlamaPlannedPrefill
+    from perseus.decoder import run_prefill as RP
+    from perseus.decoder.planned import LlamaPlannedPrefill
     from perseus.impl import ccmm as CC
     from .server import serve_one
     cfg = RP._plan_config(a.plan)
@@ -157,9 +158,9 @@ def _server(addr, a, model, toks, gt, ref, results=None):
 def _client(addr, out_path, a, model, toks, gt, ref, results=None):
     import types
     from perseus.client import Client, ClientSecret, Remote, contract_hash
-    from perseus.examples.llama import hf
-    from perseus.examples.llama import run_prefill as RP
-    from perseus.examples.llama.prefill import plain_logits, report
+    from perseus.decoder import hf
+    from perseus.decoder import run_prefill as RP
+    from perseus.decoder.prefill import plain_logits, report
     from perseus.impl.blocked import decrypt_blocked
     from perseus.impl.prefill import Chunks
     cfg = RP._plan_config(a.plan)
@@ -221,7 +222,7 @@ def main(argv=None):
     ap.add_argument("--addr", required=True)
     ap.add_argument("--out", default=None)
     a = ap.parse_args(argv[:sep])
-    from perseus.examples.llama import run_prefill as RP
+    from perseus.decoder import run_prefill as RP
     if a.role == "server":
         RP._planned = lambda *x, **k: _server(a.addr, *x, **k)
     else:

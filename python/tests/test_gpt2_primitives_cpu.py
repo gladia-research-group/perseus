@@ -17,7 +17,8 @@ from perseus.impl import (attention, config, fake, layout, linear, norm, poly)  
 from perseus.impl import activation as gelu  # noqa: E402
 from perseus.impl.rt import Rt  # noqa: E402
 from perseus.impl.ops import FheOps  # noqa: E402
-from perseus.examples.gpt2 import block, head, ref, weights  # noqa: E402
+from perseus.examples.gpt2 import block, ref, weights  # noqa: E402
+from perseus.impl import head
 
 CFG = PKG / "configs/model/approximation/gpt2_base_n32/configs.json"
 CFG_THOR = PKG / "configs/model/approximation/gpt2_base_n32_thor/configs.json"

@@ -10,18 +10,20 @@ import os
 import sys
 import time
 
+from perseus.settings import switch
+
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("graph_dir")
     ap.add_argument("--tokens", type=int, default=64)
-    ap.add_argument("--weights", default=os.environ.get("WEIGHTS_PATH"))
+    ap.add_argument("--weights", default=switch("WEIGHTS_PATH"))
     ap.add_argument("--configs", default="configs/model/approximation/gpt2_base_n32_thor/configs.json")
     ap.add_argument("--plan", default=None)
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     ap.add_argument("--check", default=None)
     a = ap.parse_args(argv)
-    from . import env
+    from perseus.runner import env
     over = {**env.plan_runtime(a.plan, "n32"), "GPT2_PACKING": "cachemir", **dict(kv.split("=", 1) for kv in a.set)}
     for k, v in {"CHAIN": "n32", **env.ENV, **over}.items():
         os.environ[k] = str(v)

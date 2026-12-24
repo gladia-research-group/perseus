@@ -7,11 +7,11 @@
 #
 # llama31_8b_decode_ctx512_w<B> (the 512-context decode windows): the structure recording at position 1, captures at
 # the window's positions, merged on the window (scripts/utils/merge_window_mags.py):
-#   python -c "import numpy as np; from perseus.examples.llama import hf; np.save('w0.npy', hf.text_windows(1, 512)[0])"
-#   python -m perseus.examples.llama.run_decode --fake --tokens 1 --window w0.npy --window-tokens 512 \
+#   python -c "import numpy as np; from perseus.decoder import hf; np.save('w0.npy', hf.text_windows(1, 512)[0])"
+#   python -m perseus.decoder.run_decode --fake --tokens 1 --window w0.npy --window-tokens 512 \
 #       --capture graphs/_p1 --structure-only --configs $CFG $RT
-#   python -m perseus.examples.llama.capture_mags graphs/_p1 --window w0.npy --configs $CFG $RT
-#   FHE_GRAPH_CAPTURE_TOKEN=<P> python -m perseus.examples.llama.run_decode --fake --tokens <P> --plain-prefix <P> \
+#   python -m perseus.decoder.capture_mags graphs/_p1 --window w0.npy --configs $CFG $RT
+#   FHE_GRAPH_CAPTURE_TOKEN=<P> python -m perseus.decoder.run_decode --fake --tokens <P> --plain-prefix <P> \
 #       --window w0.npy --window-tokens 512 --capture graphs/_p<P> --configs $CFG $RT
 #   python scripts/utils/merge_window_mags.py graphs/_p1 graphs/llama31_8b_decode_ctx512_w<B> \
 #       --win <the window's captures> --all <the same> --lo --periods <the same>
@@ -20,7 +20,7 @@
 #   (w0.npy: OpenWebText window 0, 512 tokens; the shipped captures past w16 ran the config without the
 #   softmax's key_lanes / pair_heads, which act only while one group fits the key window). Then
 #   bash scripts/make_plans.sh llama31_8b_decode_ctx512_w<B> (its recipe= line, stages and rd= pass).
-# llama31_8b_decode, llama31_8b_prefill128: the commands in the header of python/perseus/examples/llama/make_plan.sh.
+# llama31_8b_decode, llama31_8b_prefill128: the commands in the header of python/perseus/decoder/make_plan.sh.
 llama31_8b_decode              153 MB  the Llama decode plan's recording (position 1 on llama31_8b_n32_ctx512)
 llama31_8b_decode_ctx512_w16   265 MB  the Llama decode window plan's recording, positions 1-15
 llama31_8b_decode_ctx512_w128  265 MB  the same, positions 16-127

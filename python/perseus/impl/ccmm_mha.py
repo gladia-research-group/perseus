@@ -6,10 +6,10 @@ PF_SM_UNPACK_FOLD, PF_SM_R_REFRESH / R_SCALE / R_ITER, PF_SM_PAIR / PAIR_ROUNDS,
 from __future__ import annotations
 
 import math
-import os
 
 import numpy as np
 
+from perseus.settings import switch, switch_on
 from . import ccmm as cm
 from . import sinc as sc
 from . import sinc_mha as smh
@@ -19,15 +19,15 @@ from .attention import _recip_rounds, uncentred_only
 from .poly import eval_chebyshev, im_cleanse
 from .prefill import Chunks, _KcExtrapolated, split
 
-SHIFT_QK = int(os.environ.get("PF_CCMM_MHA_SHIFT_QK", "6"))
-SHIFT_PV = int(os.environ.get("PF_CCMM_MHA_SHIFT_PV", "3"))
-QMAX = float(os.environ.get("PF_CCMM_MHA_QMAX", "6"))
-KMAX = float(os.environ.get("PF_CCMM_MHA_KMAX", "12"))
-VMAX = float(os.environ.get("PF_CCMM_MHA_VMAX", "6"))
-UNPACK_FOLD = os.environ.get("PF_SM_UNPACK_FOLD", "0") not in ("", "0")
+SHIFT_QK = int(switch("PF_CCMM_MHA_SHIFT_QK", "6", at_import=True))
+SHIFT_PV = int(switch("PF_CCMM_MHA_SHIFT_PV", "3", at_import=True))
+QMAX = float(switch("PF_CCMM_MHA_QMAX", "6", at_import=True))
+KMAX = float(switch("PF_CCMM_MHA_KMAX", "12", at_import=True))
+VMAX = float(switch("PF_CCMM_MHA_VMAX", "6", at_import=True))
+UNPACK_FOLD = switch_on("PF_SM_UNPACK_FOLD", at_import=True)
 
 
-_DBG = os.environ.get("PF_MHA_DBG", "0") not in ("", "0")
+_DBG = switch_on("PF_MHA_DBG", at_import=True)
 
 
 def _dbg(rt, name, cts):

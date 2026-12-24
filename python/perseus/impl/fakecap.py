@@ -18,6 +18,7 @@ import re
 
 import numpy as np
 
+from perseus.settings import switch
 from perseus import _pc
 
 from .fake import FakeCt, FakeFhe, FakeInf, _Core
@@ -123,12 +124,12 @@ def _bts_noise(fhe, ct, kind):
     value's largest slot (FAKECAP_BTS_NOISE_FINISH: the PCMM / CCMM finishes' eps, default the same); off by default.
     FAKECAP_BTS_NOISE_ONLY / _SKIP: comma lists of substrings of the step path the noise is limited to / kept off."""
     if "eps" not in _NOISE:
-        e = float(os.environ.get("FAKECAP_BTS_NOISE") or 0.0)
-        _NOISE.update(eps=e, fin=float(os.environ.get("FAKECAP_BTS_NOISE_FINISH") or e),
-                      only=[x for x in (os.environ.get("FAKECAP_BTS_NOISE_ONLY") or "").split(",") if x],
-                      skip=[x for x in (os.environ.get("FAKECAP_BTS_NOISE_SKIP") or "").split(",") if x],
-                      rng=np.random.default_rng(int(os.environ.get("FAKECAP_BTS_NOISE_SEED") or 0)),
-                      log=[x for x in (os.environ.get("FAKECAP_BTS_LOG") or "").split(",") if x])
+        e = float(switch("FAKECAP_BTS_NOISE") or 0.0)
+        _NOISE.update(eps=e, fin=float(switch("FAKECAP_BTS_NOISE_FINISH") or e),
+                      only=[x for x in (switch("FAKECAP_BTS_NOISE_ONLY") or "").split(",") if x],
+                      skip=[x for x in (switch("FAKECAP_BTS_NOISE_SKIP") or "").split(",") if x],
+                      rng=np.random.default_rng(int(switch("FAKECAP_BTS_NOISE_SEED") or 0)),
+                      log=[x for x in (switch("FAKECAP_BTS_LOG") or "").split(",") if x])
     e = _NOISE["eps"] if kind in ("refresh", "plan") else _NOISE["fin"]
     # FAKECAP_PLAN=<bound plan dir> (with --capture: the sites are named by the capture's vars): the refresh noise sits
     # where the PLAN refreshes (its hint_fire and placements, CapFhe.record), not where the capture's thresholds fire;
@@ -852,14 +853,14 @@ class CapCore(_Core):
     @staticmethod
     def graph_dir():
         # set by ImplModel.set_capture after the session exists (the one env read left in the recorder)
-        return os.environ.get("FHE_GRAPH_DIR")
+        return switch("FHE_GRAPH_DIR")
 
     @staticmethod
     def begin_subgraph_capture(inf, b):
         d = CapCore.graph_dir()
         if not d or os.path.exists(os.path.join(d, f"block_{b}", "graph.json")):
             return False
-        tok = os.environ.get("FHE_GRAPH_CAPTURE_TOKEN")
+        tok = switch("FHE_GRAPH_CAPTURE_TOKEN")
         if tok and getattr(inf, "capture_t", None) is not None and inf.capture_t != int(tok):
             return False
         if not os.path.exists(os.path.join(d, "capture_config.json")):
@@ -869,8 +870,8 @@ class CapCore(_Core):
         fhe.gen += 1
         fhe.nodes, fhe.ct_counter, fhe.pt_counter = [], 0, 0
         fhe._plan_sites = None
-        if os.environ.get("FAKECAP_PLAN"):
-            pb = int(b) + int(os.environ.get("FAKECAP_PLAN_OFFSET") or 0)
+        if switch("FAKECAP_PLAN"):
+            pb = int(b) + int(switch("FAKECAP_PLAN_OFFSET") or 0)
             with open(os.path.join(os.environ["FAKECAP_PLAN"], f"block_{pb}_placement.json")) as f:
                 pl = json.load(f)
             fhe._plan_sites = (set(pl["hint_fire"]), {x["target_var"] for x in pl["placements"]}, set())

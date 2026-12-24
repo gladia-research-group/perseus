@@ -8,10 +8,10 @@ mask; the mirror applies both, i.e. nothing."""
 from __future__ import annotations
 
 import math
-import os
 
 import numpy as np
 
+from perseus.settings import switch_on
 from perseus.impl import smcheb
 from perseus.impl.attention import first_iters
 from perseus.impl.config import CutMaxCfg, GeluCfg, NormCfg, SoftmaxCfg, ref_key
@@ -24,7 +24,7 @@ _ops = NumpyOps()
 
 
 def _on(key):
-    return os.environ.get(key, "1") not in ("", "0")
+    return switch_on(key, "1")
 
 
 def norm_ref(x, cfg: NormCfg, pos: int):
@@ -98,7 +98,7 @@ def softmax_ref(scores, cfg: SoftmaxCfg, kc: int, head=None):
     for _ in range(cfg.log2delta1):
         z = z * z
     z = z / kc                                   # im_cleanse (x2) then the 0.5/kc active mask
-    if os.environ.get("SM_CHEB_GS", "0") not in ("", "0"):
+    if switch_on("SM_CHEB_GS"):
         # attention._softmax_recip under SM_CHEB_GS=1: the packed goldschmidt_recip with the impl smcheb constants
         y = None
         for k, (alpha, beta, iters, scale, cheb) in enumerate(smcheb.rounds(cfg, kc)):

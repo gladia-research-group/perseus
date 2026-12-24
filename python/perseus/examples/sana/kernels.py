@@ -4,11 +4,11 @@ unchanged on the plaintext mirror (NumpyOps), the numpy fake and the device. Mas
 from __future__ import annotations
 
 
-import os
 import zlib
 
 import numpy as np
 
+from perseus.settings import switch, switch_on
 from perseus.impl.prefill import join, split
 
 from .layout import G, IMG, LANES, N, NCH, TIGHT, TOK, VALID, col_of_lane, lane_vec, slot_of
@@ -46,12 +46,12 @@ def center_keys(rt, Kb, site):
 # PF_XA_KEY_FOLD=1: the cross-attention key rows keep their RMS scale (max ~1) and the scores' 1 / (sqrt(DX) M) rides
 # the score window's mask instead of the keys. The keys' refresh site then sees values of order 1, not 1e-3 (which
 # the refresh's fixed absolute error turned into ~2.5% relative), and their scale mask is gone (one level)
-XA_KEY_FOLD = os.environ.get("PF_XA_KEY_FOLD", "0") not in ("", "0")
+XA_KEY_FOLD = switch_on("PF_XA_KEY_FOLD", at_import=True)
 
 
 # SANA_KV_HINT_EARLY=1: the text keys' / values' refresh sites sit on the 4 + 4 ciphertexts that hold every prompt
 # token (one more product of room: the token mask), not on each token's broadcast row (n_tok x 8 sites)
-KV_HINT_EARLY = os.environ.get("SANA_KV_HINT_EARLY", "0") not in ("", "0")
+KV_HINT_EARLY = switch_on("SANA_KV_HINT_EARLY", at_import=True)
 
 
 # SANA_PREDIV_FOLD=1: a pre-divided linear (stamp w_scale 2^shift above 2^20) costs its inputs a level: they must come
@@ -59,7 +59,7 @@ KV_HINT_EARLY = os.environ.get("SANA_KV_HINT_EARLY", "0") not in ("", "0")
 # for free by feeding it x / 2^s (s = log2 stamp - 20) from a plaintext product its producer already has, and reading
 # the same integer planes at w_scale / 2^s: the stamp is then 2^20, nothing is pre-divided, and the input may sit at
 # the entry itself. For the linears named here (their producers: the reciprocals' unpack mask, the gate's series)
-PREDIV_FOLD = tuple(x for x in os.environ.get("SANA_PREDIV_FOLD", "").split(",") if x and x != "0")
+PREDIV_FOLD = tuple(x for x in switch("SANA_PREDIV_FOLD", "", at_import=True).split(",") if x and x != "0")
 
 
 def xa_scale(nl, site):
@@ -399,20 +399,20 @@ def rotate_in_head(rt, x, shift, site):
 # SANA_LA_HOIST=1: the S sums' value side conjugated once per ciphertext (not once per diagonal: 465 key switches a
 # block) and its 62 in-head rotations issued back to back, a rotation grid the compiler hoists (one ModUp). Exact. Its own
 # switch: plans captured before it keep their op stream
-LA_HOIST = os.environ.get("SANA_LA_HOIST", "0") not in ("", "0")
+LA_HOIST = switch_on("SANA_LA_HOIST", at_import=True)
 # SANA_DW_HOIST=1: the depthwise convolution's rotations of each source issued back to back per output (a rotation grid);
 # the masked terms then accumulate in the same order. Exact. Its own switch (op order changes)
-DW_HOIST = os.environ.get("SANA_DW_HOIST", "0") not in ("", "0")
+DW_HOIST = switch_on("SANA_DW_HOIST", at_import=True)
 # SANA_LA_NUM_SUM=1: la.num as q S_0 + sum_d rot(q) A_d + rot(q) B_d (num_rhs / num_lhs). Measured a LOSS on GPU 0 (11-12
 # 09:44, 1-block cut: +465 products at ~112 us each, the compiler's mult-sum fusion did not take the chain; rotations
 # -372): kept for reference, off
-LA_NUM_SUM = os.environ.get("SANA_LA_NUM_SUM", "0") not in ("", "0")
+LA_NUM_SUM = switch_on("SANA_LA_NUM_SUM", at_import=True)
 # SANA_LA_QNORM=1 (needs the configs' la_qnorm: fit.py from stats' la.hq / la.zbar): attn1's den times s~, a series
 # of the head's own sum of relu(q), and the reciprocal times s~ after. num / den is unchanged and s~'s error cancels
 # (it multiplies both); den s~ is a weighted mean of z over the head, so its spread is z's, about a decade under
 # den's (2.4 -> 1.4 decades max / q.001): a floor rho then damps what a raw floor of ~rho / 30 damps, at the
 # reciprocal depth of rho. Only the packed den ciphertexts change (one series, two products); the numerators do not.
-LA_QNORM = os.environ.get("SANA_LA_QNORM", "0") not in ("", "0")
+LA_QNORM = switch_on("SANA_LA_QNORM", at_import=True)
 
 
 def s_sums(rt, pairs, site, sigma):
@@ -562,11 +562,11 @@ SPARSE_BLOCK, SPARSE_CH = 2, D_REAL - 2 * NCH         # block 2 holds 128 real c
 # channels (a level on both q and k, so block 2's attention output arrived one level past the others and out1 refreshed
 # it). The key side's RMS scale rk is masked once instead: f(k) rk is then clean, so S and z are zero past the live
 # channels, and what f(q) holds there never survives its products with them
-RELU_NOMASK = os.environ.get("SANA_RELU_NOMASK", "0") not in ("", "0")
+RELU_NOMASK = switch_on("SANA_RELU_NOMASK", at_import=True)
 # SANA_NUM_HINT=1 (p17, with SANA_PREDIV_FOLD on out1): the folded out1 input's refresh site on la_tail's numerator at
 # its normal size instead of the PCMM's input hint on values ~2^-s (block 2: 5 per block, same count). Its own switch
 # so that plans captured before it keep their op stream
-NUM_HINT = os.environ.get("SANA_NUM_HINT", "0") not in ("", "0")
+NUM_HINT = switch_on("SANA_NUM_HINT", at_import=True)
 
 
 def relu_packed(rt, xs, nl, site, room, mul=None):

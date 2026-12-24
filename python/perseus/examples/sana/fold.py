@@ -21,16 +21,16 @@ The FFN (5760 / 2880 channels), the depthwise convolution, the cross-attention's
 unchanged."""
 from __future__ import annotations
 
-import os
 
 import numpy as np
 
+from perseus.settings import switch_on
 from perseus.impl.prefill import join, split
 
 from . import layout as L
 from .layout import G, LANES, N, NCH
 
-FOLD = os.environ.get("SANA_HIDDEN_FOLD", "0") not in ("", "0")
+FOLD = switch_on("SANA_HIDDEN_FOLD", at_import=True)
 FOLD_PAIRS = 4
 RB = NCH // FOLD_PAIRS                   # 128 rows per sub-block = block 2's real channels (1152 - 1024)
 NF = -(-G // FOLD_PAIRS)                 # folded ciphertexts per hidden tensor

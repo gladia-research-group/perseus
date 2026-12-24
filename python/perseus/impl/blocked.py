@@ -517,7 +517,7 @@ def attention_last(rt, Q, K, V, cfg, ch: Chunks, B: Blocks, p: int, rope=None, p
         Kr = [[None] * B.Kkv for _ in range(G)]
         for b in range(B.Kkv):
             sub = sub_rt(rt, B, b)
-            ks_, vs_ = [], []
+            ks_ = []
             for g in range(G):
                 A, Bh = split(ops, K[g][b])
                 if rope is not None:
@@ -525,11 +525,8 @@ def attention_last(rt, Q, K, V, cfg, ch: Chunks, B: Blocks, p: int, rope=None, p
                     Bh = rope_lanes(sub, Bh, rope, ch.lanes(2 * g + 1), "pf.rope.k") if ch.has(2 * g + 1) else Bh
                 ks_ += [A, Bh] if ch.has(2 * g + 1) else [A]
                 Kr[g][b] = A if not ch.has(2 * g + 1) else ops.add(A, ops.mult_i(Bh))
-                if kv is not None:
-                    va, vb = split(ops, V[g][b])
-                    vs_ += [va, vb] if ch.has(2 * g + 1) else [va]
             if kv is not None:
-                kv[b]["K"], kv[b]["V"] = ks_, vs_
+                kv[b]["K"] = ks_
         K, kscale = Kr, 0.5
     if centred and prefixes is None:
         # key 0 encrypted (GPT-2, ViT): its K (chunk 0's lane 0, the real part of chunk pair 0) copied over every lane
@@ -650,6 +647,13 @@ def attention_last(rt, Q, K, V, cfg, ch: Chunks, B: Blocks, p: int, rope=None, p
         o = rt.mult_mask(o, ("bl.last.o", B.nch, t - 1), lambda: (np.arange(N) % t == t - 1).astype(float))
         o = rotsum(ops, o, 1, t)
         outs.append(ops.add(o, ops.mult_i(o)))
+    if kv is not None:
+        # V's real chunks in a step of their own: the enclosing step's ops keep the names a plan recorded without
+        # the hand-off
+        with rt.step("kv_out"):
+            for b in range(B.Kkv):
+                kv[b]["V"] = [x for g in range(G) for x in (split(ops, V[g][b]) if ch.has(2 * g + 1)
+                                                             else split(ops, V[g][b])[:1])]
     return [outs]
 
 

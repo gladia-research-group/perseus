@@ -3,25 +3,25 @@ GELU(x) = x * (P2(P1(x / xmax)) + 1/2) with the conj-doubling absorbed by a 0.5 
 also zeroes the padded MLP lanes."""
 from __future__ import annotations
 
-import os
 
 import numpy as np
 
+from perseus.settings import switch, switch_on
 from .config import GeluCfg
 from .layout import active_expanded_lanes, active_expanded_mask
 from .poly import eval_chebyshev, eval_chebyshev_masked, eval_polynomial_ps, im_cleanse
 
 
 # PF_ACT_FOLD=1: fold a constant output mask into the THOR coefficients (changes the captured op stream)
-_ACT_FOLD = os.environ.get("PF_ACT_FOLD", "0") not in ("", "0")
+_ACT_FOLD = switch_on("PF_ACT_FOLD", at_import=True)
 # PF_GELU_TFHE=1: the folded GELU as a TFHE LUT (impl/tfhe.py) on the active MLP lanes instead of its polynomial (an
 # experiment: the switch's input noise is too large for GELU)
-_GELU_TFHE = os.environ.get("PF_GELU_TFHE", "0") not in ("", "0")
+_GELU_TFHE = switch_on("PF_GELU_TFHE", at_import=True)
 # PF_GELU_TFHE=2: the LUT reads Phi (GELU = x Phi(x)) and one CKKS product makes GELU: the switch's input noise then
 # enters as x phi(x) sigma (<= 0.24 sigma) instead of GELU's slope (<= 1.13 sigma)
-_GELU_TFHE_PHI = os.environ.get("PF_GELU_TFHE", "0") in ("2", "3")
+_GELU_TFHE_PHI = switch("PF_GELU_TFHE", "0", at_import=True) in ("2", "3")
 # PF_GELU_TFHE=3: as 2 with the switch's input error corrected to first order (tfhe.tfhe_lut_taylor: two LUTs)
-_GELU_TFHE_TAYLOR = os.environ.get("PF_GELU_TFHE", "0") == "3"
+_GELU_TFHE_TAYLOR = switch("PF_GELU_TFHE", "0", at_import=True) == "3"
 
 
 def gelu_tfhe(rt, x, cfg: GeluCfg, lanes=None):
@@ -83,6 +83,15 @@ def gelu_thor_core(rt, t, cfg: GeluCfg, out_scale: float | None = None):
 
 def _expanded(d, scale, lanes):
     return active_expanded_mask(d, scale) if lanes is None else active_expanded_lanes(d, scale, lanes)
+
+
+def activation(rt, x, cfg: GeluCfg):
+    """The activation of an input that carries 1 / xmax and is zero off its lanes: no mask, xmax in the coefficients."""
+    if not rt.ops.gelu_fold or cfg.method not in ("chebyshev", "thor_composite"):
+        raise ValueError(f"activation: a folded input (GELU_FOLD=1) and a polynomial, not {cfg.method!r}")
+    if cfg.method == "chebyshev":
+        return eval_chebyshev(rt.ops, x, [cfg.xmax * float(c) for c in cfg.cheb_coeffs], cfg.cheb_a, cfg.cheb_b, cfg.cheb_eps)
+    return rt.ops.mult(gelu_thor_core(rt, x, cfg, out_scale=0.5 * cfg.xmax), im_cleanse(rt.ops, x))
 
 
 def gelu(rt, x, cfg: GeluCfg, lanes: int | None = None, mask=None):

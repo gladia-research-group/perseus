@@ -25,16 +25,18 @@ for d in "${dirs[@]}"; do
     [ -f "$cmd" ] || { echo "no $cmd"; exit 1; }
     graph=$(sed -n 's/^graph=\([^ ]*\).*/\1/p' "$cmd")
     tool=$(sed -n 's/^tool=\([^ ]*\).*/\1/p' "$cmd")
+    # plans made before the decoder left examples/llama name its old path
+    tool=${tool/#python\/perseus\/examples\/llama\/make_plan.sh/python\/perseus\/decoder\/make_plan.sh}
     recipe=$(sed -n 's/^recipe=//p' "$cmd")
     route=$(sed -n 's/^route=//p' "$cmd")
-    # a decoder plan's model (python/perseus/examples/llama/arch.py MODELS): its layout sizes the sparse routes
+    # a decoder plan's model (python/perseus/decoder/arch.py MODELS): its layout sizes the sparse routes
     model=$(sed -n 's/^model=//p' "$cmd")
     log="logs/plans/${d//\//_}.log"
     # the stages the tool= line lists in parentheses, e.g. "(blocks, argmax, then feedback)" or "(prefill)"
     stages=$(sed -n 's/^tool=[^ ]* *(\(.*\)).*/\1/p' "$cmd" | sed 's/then //g; s/,/ /g')
     keep="$(mktemp)"; cp "$cmd" "$keep"
     : > "$log"
-    if [ "$tool" = python/perseus/examples/gpt2/make_plan.sh ] || [ "$tool" = python/perseus/examples/llama/make_plan.sh ]; then
+    if [ "$tool" = python/perseus/examples/gpt2/make_plan.sh ] || [ "$tool" = python/perseus/decoder/make_plan.sh ]; then
         for s in ${stages:-blocks}; do     # blocks = the tool's default stage, no argument
             # shellcheck disable=SC2086
             env ${model:+PERSEUS_DECODER=$model} $recipe bash "$tool" "$graph" "$d" $([ "$s" = blocks ] || echo "$s") \

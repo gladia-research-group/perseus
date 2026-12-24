@@ -8,6 +8,8 @@ import os
 
 import numpy as np
 
+from perseus.settings import switch
+
 FILES = {"breast_cancer": "breast_cancer.csv", "iris": "iris.csv", "wine": "wine_data.csv"}
 
 
@@ -19,7 +21,7 @@ def load(name: str):
         return np.asarray(d.data, dtype=np.float64), np.asarray(d.target, dtype=np.int64)
     except ImportError:
         pass
-    root = os.environ.get("PERSEUS_DATA_DIR")
+    root = switch("PERSEUS_DATA_DIR")
     if not root:
         raise FileNotFoundError(f"dataset {name}: install scikit-learn or set PERSEUS_DATA_DIR to its CSVs")
     with open(os.path.join(root, FILES[name])) as f:

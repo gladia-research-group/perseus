@@ -30,6 +30,8 @@ import sys
 import time
 from pathlib import Path
 
+from perseus.settings import switch
+
 REGISTRY = "t2i_plans.json"         # in the plans dir: {"default": name, "plans": {name: {s_per_image, psnr_db, ...}}}
 
 
@@ -37,7 +39,7 @@ REGISTRY = "t2i_plans.json"         # in the plans dir: {"default": name, "plans
 
 def plans_dir() -> Path:
     from perseus._paths import ASSETS
-    return Path(os.environ.get("PERSEUS_T2I_PLANS") or ASSETS / "bootstrap_placements")
+    return Path(switch("PERSEUS_T2I_PLANS") or ASSETS / "bootstrap_placements")
 
 
 def registry() -> dict:
@@ -191,7 +193,7 @@ class FloatPipe:
     def __init__(self, device="cpu"):
         from . import hf
         import torch
-        torch.set_num_threads(int(os.environ.get("PERSEUS_T2I_THREADS", "8")))
+        torch.set_num_threads(int(switch("PERSEUS_T2I_THREADS", "8")))
         self.pipe = hf.load_pipeline("float32").to(device)
         self.pipe.set_progress_bar_config(disable=True)
         self.device = device
@@ -252,7 +254,7 @@ class Encrypted:
             if a.pcmm_calib_in:
                 os.environ["PF_PCMM_CALIB_IN"] = hf.data(a.pcmm_calib_in)
             from perseus import _pc
-            from perseus.examples.bert.planned import plan_config
+            from perseus.runner.planned import plan_config
             from . import ref as R
             from .nl import PolyNL
             from .planned import SanaPlannedPrefill
@@ -292,7 +294,7 @@ class Encrypted:
                 run.record()
         else:
             files = [hf.data(a.configs), hf.scratch(a.dumps, f"p{a.prompt}.npz")]
-            if os.environ.get("PF_PCMM_CALIB_IN"):
+            if switch("PF_PCMM_CALIB_IN"):
                 files.append(os.environ["PF_PCMM_CALIB_IN"])
             self.record_files = files
             with T.quiet():
@@ -314,7 +316,7 @@ class Encrypted:
     def open_gpu(self):
         """The planned session on the GPU (keys, slab, registers, PCMM service; ~1 min)."""
         T, run = self.term, self.run
-        from perseus.examples.gpt2.run_decode import gpu_busy
+        from perseus.runner.env import gpu_busy
         busy = gpu_busy(self.device)
         if busy:
             if not self.wait:
@@ -445,7 +447,7 @@ def main(argv=None):
         os.environ.update(plan["env"])
         os.environ.update(plan.get("runtime_env", {}))      # the registry's run-time switches (pinned staging, finish groups)
         if a.device is None:
-            vis = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+            vis = switch("CUDA_VISIBLE_DEVICES", "")
             a.device = int(vis.split(",")[0]) if vis.strip() else 0
         os.environ.setdefault("CUDA_VISIBLE_DEVICES", str(a.device))
     import warnings
@@ -488,7 +490,7 @@ def main(argv=None):
                       + " | ".join(tok.decode([int(t)]) for t in ids) + f"). Rephrase it to {plan['n_tok']} tokens.")
                 return 2
         work = Path(a.work_dir) if a.work_dir else Path(hf.scratch("cli_work", plan["name"]))
-        cache = None if a.no_record_cache else Path(os.environ.get("SANA_RECORD_DIR") or hf.scratch("cli_record", plan["name"]))
+        cache = None if a.no_record_cache else Path(switch("SANA_RECORD_DIR") or hf.scratch("cli_record", plan["name"]))
         enc = Encrypted(plan, a.device, work, T, a.wait, not a.no_save_programs, cache)
         T.say("warming up (once per process): ...")
         enc.warm_up()

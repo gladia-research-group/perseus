@@ -723,11 +723,15 @@ struct BArgs {
     trig_off: f64,
     trig_deg: usize,
     trig_da: u32,
+    /// stcf / stcf-prec: the refresh's raise drop (the route builds it with drops 0 and 1) and the alternative CtS
+    /// budget of drops >= 1 (FIDESLIB_CTS_ALT_BUDGET; 0 = off)
+    drop: u32,
+    cts_alt: u32,
 }
 
 fn bargs(a: &[String]) -> Res<BArgs> {
     let members = vec![(13, 64.0), (10, 8.0), (6, 1.0), (2, 0.25)];
-    let mut r = BArgs { cmd: a.first().cloned().ok_or("command")?, ks: vec![1, 2, 4, 8], reps: 10, cfs: vec![13], amps: vec![0.1, 1.0], real: false, level: 44, graph: false, out: None, gauss: None, members, seeds: 4, dirty: 4, fbs_t: 16, lut: "sign".into(), frac: false, post_file: None, fbs_cf: None, amp: 1.0, range: 1.0, dump: None, em_table: None, em_k: 16.0, em_da: 5, samples: None, pair: 0.0, post_s_file: None, trig_off: 0.0, trig_deg: 27, trig_da: 5 };
+    let mut r = BArgs { cmd: a.first().cloned().ok_or("command")?, ks: vec![1, 2, 4, 8], reps: 10, cfs: vec![13], amps: vec![0.1, 1.0], real: false, level: 44, graph: false, out: None, gauss: None, members, seeds: 4, dirty: 4, fbs_t: 16, lut: "sign".into(), frac: false, post_file: None, fbs_cf: None, amp: 1.0, range: 1.0, dump: None, em_table: None, em_k: 16.0, em_da: 5, samples: None, pair: 0.0, post_s_file: None, trig_off: 0.0, trig_deg: 27, trig_da: 5, drop: 0, cts_alt: 0 };
     let list = |s: &str| -> Res<Vec<f64>> { s.split(',').map(|x| x.parse::<f64>().map_err(|e| e.into())).collect() };
     let mut i = 1;
     while i < a.len() {
@@ -766,6 +770,8 @@ fn bargs(a: &[String]) -> Res<BArgs> {
             "--trig-off" => r.trig_off = v.parse()?,
             "--trig-deg" => r.trig_deg = v.parse()?,
             "--trig-da" => r.trig_da = v.parse()?,
+            "--drop" => r.drop = v.parse()?,
+            "--cts-alt" => r.cts_alt = v.parse()?,
             "--frac" => {
                 r.frac = true;
                 i += 1;
@@ -920,6 +926,14 @@ pub fn bench(args: &[String]) -> Res<bool> {
     let kmax = (*a.ks.iter().max().unwrap_or(&1)).max(8);
     let mut setup = BtsSetup::n32_shipped();
     setup.raise_drops = vec![0, 1];
+    if a.drop > 1 {
+        setup.raise_drops.push(a.drop);
+    }
+    setup.cts_alt_budget = a.cts_alt;
+    // the session's key-set switches (PC_BTS_MERGE_S2D=1, PC_BTS_STC_PS=<n>), as a plan's runtime line sets them
+    setup.merge_s2d = std::env::var("PC_BTS_MERGE_S2D").is_ok_and(|v| v == "1");
+    setup.stc_ps = std::env::var("PC_BTS_STC_PS").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    println!("[pc-bench] stcf raise drops {:?}, CtS alt {}, merge_s2d {}, stc_ps {}", setup.raise_drops, setup.cts_alt_budget, setup.merge_s2d, setup.stc_ps);
     setup.k_max = kmax;
     em_table_env(&mut setup)?;
     // fbs: message j at phase j q0 / 2t (CF log2 2t); EvalMod's output reads x 2^CF, folded into the series
@@ -990,13 +1004,24 @@ pub fn bench(args: &[String]) -> Res<bool> {
     geoms.extend(plan.sources.iter().flatten().map(|s| s.geom));
     let steps = rot_steps(&geoms, n);
     let spec = KeySetSpec { relin: true, conj: true, rots: steps.iter().map(|&s| RotSpec { step: s, q_top: None }).collect(), encaps: true, lean: None };
+    // the key-set switches' extra keys, as the session generates them (merge_s2d: CtS stage 0's sparse -> dense
+    // rotations; stc_ps: the StC input stages' keys at the entry's special primes)
+    let mut extra = pc_gpu::keys::ExtraKeySpec::default();
+    if setup.merge_s2d {
+        extra.sparse_rots.extend(plan.dense.s0_steps().into_iter().map(|st| (st, pc_gpu::keys::KskShape::full(&chain))));
+    }
+    if plan.input_kp() < chain.p.len() {
+        extra.ps_kp = plan.input_kp();
+        extra.rots_ps.extend(plan.input_steps().into_iter().map(|st| (st, plan.entry_top)));
+    }
     println!("[pc-bench] stcf host plan {:.1} s: entry limb {}, {} input stages, {} rotation keys", t0.elapsed().as_secs_f64(), plan.entry_top, plan.input.len(), steps.len());
     let dev = Device::open()?;
     let cfg = MemCfg { k_max: kmax, pool: vec![PoolClass { k: 1, count: 1 }], events: 64, scratch_cts: 2 };
     let mut mp = MemPlan::build::<W, M>(&chain, cfg)?;
     let lay = mp.lay;
-    let shapes: Vec<_> = spec.keys(&chain)?.into_iter().map(|(_, s)| s).collect();
-    mp.reserve("keys", spec.bytes::<W>(&chain, KskLayout::Dense)?);
+    let mut shapes: Vec<_> = spec.keys(&chain)?.into_iter().map(|(_, s)| s).collect();
+    shapes.extend(extra.keys(&chain)?.into_iter().map(|(_, s)| s));
+    mp.reserve("keys", spec.bytes::<W>(&chain, KskLayout::Dense)? + extra.bytes::<W>(&chain, KskLayout::Dense)?);
     mp.reserve("keygen", KeyGen::<W>::bytes(&lay, &shapes));
     mp.reserve("secret", DevSecret::<W>::bytes(&lay));
     mp.reserve("encrypt", Encryptor::<W>::bytes(&lay, false));
@@ -1037,12 +1062,19 @@ pub fn bench(args: &[String]) -> Res<bool> {
     let mut ops = Ops::new(&arena, &dev, &ex.compute, &ctx, ocfg)?;
     let mut work = BtsWork::<W>::new(&arena, lay, wshape)?;
     let mut keys = KeySet::<W>::carve(&arena, &chain, &spec, KskLayout::Dense)?;
+    keys.carve_extra(&arena, &chain, &extra)?;
     let mut prng = test_prng(0x6c);
     let sk = SecretKey::sample(&mut prng, n)?;
     let mut sec = DevSecret::<W>::carve(&arena, lay)?;
     sec.load(&ctx, &ex.compute, &sk)?;
     let mut kg = KeyGen::<W>::new(&arena, &ex.compute, &chain, &shapes)?;
+    let (xps, xsp) = (std::mem::take(&mut keys.rots_ps), std::mem::take(&mut keys.sparse_rots));
     let tk = kg.generate_set(&ctx, &mut ex, &sec, &mut keys, &mut prng)?;
+    (keys.rots_ps, keys.sparse_rots) = (xps, xsp);
+    let mut prng_x = test_prng(0x6e);
+    for k in keys.rots_ps.values_mut().chain(keys.sparse_rots.values_mut()) {
+        kg.generate(&ctx, &mut ex, &sec, k, &mut prng_x)?;
+    }
     println!("[pc-bench] keygen {} keys in {:.1} s", tk.keys, tk.total);
     let mut encr = Encryptor::<W>::new(&arena, &ex.compute, lay, false, &mut prng)?;
     let mut dec = Decryptor::<W>::new(&arena, &ex.compute, lay, dec_rows, kmax)?;
@@ -1078,7 +1110,7 @@ pub fn bench(args: &[String]) -> Res<bool> {
         "stcf" => {
             let ev: Vec<Event> = (0..16).map(|_| Event::timing(&dev)).collect::<std::result::Result<_, _>>()?;
             let cf = a.cfs[0];
-            let r = Route { cf: Some(cf), stc_first: true, real: a.real, ..Route::dense() };
+            let r = Route { cf: Some(cf), stc_first: true, real: a.real, raise_drop: a.drop, ..Route::dense() };
             for &k in &a.ks {
                 let vals: Vec<Vec<Complex>> = (0..k).map(|i| rand_c(17 + i as u64, slots, 1.0, a.real)).collect();
                 let mut dev_ms = Vec::new();
@@ -1312,7 +1344,7 @@ pub fn bench(args: &[String]) -> Res<bool> {
             for &cf in &a.cfs {
                 for own in [false, true] {
                     for real in if a.real { vec![false, true] } else { vec![false] } {
-                        let r = Route { cf: Some(cf), stc_first: true, real, ..Route::dense() };
+                        let r = Route { cf: Some(cf), stc_first: true, real, raise_drop: a.drop, ..Route::dense() };
                         let vals: Vec<Vec<Complex>> = a.amps.iter().map(|&amp| rand_c(7777, slots, amp, real)).collect();
                         for chunk in vals.chunks(kmax).zip(a.amps.chunks(kmax)) {
                             fresh(&mut x, &mut ex, chunk.0, a.level)?;

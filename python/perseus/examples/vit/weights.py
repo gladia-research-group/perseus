@@ -8,12 +8,14 @@ import types
 
 import numpy as np
 
-MODEL = os.environ.get("VIT_MODEL", "google/vit-base-patch16-224")
+from perseus.settings import switch
+
+MODEL = switch("VIT_MODEL", "google/vit-base-patch16-224", at_import=True)
 # VIT_MASSIVE="187,382,759,183": the residual stream carries these channels (ViT-B/16's massive activations, up to
 # ~1.7e3 from block 5 on) times VIT_MASSIVE_SCALE, so every ciphertext's range (the refreshes' precision) stays ~1e2;
 # the producing linears carry the scale, each LayerNorm restores it at its input, the client on the decrypted rows
-MASSIVE = [int(c) for c in os.environ.get("VIT_MASSIVE", "").split(",") if c]
-MASSIVE_SCALE = float(os.environ.get("VIT_MASSIVE_SCALE", "0.03125"))
+MASSIVE = [int(c) for c in switch("VIT_MASSIVE", "", at_import=True).split(",") if c]
+MASSIVE_SCALE = float(switch("VIT_MASSIVE_SCALE", "0.03125", at_import=True))
 
 
 def residual_scale(dim=768):
@@ -151,7 +153,7 @@ def exact_blocks(store, x, n_layers=12):
         for hh in range(H):
             sl = slice(hh * dh, (hh + 1) * dh)
             s = q[:, sl] @ k[:, sl].T / np.sqrt(dh)
-            if os.environ.get("VIT_REF_CAUSAL"):
+            if switch("VIT_REF_CAUSAL"):
                 s = s + np.triu(np.full(s.shape, -np.inf), 1)
             p = np.exp(s - s.max(axis=1, keepdims=True))
             p /= p.sum(axis=1, keepdims=True)
@@ -192,7 +194,7 @@ def block0_taps(store, x, b=0):
     for hh in range(H):
         sl = slice(hh * dh, (hh + 1) * dh)
         s = q[:, sl] @ k[:, sl].T / np.sqrt(dh)
-        if os.environ.get("VIT_REF_CAUSAL"):
+        if switch("VIT_REF_CAUSAL"):
             s = s + np.triu(np.full(s.shape, -np.inf), 1)
         p = np.exp(s - s.max(axis=1, keepdims=True))
         p /= p.sum(axis=1, keepdims=True)

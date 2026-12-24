@@ -19,6 +19,8 @@ import time
 
 import numpy as np
 
+from perseus.settings import switch, switch_on
+
 CONFIGS = "configs/model/approximation/bert_base_n32_t128/configs.json"
 # the arm's switches (a plan's runtime line carries them; the shell wins)
 ARM = {"PF_LAYOUT": "blocked", "PF_LINEAR": "pcmm", "LN_CHEB": "1", "SM_CHEB_GS": "1", "GELU_FOLD": "1",
@@ -44,6 +46,8 @@ def inputs(a, T):
             s, lab = sents[int(i)]
             ids, n = D.encode(s, T)
             out.append((f"sst2[{i}]", ids, n, lab))
+    if a.draw:
+        out += [(f"drawn[{i}]", ids, n, None) for i, (ids, n) in enumerate(D.drawn(a.draw, a.draw_seed, T))]
     return out
 
 
@@ -56,13 +60,15 @@ def _planned(a, model, groups, cl, st, results=None):
     from perseus import _pc
     from perseus._paths import resolve
     from . import data as D
-    from .planned import BertPlannedPrefill, plan_config
+    from perseus.runner.planned import plan_config
+
+    from .planned import BertPlannedPrefill
     rows_out = []
     for n, items in groups.items():
         model.rt.forget_masks()         # the previous token count's masks
         cfg = plan_config(a.plan, a.graphs)
         keys = _pc.KeySource.generate([], conj=True, layout=a.key_layout)
-        work = a.work_dir or os.path.join(os.environ.get("PC_WORK_DIR", "/tmp"), f"m10_bert_{os.getpid()}_{n}")
+        work = a.work_dir or os.path.join(switch("PC_WORK_DIR", "/tmp"), f"m10_bert_{os.getpid()}_{n}")
         run = BertPlannedPrefill(model, resolve(a.plan), cfg, keys, n_keys=n, work_dir=work, pt_rows=a.pt_rows,
                                  stc_cache=a.stc_cache, check_meta=a.check_meta, log=lambda m: print(m, flush=True),
                                  ccmm_kappa=[float(x) for x in a.ccmm_kappa.split(",")],
@@ -81,8 +87,13 @@ def _planned(a, model, groups, cl, st, results=None):
             continue
         run.setup(rows0)
         free0 = run.fhe.mem_info()[0] / 2 ** 30
+        keys_asked = run.key_manifest() if results is not None else None
+
+        def gpu_gb(run=run):
+            free, total = run.fhe.mem_info()
+            return (total - free) / 2 ** 30
         print(f"[bert] planned setup {time.time() - t_set:.1f}s; device free {free0:.2f} GB", flush=True)
-        if os.environ.get("BERT_WARMUP", "1") not in ("", "0"):
+        if switch_on("BERT_WARMUP", "1"):
             wids = np.array(ids0)
             wids[1:n - 1] = wids[1:n - 1][::-1].copy()
             t_w = time.time()
@@ -110,7 +121,7 @@ def _planned(a, model, groups, cl, st, results=None):
                       + (f" metadata mismatches {mm}" if a.check_meta else "") + f", free {frees[-1]} GB{kl_k}",
                       flush=True)
             wall = sorted(walls)[len(walls) // 2]
-            if os.environ.get("PF_GRAPH_VERIFY") and a.graphs:
+            if switch("PF_GRAPH_VERIFY") and a.graphs:
                 run.verify_graphs(vals)     # graph replay vs eager on one encryption, every block's output compared
             if a.check:
                 for b in range(model.n_layers):
@@ -130,7 +141,7 @@ def _planned(a, model, groups, cl, st, results=None):
                 rows_out.append((agree, kl))
                 if results is not None:
                     results({"name": name, "agree": agree, "kl": kl, "wall": wall, "walls": walls, "free_gb": frees,
-                             "bts": n_bts + n_fin[1]})
+                             "bts": n_bts + n_fin[1], "plan": a.plan, "keys": keys_asked, "gpu_gb": gpu_gb()})
             print(line, flush=True)
         stp, stc = run.sess.pcmm_stats(), (run.sess.ccmm_stats() if run.ccmm else {})
         print(f"[pcmm] calls={stp.get('calls')} linears={stp.get('linears')} missing={stp.get('missing')}; "
@@ -140,11 +151,13 @@ def _planned(a, model, groups, cl, st, results=None):
 
 
 def main(argv=None, results=None):
-    from perseus.examples.gpt2.run_decode import gpu_busy
+    from perseus.runner.env import gpu_busy
     ap = argparse.ArgumentParser()
     ap.add_argument("--tokens", type=int, default=128, help="T: rows padded to it")
     ap.add_argument("--text", default="128", help="'128': the 128-token text; '' for none")
     ap.add_argument("--sst2", default="", help="SST-2 validation indices: comma-separated, or a range a:b")
+    ap.add_argument("--draw", type=int, default=0, help="this many T-token texts of random SST-2 sentences")
+    ap.add_argument("--draw-seed", type=int, default=0)
     ap.add_argument("--layers", type=int, default=None)
     ap.add_argument("--device", type=int, default=None,
                     help="GPU index (default: the first of CUDA_VISIBLE_DEVICES)")
@@ -187,21 +200,21 @@ def main(argv=None, results=None):
         print(f"GPU {a.device} has other processes: {busy}; refusing (use --force)", file=sys.stderr)
         return 2
     from perseus._paths import resolve
-    from perseus.examples.gpt2 import env
+    from perseus.runner import env
     if a.plan:
         a.plan = resolve(a.plan)
-    over = {**{k: os.environ.get(k, v) for k, v in FAST.items()}, **ARM, **env.plan_runtime(a.plan, "n32"),
+    over = {**{k: switch(k, v) for k, v in FAST.items()}, **ARM, **env.plan_runtime(a.plan, "n32"),
             "GPT2_PACKING": "cachemir", **dict(kv.split("=", 1) for kv in a.set)}
     for k, v in over.items():
         if k.startswith("PF_"):
             os.environ.setdefault(k, str(v))
-    if a.plan and not os.environ.get("PF_PCMM_CALIB_IN"):
+    if a.plan and not switch("PF_PCMM_CALIB_IN"):
         cal = os.path.join(a.plan, "pcmm_calib.json")
         if os.path.exists(cal):
             os.environ["PF_PCMM_CALIB_IN"] = cal
     over = {"FIDESLIB_BTS_STC_FIRST": "2", "FIDESLIB_BTS_STC_FIRST_ROUTES": "dense",
-            "FIDESLIB_BTS_STC_FIRST_STAGED_ONLY": os.environ.get("PF_PCMM_STAGED_ONLY", "1"), **over}
-    cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+            "FIDESLIB_BTS_STC_FIRST_STAGED_ONLY": switch("PF_PCMM_STAGED_ONLY", "1"), **over}
+    cvd = switch("CUDA_VISIBLE_DEVICES", "")
     env.export_env(a.device, chain="n32", CKKS_COMPLEX="1", **over)
     os.environ["CUDA_VISIBLE_DEVICES"] = "" if a.fake else cvd
     if not a.configs:
@@ -222,8 +235,8 @@ def main(argv=None, results=None):
     from .model import BertPrefill
     d = Dims.gpt2()
     extra = prefill_rot_steps(d) | diag_rot_steps(d) | pcmm_rot_steps() | \
-        blocked_rot_steps(Blocks(d, int(os.environ.get("PF_NCH", "512"))), ladder_radix_bits())
-    if os.environ.get("PF_ATTN", "") == "ccmm":
+        blocked_rot_steps(Blocks(d, int(switch("PF_NCH", "512"))), ladder_radix_bits())
+    if switch("PF_ATTN", "") == "ccmm":
         from perseus.impl.sinc_mha import rot_steps as mha_rot_steps
         extra |= mha_rot_steps() | {16, d.N - 16}
     # the fake session: the capture (--fake) or the planned run's CPU twin
@@ -247,7 +260,7 @@ def main(argv=None, results=None):
     model.preload()
     from perseus.impl.pcmm import engine
     engine(model.rt).prepare(d.dim)
-    if os.environ.get("PF_ATTN", "") == "ccmm":
+    if switch("PF_ATTN", "") == "ccmm":
         from perseus.impl.ccmm import engine as ccmm_engine
         ccmm_engine(model.rt).prepare(d.dim)
     print(f"[bert] configs={a.configs} weights {time.time() - t_pre:.1f}s plan={a.plan}", flush=True)

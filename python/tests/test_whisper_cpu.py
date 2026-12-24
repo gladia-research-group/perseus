@@ -18,7 +18,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from perseus.examples.llama.prefix import PlainOps  # noqa: E402
+from perseus.decoder.prefix import PlainOps  # noqa: E402
 from perseus.examples.whisper import weights as W  # noqa: E402
 from perseus.examples.whisper.run_encoder import clip_seconds, clips, dims  # noqa: E402
 from perseus.impl.cross_attention import cache_cts, fill_cache  # noqa: E402

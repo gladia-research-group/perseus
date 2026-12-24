@@ -9,6 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
+from perseus.settings import switch, switch_on
 from perseus.impl.activation import gelu
 from perseus.impl.norm import norm_lanes
 from perseus.impl.poly import im_cleanse
@@ -20,7 +21,7 @@ from perseus.impl import blocked as BL
 from perseus.impl.prefill import evict_block_masks
 from perseus.impl.pcmm import PcmmLinear, band_shift, run as pcmm_run
 
-from .head import centre_lm, final_ln, lm_head
+from perseus.impl.head import centre_lm, final_ln, lm_head
 from .model import Gpt2Model, dist_report
 from . import weights as W
 
@@ -61,26 +62,26 @@ def prefill_block(rt, Xs, w, cfgs, ch: Chunks):
 
 
 # PF_LOCKSTEP=1: the GELU's two halves in lockstep, one refresh per pair
-_LOCKSTEP = os.environ.get("PF_LOCKSTEP", "0") not in ("", "0")
+_LOCKSTEP = switch_on("PF_LOCKSTEP", at_import=True)
 # PF_NORM_SHARE=1: one LayerNorm inverse-sqrt chain for every chunk (prefill.norm_all)
-_NORM_SHARE = os.environ.get("PF_NORM_SHARE", "1") not in ("", "0")
+_NORM_SHARE = switch_on("PF_NORM_SHARE", "1", at_import=True)
 # PF_GELU_JOINT=1: one refresh point for both halves between the GELU's P1 and P2 (a THOR block; a Chebyshev
 # block's single series has none)
-_GELU_JOINT = os.environ.get("PF_GELU_JOINT", "0") not in ("", "0")
+_GELU_JOINT = switch_on("PF_GELU_JOINT", at_import=True)
 
 
 # PF_LAST_QUERY=1 (with the tail): the last block computes the last position alone past its K / V (the tail reads
 # nothing else)
-_LAST_QUERY = os.environ.get("PF_LAST_QUERY", "0") not in ("", "0")
+_LAST_QUERY = switch_on("PF_LAST_QUERY", at_import=True)
 
 
 # PF_QKV_PACK=1: the last head group's K and V share one PCMM output when its real heads fill at most half of it
 # (GPT-2: heads 8-11 in a group of 8): V's heads ride K's padding heads, a rotation by half a group brings them home
-_QKV_PACK = os.environ.get("PF_QKV_PACK", "0") not in ("", "0")
+_QKV_PACK = switch_on("PF_QKV_PACK", at_import=True)
 
 
 def _kv_packed(B):
-    return _QKV_PACK and os.environ.get("PF_ATTN", "") != "ccmm" and 2 * B.group_dims(B.K - 1).H_real <= B.hg
+    return _QKV_PACK and switch("PF_ATTN", "") != "ccmm" and 2 * B.group_dims(B.K - 1).H_real <= B.hg
 
 
 def _pack_kv(B, k_cols, v_cols, k_vec, v_vec):
@@ -113,7 +114,7 @@ def qkv_split(rt, o, B):
 
 
 # PF_PCMM_CALIB=<json>: record every block linear's max |output| (the PCMM band shifts)
-_CALIB_PATH = os.environ.get("PF_PCMM_CALIB", "")
+_CALIB_PATH = switch("PF_PCMM_CALIB", "", at_import=True)
 _calib: dict[str, float] = {}
 
 
@@ -253,7 +254,7 @@ def prefill_block_blocked(rt, Xs, w, cfgs, ch: Chunks, B, last=None):
 
 
 def _layout_blocked():
-    return os.environ.get("PF_LAYOUT", "") == "blocked"
+    return switch("PF_LAYOUT", "") == "blocked"
 
 
 class Gpt2Prefill(Gpt2Model):
@@ -270,12 +271,12 @@ class Gpt2Prefill(Gpt2Model):
     def prefill_weights(self, b):
         """block_weights(b) from pinned coefficient rows (cached on disk); PF_STREAM=0 keeps named plaintexts."""
         w = self.block_weights(b)
-        if os.environ.get("PF_STREAM", "1") in ("", "0") or not hasattr(self.core, "pinned_empty"):
+        if switch("PF_STREAM", "1") in ("", "0") or not hasattr(self.core, "pinned_empty"):
             return w
         cache = self.__dict__.setdefault("_pf_stream", {})
         if b not in cache:
             from perseus.impl.layout import coeff_rows
-            root = Path(os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface"))) / "perseus" / \
+            root = Path(switch("HF_HOME", os.path.expanduser("~/.cache/huggingface"))) / "perseus" / \
                 "gpt2_coeff" / _coeff_key(self, b)
             root.mkdir(parents=True, exist_ok=True)
             sw = copy.copy(w)
@@ -307,7 +308,7 @@ class Gpt2Prefill(Gpt2Model):
             pinned = None if _use_pcmm(self) else getattr(self.core, "pinned_empty", None)
             root = None
             if pinned is not None:
-                root = Path(os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface"))) / "perseus" / \
+                root = Path(switch("HF_HOME", os.path.expanduser("~/.cache/huggingface"))) / "perseus" / \
                     "gpt2_diag" / _coeff_key(self, b)
                 root.mkdir(parents=True, exist_ok=True)
             enc = lambda name, Wm, sc, bias: DiagLinear.encode(Wm, d.N, d.t, sc, bias, name=f"b{b}.{name}",
@@ -345,7 +346,7 @@ class Gpt2Prefill(Gpt2Model):
         return bool(self.rt.ops.gelu_fold) and ge.method in ("thor_composite", "chebyshev")
 
     def prefill_stages(self, ch: Chunks):
-        diag = os.environ.get("PF_LINEAR", "pairs") in ("diag", "pcmm")
+        diag = switch("PF_LINEAR", "pairs") in ("diag", "pcmm")
 
         def block_fn(b):
             def compute(Xs):
@@ -400,7 +401,7 @@ class Gpt2Prefill(Gpt2Model):
 
     def preload_prefill(self):
         """Build every block's prefill weights before the clock."""
-        diag = os.environ.get("PF_LINEAR", "pairs") in ("diag", "pcmm")
+        diag = switch("PF_LINEAR", "pairs") in ("diag", "pcmm")
         for b in range(self.n_layers):
             self.diag_weights(b) if diag else self.prefill_weights(b)
 
@@ -423,7 +424,7 @@ class Gpt2Prefill(Gpt2Model):
 
     @property
     def blocks(self):
-        return BL.Blocks(self.rt.dims, int(os.environ.get("PF_NCH", "512")))
+        return BL.Blocks(self.rt.dims, int(switch("PF_NCH", "512")))
 
     def hidden(self, Xs, ch):
         if _layout_blocked():
@@ -435,7 +436,7 @@ class Gpt2Prefill(Gpt2Model):
 
 def _use_pcmm(model):
     """PF_LINEAR=pcmm."""
-    return os.environ.get("PF_LINEAR", "") == "pcmm"
+    return switch("PF_LINEAR", "") == "pcmm"
 
 
 def _coeff_key(model, b):

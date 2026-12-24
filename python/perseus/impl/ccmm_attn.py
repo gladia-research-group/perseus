@@ -5,30 +5,30 @@ pair (BOS + 127 prompt tokens); the BOS key / value sit on key token sinc.BOS_TO
 from __future__ import annotations
 
 import math
-import os
 
 import numpy as np
 
+from perseus.settings import switch, switch_on
 from . import ccmm as cm
 from . import sinc as sc
 from . import sinc_softmax as sm
 from .blocked import Blocks, sub_rt
 from .prefill import Chunks, join, rope_lanes, split
 
-SHIFT_QK = int(os.environ.get("PF_CCMM_SHIFT_QK", "5"))
-SHIFT_PV = int(os.environ.get("PF_CCMM_SHIFT_PV", "3"))
-QMAX = float(os.environ.get("PF_CCMM_QMAX", "4"))
-KMAX = float(os.environ.get("PF_CCMM_KMAX", "24"))
-VMAX = float(os.environ.get("PF_CCMM_VMAX", "8"))
+SHIFT_QK = int(switch("PF_CCMM_SHIFT_QK", "5", at_import=True))
+SHIFT_PV = int(switch("PF_CCMM_SHIFT_PV", "3", at_import=True))
+QMAX = float(switch("PF_CCMM_QMAX", "4", at_import=True))
+KMAX = float(switch("PF_CCMM_KMAX", "24", at_import=True))
+VMAX = float(switch("PF_CCMM_VMAX", "8", at_import=True))
 # PF_SM_UNPACK_FOLD=1: the unpack masks on the softmax's last Z (P one level shallower)
-UNPACK_FOLD = os.environ.get("PF_SM_UNPACK_FOLD", "0") not in ("", "0")
+UNPACK_FOLD = switch_on("PF_SM_UNPACK_FOLD", at_import=True)
 # PF_SM_HALF_PACK=1 (the half-head view, with PF_SM_UNPACK_FOLD): the softmax on the 16 score ciphertexts compressed to
 # 4 (sinc_softmax.compress_half; its first halves fill 8 of the 32 batch slots)
-HALF_PACK = os.environ.get("PF_SM_HALF_PACK", "0") not in ("", "0")
+HALF_PACK = switch_on("PF_SM_HALF_PACK", at_import=True)
 # PF_CCMM_CAUSAL=1 (the half-head view, merged): every CCMM score off its causal keys zeroed on the unmerge's masks, so
 # the exp's series reads only in-domain inputs (a non-causal product plus the invalid-key offset lands past -1: its
 # Chebyshev terms grow to ~10^2 and every refresh in the softmax pays for that range)
-CAUSAL = os.environ.get("PF_CCMM_CAUSAL", "0") not in ("", "0")
+CAUSAL = switch_on("PF_CCMM_CAUSAL", at_import=True)
 
 
 def _halves(ops, X):

@@ -8,6 +8,7 @@ import math
 
 import numpy as np
 
+from perseus.settings import switch, switch_on
 from . import ccmm as cm
 from . import sinc as sc
 from . import sinc_softmax as sm
@@ -21,7 +22,7 @@ from .prefill import Chunks, _KcExtrapolated, join, rope_lanes, split
 PAGE = 128
 # page p refreshes R / (PF_SM_R_SCALE (p + 1)): the last round's |R| grows about linearly with the key count (a
 # plaintext constant, the same op stream); PF_PAGED_R_SCALES=f0,f1,... overrides (the last entry for later pages)
-_R_SCALES = [float(v) for v in __import__("os").environ.get("PF_PAGED_R_SCALES", "").split(",") if v]
+_R_SCALES = [float(v) for v in switch("PF_PAGED_R_SCALES", "", at_import=True).split(",") if v]
 
 
 def r_scale(p: int) -> float:
@@ -52,7 +53,7 @@ def _page_meta(p: int):
 # PF_SM_META_CACHE=1 (default 0): page_meta and the reciprocal rounds' per-slot seed vectors are built once per page
 # (and softmax config) and reused: pure functions of their key, ~12 ms of host Python each that the GPU waits on. The
 # warm-up pass builds them; the cached arrays are read-only.
-_META_CACHE = __import__("os").environ.get("PF_SM_META_CACHE", "0") not in ("", "0")
+_META_CACHE = switch_on("PF_SM_META_CACHE", at_import=True)
 _meta_cache = {}
 _seed_cache = {}
 
@@ -92,20 +93,20 @@ def _valid(p: int, diag: bool, tq, tk, qv, o: int):
     return qv & (tk[o] <= tq)
 
 
-_DBG_LAYER = int(__import__("os").environ.get("PF_PAGED_DBG", "-1"))
-_RSTAT = __import__("os").environ.get("PF_PAGED_RSTAT", "0") not in ("", "0")
+_DBG_LAYER = int(switch("PF_PAGED_DBG", "-1", at_import=True))
+_RSTAT = switch_on("PF_PAGED_RSTAT", at_import=True)
 # PF_PAGED_STREAM=1: each block's P is built inside its P.V step and dropped after it (memory flat in the page count)
-_STREAM = __import__("os").environ.get("PF_PAGED_STREAM", "0") not in ("", "0")
+_STREAM = switch_on("PF_PAGED_STREAM", at_import=True)
 # PF_PAGED_DEVKV=1: a page's own K / V stay on the device for its diagonal block; host copies only for later pages
-_DEVKV = __import__("os").environ.get("PF_PAGED_DEVKV", "0") not in ("", "0")
+_DEVKV = switch_on("PF_PAGED_DEVKV", at_import=True)
 # PF_SM_EXP_EPS=2e-6: the softmax exp series' coefficient trim (relative to the largest; default poly.CHEB_COEFF_EPS
 # 1e-6). Layers whose degree-7 coefficient sits just above 1e-6 (14, 29 at d1 = 8) evaluate one level deeper and
 # refresh every score ciphertext before the first normalisation; 2e-6 cuts them to degree 6 like their neighbours
-_EXP_EPS = float(__import__("os").environ.get("PF_SM_EXP_EPS", "0") or 0) or None
+_EXP_EPS = float(switch("PF_SM_EXP_EPS", "0", at_import=True) or 0) or None
 # PF_SM_R_RAISE=d: the last round's deliberate R refreshes (PF_SM_R_REFRESH / PF_SM_R_ITER) raise d composite levels
 # below the top (the route's raise variant; FIDESLIB_BTS_RAISE_DROPS must list d): their outputs have 3-4 levels of
 # slack before the unpack products. The capture lands them d levels lower too (CapFhe.raise_drop)
-_R_RAISE = int(__import__("os").environ.get("PF_SM_R_RAISE", "0") or 0)
+_R_RAISE = int(switch("PF_SM_R_RAISE", "0", at_import=True) or 0)
 
 
 def _r_refresh(ops, x):

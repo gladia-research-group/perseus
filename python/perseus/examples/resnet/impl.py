@@ -6,7 +6,7 @@ from __future__ import annotations
 import numpy as np
 
 from perseus.impl.driver import ImplModel
-from perseus.examples.bert.planned import EncoderPlannedPrefill
+from perseus.runner.planned import EncoderPlannedPrefill
 from perseus.impl.prefill import name_inputs
 
 

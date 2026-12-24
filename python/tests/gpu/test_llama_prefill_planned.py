@@ -20,7 +20,7 @@ PLAN = "bootstrap_placements/llama31_8b_prefill128"
 
 @pytest.mark.skipif(not os.environ.get("HF_HOME"), reason="Llama weights / oracle cache (HF_HOME) missing")
 def test_llama_prefill_planned_two_blocks(tmp_path, monkeypatch, capsys):
-    from perseus.examples.llama import run_prefill
+    from perseus.decoder import run_prefill
     monkeypatch.setenv("PERSEUS_SLOTVEC_CACHE", "0")
     got = {}
     # blocks 0-1 are full blocks in the plan: its PF_LAST_QUERY tail is block 31's, not the last of a --layers run

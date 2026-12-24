@@ -204,12 +204,12 @@ def fit_scaled(rows, section, tol=5e-3, sum_tol=1e-5, lo_margin=2.0, hi_margin=1
     schedule of `section` (its entry_scale, p, c, m kept). rows: a list of [N, vocab] logit arrays (memmaps are read
     `batch` rows at a time; rows with a non-finite logit are skipped). Per iteration, in order, the band of
     sum (x - mu)^2 over the rows (the earlier iterations run with their fitted steps) is widened by lo_margin below and
-    hi_margin above (heavy_margin after the schedule's largest power: there sum (x - mu)^2 goes as the top value to
-    twice that power, the heaviest tail), x_scale = 1 / its top, and the Newton steps reach a relative error tol on
+    hi_margin above (heavy_margin after the schedule's largest power but the last: there sum (x - mu)^2 goes as the top
+    value to twice that power, the heaviest tail), x_scale = 1 / its top, and the Newton steps reach a relative error tol on
     it, never below the exact value; the final 1 / S the same with sum_tol and sum_margin."""
     sec = {"entry_scale": section["entry_scale"], "p": list(section["p"]), "c": list(section["c"]),
            "m": list(section["m"]), "x_scale": [], "newton": []}
-    heavy = 1 + int(np.argmax(sec["p"]))
+    heavy = 1 + int(np.argmax(sec["p"][:-1]))
 
     def band(upto):
         vals = []

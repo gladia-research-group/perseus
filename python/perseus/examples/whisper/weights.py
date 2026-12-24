@@ -17,12 +17,14 @@ import types
 
 import numpy as np
 
-MODEL = os.environ.get("WHISPER_MODEL", "openai/whisper-base.en")
+from perseus.settings import switch
+
+MODEL = switch("WHISPER_MODEL", "openai/whisper-base.en", at_import=True)
 SR = 16000                      # samples per second
 # The encoder's window: Whisper's 30-s log-mel cut to its first WINDOW_S seconds, the position embedding to its first T
 # rows. A shorter window keeps the 30-s window's accuracy on clips that leave it >= 2 s of silence (test-clean, float:
 # 10-s window on clips <= 8 s WER 3.99 % vs 4.08 %; clips filling it loop), at ~(WINDOW_S / 30)^2 of the attention.
-WINDOW_S = int(os.environ.get("WHISPER_WINDOW_S", "10"))
+WINDOW_S = int(switch("WHISPER_WINDOW_S", "10", at_import=True))
 N_MELS, N_FRAMES = 80, 100 * WINDOW_S     # the window's log-mel frames (10 ms hop)
 T = N_FRAMES // 2               # encoder positions (conv2's stride)
 MAX_CLIP_S = WINDOW_S - 2 if WINDOW_S < 30 else 30.0     # the longest clip a window transcribes

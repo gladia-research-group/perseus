@@ -5,3 +5,4 @@ runtime=FIDESLIB_BTS_SHIFT=1 FIDESLIB_SPRU=64 SM_DEN_RECIP=1 FIDESLIB_BTS_REAL=1
 configs=configs/model/approximation/llama31_8b_n32_ctx512_silus/configs.json
 em_table=the dense refreshes' EvalMod series of degree 47 with 2 double angles (bts.em_table 47:2, as gpt2_decode): they land 4 levels lower than the frozen table's 14 / 5 (BTS_LEVEL 24, fallback 30); the deliberate-landing remap 24:14 dropped; the recordings made again under this runtime= line (graphs/LLAMA.txt)
 rd=scripts/utils/rd_pass.sh
+loop=python/perseus/examples/llama/make_plan.sh (loop)

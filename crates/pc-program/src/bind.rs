@@ -72,6 +72,26 @@ pub struct CoeffSumStep {
     pub rows: Vec<u32>,
 }
 
+/// PC_COEFF_ORDER (default on; 0 = the recorded order): a streamed-weight sum reads first the terms the previous sum
+/// read last (`term_order`). The sum's words do not depend on the order (each product and partial sum is reduced
+/// mod p exactly).
+pub fn coeff_order() -> bool {
+    !matches!(std::env::var("PC_COEFF_ORDER").as_deref().map(str::trim), Ok("0") | Ok("off"))
+}
+
+/// The order a streamed-weight sum over the term vars `terms` reads them in: the terms the previous sum (`prev`, in
+/// its read order) also read, latest first (their ciphertexts the most likely still in L2: `CoeffRowsDevice::sum`
+/// runs a sum's chunks in order, its remainder chunk first), then the others in their recorded order.
+pub fn term_order(prev: &[u32], terms: &[u32]) -> Vec<usize> {
+    let pos: std::collections::HashMap<u32, usize> = prev.iter().enumerate().map(|(i, &v)| (v, i)).collect();
+    let mut o: Vec<usize> = (0..terms.len()).collect();
+    o.sort_by_key(|&i| match pos.get(&terms[i]) {
+        Some(&p) => (0, usize::MAX - p),
+        None => (1, i),
+    });
+    o
+}
+
 /// The weight frame of a bound block: every linear it streams (first-use order) at a row offset, whole (`rows` =
 /// the linear's row count, whether or not the block reads every row); `total` rows.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -174,6 +194,10 @@ pub enum UnitKind {
     /// source taken with a rescale in its preludes; `steps[j]` is step `lo + j` over the group's sources (`Unit::ins`)
     /// and earlier values; the last step's output is written in one pass, the other outputs never.
     Affine { steps: Vec<AffStep> },
+    /// Streamed-weight sums over one term set (compile `batch::coeff_group`): step `lo + k` is sum `cs[k]`
+    /// (`Bound::coeff_sums`), every one reading the terms `Unit::ins` in that order; run chunk by chunk across the
+    /// members (pc-gpu `CoeffRowsDevice::sum_group`).
+    CoeffGroup { cs: Vec<u32> },
     /// A product by i read once, by the add or sub after it (pc-gpu `Ops::mult_i_add`): step `lo` multiplies
     /// `Unit::ins[0]` by i, step `lo + 1` adds (`sub`: subtracts) it and `Unit::ins[1]`, the product first when
     /// `product_first`.
@@ -545,6 +569,9 @@ impl<'a, W: DevWord> Bound<'a, W> {
         let mut alias: Vec<String> = vec![];
         let mut finishes: Vec<FinishStep> = vec![];
         let mut coeff_sums: Vec<CoeffSumStep> = vec![];
+        // the term vars of the last streamed-weight sum, in the order it reads them (coeff_order)
+        let mut prev_terms: Vec<u32> = vec![];
+        let order_terms = coeff_order();
         let mut mult_sums: Vec<Vec<u32>> = vec![];
         let streams = match env.streams {
             Some(src) => stream_layout(p, src).map_err(|missing| berr(block, format!("{} streamed linear(s) the runtime does not hold (StreamSource): {}", missing.len(), list(&missing))))?,
@@ -574,6 +601,8 @@ impl<'a, W: DevWord> Bound<'a, W> {
         let mut pre_resc: Vec<[bool; 2]> = vec![];
         for op in &p.ops {
             first_step.push(steps.len());
+            // a batch of streamed-weight sums: every member reads its terms in the first member's order (as vars)
+            let mut group_terms: Option<Vec<u32>> = None;
             for m in op.members() {
                 let on = |o: Operand| m.pre.iter().any(|x| matches!(x, Prelude::Rescale(w) | Prelude::DropTo(w, _) | Prelude::ScalarAdjust(w, _) if *w == o));
                 pre.push([on(Operand::A), on(Operand::B)]);
@@ -613,6 +642,28 @@ impl<'a, W: DevWord> Bound<'a, W> {
                             return Err(berr(block, format!("{}: row {row} of a {n}-row streamed linear", r.name)));
                         }
                         rows.push(off + row);
+                    }
+                    let (mut ins, mut rows) = (ins, rows);
+                    let o: Option<Vec<usize>> = match &group_terms {
+                        Some(vs) => {
+                            let mut used = vec![false; m.ins.len()];
+                            let mut o = Vec::with_capacity(vs.len());
+                            for v in vs {
+                                let i = (0..m.ins.len()).find(|&i| !used[i] && m.ins[i] == *v).ok_or_else(|| berr(block, format!("coeff_sum batch {:?}: the members read different terms", m.origin)))?;
+                                used[i] = true;
+                                o.push(i);
+                            }
+                            Some(o)
+                        }
+                        None => order_terms.then(|| term_order(&prev_terms, &m.ins)),
+                    };
+                    if let Some(o) = &o {
+                        ins = o.iter().map(|&i| ins[i]).collect();
+                        rows = o.iter().map(|&i| rows[i]).collect();
+                    }
+                    prev_terms = o.map_or_else(|| m.ins.clone(), |o| o.iter().map(|&i| m.ins[i]).collect());
+                    if group_terms.is_none() && matches!(op.kind, Kind::Batched(_)) {
+                        group_terms = Some(prev_terms.clone());
                     }
                     coeff_sums.push(CoeffSumStep { ins: ins.clone(), rows });
                     let vm = |k: usize| m.ins.get(k).map(|&v| p.vars[v as usize].meta);
@@ -927,6 +978,25 @@ impl<'a, W: DevWord> Bound<'a, W> {
                 unit_of[lo..hi].iter_mut().for_each(|x| *x = units.len() as u32);
                 units.push(Unit { lo: lo as u32, hi: hi as u32, ins, kind, chain: NONE, off: false });
             }
+        }
+        // batches of streamed-weight sums over one term set (compile `batch::coeff_group`): one unit when every member
+        // reads the same term slots in the same order and the outputs are distinct slots outside the terms
+        for (oi, op) in p.ops.iter().enumerate() {
+            let (lo, hi) = (first_step[oi], first_step[oi + 1]);
+            if op.members().len() < 2 || hi - lo != op.members().len() || unit_of[lo..hi].iter().any(|&u| u != NONE) {
+                continue;
+            }
+            let cs: Vec<u32> = steps[lo..hi].iter().filter_map(|st| if let StepOp::CoeffSum { c } = st.op { Some(c) } else { None }).collect();
+            if cs.len() != hi - lo {
+                continue;
+            }
+            let ins = coeff_sums[cs[0] as usize].ins.clone();
+            let outs: Vec<u32> = steps[lo..hi].iter().map(|st| st.out).collect();
+            if cs.iter().any(|&c| coeff_sums[c as usize].ins != ins) || outs.iter().enumerate().any(|(k, o)| ins.contains(o) || outs[..k].contains(o)) {
+                continue;
+            }
+            unit_of[lo..hi].iter_mut().for_each(|x| *x = units.len() as u32);
+            units.push(Unit { lo: lo as u32, hi: hi as u32, ins, kind: UnitKind::CoeffGroup { cs }, chain: NONE, off: false });
         }
         // affine element-wise groups: runs of constant products, negations, constant adds, adds and subs outside the
         // units, cut at every output read outside the run, read twice, by the driver (a block output) or through a

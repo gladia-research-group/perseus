@@ -1,5 +1,5 @@
 """SANA-Sprint (and the text-to-image forward: Gemma-2 -> caption -> SANA) PLANNED on the device: one compiled `Program`
-per stage, run in Rust, on the Llama prefill's pipeline (examples/llama/planned.py): the op stream recorded once on the
+per stage, run in Rust, on the Llama prefill's pipeline (decoder/planned.py): the op stream recorded once on the
 CPU twin for the set prompt length, its plaintexts kept once per distinct value, the stage outputs in two register
 sets, the PCMM linears served by the session.
 
@@ -16,6 +16,7 @@ import time
 
 import numpy as np
 
+from perseus.settings import switch, switch_on
 from perseus.impl.pcmm import deferred_planes, session_specs
 from perseus.impl.pt_classes import stage_levels, store_spare
 from perseus.impl.prefill import PlannedPrefill
@@ -24,7 +25,7 @@ from perseus.impl.prefill import PlannedPrefill
 def record_workers():
     """PERSEUS_RECORD_WORKERS, else the process's CPUs less two (at most 32): the threads encoding PCMM weights
     while a record runs."""
-    if os.environ.get("PERSEUS_RECORD_WORKERS"):
+    if switch("PERSEUS_RECORD_WORKERS"):
         return int(os.environ["PERSEUS_RECORD_WORKERS"])
     return max(1, min(32, len(os.sched_getaffinity(0)) - 2))
 
@@ -101,7 +102,7 @@ class SanaPlannedPrefill(PlannedPrefill):
 
     def __init__(self, model, plan_dir, config, keys, **kw):
         super().__init__(model, plan_dir, config, keys, **kw)
-        if os.environ.get("SANA_PCMM_BATCH"):         # finish group size (runtime only; the plan's is 4): 2 measured 4% faster per output
+        if switch("SANA_PCMM_BATCH"):         # finish group size (runtime only; the plan's is 4): 2 measured 4% faster per output
             self.cfg["model.prefill.pcmm_batch"] = int(os.environ["SANA_PCMM_BATCH"])
         self.n_stages = len(model.stages())
         self.labels = [f"block_{b}" for b in range(self.n_stages)]
@@ -413,7 +414,7 @@ class SanaPlannedPrefill(PlannedPrefill):
         if gone:
             self.store.evict(gone)
         new = [(key, lv) for key, lv in need if (key, lv) not in self._resident]
-        if new and os.environ.get("SANA_PT_PINNED", "") not in ("", "0"):
+        if new and switch_on("SANA_PT_PINNED", ""):
             # SANA_PT_PINNED=1: the session keeps each plaintext's values pinned (copied the first time its key is
             # staged) and encodes from there: no host copy and no lane wait per plaintext
             seen = self.__dict__.setdefault("_pt_pinned", set())
@@ -437,7 +438,7 @@ class SanaPlannedPrefill(PlannedPrefill):
         if gone:
             self.sess.pcmm_evict(gone)
         new = sorted(need - self._wres)
-        pin = os.environ.get("SANA_PCMM_PINNED", "") not in ("", "0")
+        pin = switch_on("SANA_PCMM_PINNED", "")
         for nm in new:
             if pin:     # SANA_PCMM_PINNED=1: the session keeps the planes pinned and uploads without a lane sync
                 seen = self.__dict__.setdefault("_pinned", set())
@@ -455,7 +456,7 @@ class SanaPlannedPrefill(PlannedPrefill):
         if x0 is None:
             vals = self.in_vals if vals is None else vals
             x0 = [self.fhe.encrypt(v, lv, dg) for v, (lv, dg) in zip(vals, self.in_metas[0])]
-        times = [] if os.environ.get("PC_STAGE_TIMES", "") not in ("", "0") else None
+        times = [] if switch_on("PC_STAGE_TIMES", "") else None
         for b in range(self.n_stages):
             t0 = time.perf_counter()
             n_pts = self.stage_pts(b)
@@ -489,20 +490,20 @@ class SanaPlannedPrefill(PlannedPrefill):
 
 def device_run(a, model, check, tag):
     """A runner's planned device run (its --plan, --graphs, --key-layout, --work-dir, --compile-only, --repeat), as
-    examples/llama/run_prefill.py runs one: record + compile on the twin, the planned Session, `--repeat` timed
+    decoder/run_prefill.py runs one: record + compile on the twin, the planned Session, `--repeat` timed
     forwards (each: stage 0's inputs encrypted, every stage issued, the device drained), then the checking forward
     (`check(b, slot vectors)` -> a line or ""). Returns {run, out (the last stage's slot vectors), walls, lines
     ({stage: check line}), bts, free (GB after the last forward)}, or None with --compile-only."""
     from perseus import _pc
     from perseus._paths import resolve
-    from perseus.examples.bert.planned import plan_config
+    from perseus.runner.planned import plan_config
     plan = resolve(a.plan)
     keys = _pc.KeySource.generate([], conj=True, layout=a.key_layout)
-    work = a.work_dir or os.path.join(os.environ.get("PC_WORK_DIR", "/tmp"), f"{tag}_{os.getpid()}")
+    work = a.work_dir or os.path.join(switch("PC_WORK_DIR", "/tmp"), f"{tag}_{os.getpid()}")
     run = SanaPlannedPrefill(model, plan, plan_config(plan, a.graphs), keys, work_dir=work,
                              log=lambda m: print(m, flush=True))
     t0 = time.time()
-    if a.graphs and os.environ.get("PC_STC_CACHE_PER_PROGRAM", "") not in ("", "0") and not a.compile_only:
+    if a.graphs and switch_on("PC_STC_CACHE_PER_PROGRAM", "") and not a.compile_only:
         # the session refuses it only at its open, after record + compile (~77 min at 768 px): fail before them.
         # A captured graph needs every StC-first key resident (~25 GB at 768 px) and every PCMM weight (~16.7 GB):
         # ~112 GB with the rest, past a 96 GB card (11-11)
@@ -519,11 +520,11 @@ def device_run(a, model, check, tag):
     if a.compile_only:
         return None
     if getattr(a, "wait_free", False):                 # record + compile overlapped with another run on the GPU
-        from perseus.examples.gpt2.run_decode import gpu_busy
+        from perseus.runner.env import gpu_busy
         while gpu_busy(a.device):
             time.sleep(30)
         print(f"[{tag}] GPU {a.device} free, setup starts", flush=True)
-    if a.graphs and os.environ.get("PC_PCMM_WEIGHTS_PER_PROGRAM", "") not in ("", "0"):
+    if a.graphs and switch_on("PC_PCMM_WEIGHTS_PER_PROGRAM", ""):
         # a captured PCMM finish bakes its weight buffer: with CUDA graphs every linear stays resident (the session
         # refuses pooled weights; ~16.7 GB of weights at 768 px instead of the most one stage finishes)
         os.environ["PC_PCMM_WEIGHTS_PER_PROGRAM"] = "0"
@@ -575,7 +576,7 @@ def device_run(a, model, check, tag):
 
 
 def summary(tag, res, err):
-    """The run's SUMMARY line (examples/llama/run_prefill.py's): the median wall, the refreshes, the gate."""
+    """The run's SUMMARY line (decoder/run_prefill.py's): the median wall, the refreshes, the gate."""
     w = res["walls"]
     print(f"[{tag}] SUMMARY wall={sorted(w)[len(w) // 2]:.2f}s bts={res['bts']} {err} free={res['free']}GB "
           f"walls={[round(x, 2) for x in w]}", flush=True)

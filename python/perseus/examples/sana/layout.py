@@ -12,15 +12,15 @@ tokens instead of 6 (12% fewer refreshes, the same values); the two halves of a 
 columns (64 mod 24 = 16), which the depthwise convolution's masks carry (kernels.depthwise3x3)."""
 from __future__ import annotations
 
-import os
 
 import numpy as np
 
+from perseus.settings import switch_on
 from .hf import RES
 
 N, NCH, LANES = 1 << 15, 512, 64
 IMG = RES // 32                           # the latent image's side (DC-AE's 32x: 24 at 768 px)
-TIGHT = os.environ.get("SANA_TIGHT_ROWS", "0") not in ("", "0")
+TIGHT = switch_on("SANA_TIGHT_ROWS", at_import=True)
 GRID = IMG if TIGHT else 32               # token slots per image row
 G = -(-IMG * GRID // (2 * LANES))         # chunk pairs (ciphertexts per channel block)
 TOK = G * 2 * LANES                       # token slots (IMG x IMG tokens; the others hold copies)

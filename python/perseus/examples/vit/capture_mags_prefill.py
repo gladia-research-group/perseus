@@ -21,7 +21,7 @@ def main(argv=None):
     ap.add_argument("--plan", default=None)
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     a = ap.parse_args(argv)
-    from perseus.examples.gpt2 import env
+    from perseus.runner import env
     over = {**env.plan_runtime(a.plan, "n32"), "GPT2_PACKING": "cachemir", **dict(kv.split("=", 1) for kv in a.set)}
     for k, v in {"CHAIN": "n32", **env.ENV, **over}.items():
         os.environ[k] = str(v)

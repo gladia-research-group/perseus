@@ -347,7 +347,12 @@ def test_attention_last_llama_geometry():
     got = BL.decrypt_blocked(rt, BL.attention_last(rt, Q, K, V, sm, ch, B, Tq - 1, rope=rope, prefixes=prefixes, kv=kv),
                              ch, B, d.dim)
     assert np.abs(got - ref[Tq - 1][None, :]).max() < 1e-12 * max(1.0, np.abs(ref).max())
+    # V is read after the public value joined its padding lane, which the hand-off's masks drop (to_decode_cache)
+    cp, lp = divmod(ch.T, B.t)
+    pad = np.arange(d.N) % B.t == lp
     for b in range(B.Kkv):
         for name in ("K", "V"):
-            for x, y in zip(kv[b][name], kv_ref[b][name]):
-                assert np.abs(np.asarray(x) - np.asarray(y)).max() < 1e-12
+            assert len(kv[b][name]) == len(kv_ref[b][name]) == 2
+            for c, (x, y) in enumerate(zip(kv[b][name], kv_ref[b][name])):
+                want = np.asarray(y) + (np.where(pad, prefixes[b][1], 0.0) if name == "V" and c == cp else 0.0)
+                assert np.abs(np.asarray(x) - want).max() < 1e-12

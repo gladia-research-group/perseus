@@ -338,6 +338,31 @@ impl PyProgram {
         }
         s.into_iter().collect()
     }
+    /// {step (as written): (top, level, deg)} of the rotation by it that reads the highest FIDESlib top limb, over the
+    /// block's Rotate and RotateSum ops on `config`'s chain (the session's): the band the step's key needs.
+    fn rot_tops(&self, config: &crate::config::PyConfig) -> PyResult<BTreeMap<i64, (u32, u32, u8)>> {
+        let chain = crate::shadow::chain_of(&config.0)?;
+        let mut m: BTreeMap<i64, (u32, u32, u8)> = BTreeMap::new();
+        for op in &self.prog.ops {
+            for o in op.members() {
+                let steps: Vec<i64> = match &o.kind {
+                    Kind::Rotate(k) => vec![*k],
+                    Kind::RotateSum(v) => v.clone(),
+                    _ => continue,
+                };
+                let &v = o.ins.first().ok_or_else(|| PyRuntimeError::new_err("rotation without an input"))?;
+                let meta = &self.prog.vars[v as usize].meta;
+                let top = chain.top_at(meta.level).ok_or_else(|| PyValueError::new_err(format!("level {} off the chain", meta.level)))? as u32;
+                for k in steps {
+                    let t = m.entry(k).or_insert((0, 0, 0));
+                    if top > t.0 {
+                        *t = (top, meta.level, meta.deg);
+                    }
+                }
+            }
+        }
+        Ok(m)
+    }
     /// The compile check: (pinned vars, errors).
     #[getter]
     fn check(&self) -> (usize, Vec<String>) {
@@ -1090,6 +1115,12 @@ fn run_block(dev: &Dev, idx: usize, ins: &[In<'_>], outputs: &[(usize, usize)], 
                             let dir = std::env::var("PC_TL_OUT").unwrap_or_else(|_| ".".into());
                             let _ = std::fs::create_dir_all(&dir);
                             let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{}.tl", b.label)), out);
+                            // the steps' profile classes and output vars (index, class, var), for attributing the stamps
+                            let steps: String = (0..b.steps.len()).map(|i| {
+                                let (c, v) = pc_program::replay::step_desc(b, i);
+                                format!("{i} {c} {v}\n")
+                            }).collect();
+                            let _ = std::fs::write(std::path::Path::new(&dir).join(format!("{}.steps", b.label)), steps);
                             Ok(())
                         })?;
                     }

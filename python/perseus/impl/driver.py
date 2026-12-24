@@ -15,11 +15,14 @@ import functools
 import json
 import os
 import resource
+import shutil
 import threading
 import time
 
 import numpy as np
 
+from perseus import settings
+from perseus.settings import switch, switch_on
 from . import kv_homes
 from .attention import pv_product_name
 from .layout import Dims
@@ -34,8 +37,8 @@ class ImplModel:
             from perseus import _pc as core
         self.inf, self.core = inf, core
         if unit is None:
-            unit = int(os.environ.get("COMPOSITE_DEGREE", "2"))
-        prec = int(os.environ.get("BTS_PRECISION", "12"))
+            unit = int(switch("COMPOSITE_DEGREE", "2"))
+        prec = int(switch("BTS_PRECISION", "12"))
         if profile:
             from .profile import TimedOps
             ops = TimedOps(inf, core, unit, prec)
@@ -63,7 +66,7 @@ class ImplModel:
         # n32 decode) and the per-stage device fences the offload needs go away (-0.08 s/token with the other
         # barrier removals, 2026-10-11)
         if kv_offload is None:
-            kv_offload = os.environ.get("IMPL_KV_OFFLOAD", "0") not in ("", "0")
+            kv_offload = switch_on("IMPL_KV_OFFLOAD")
         self.kv_offload = bool(kv_offload) and hasattr(inf, "kv_store")
         self._parked = {}              # stage -> keys whose ciphertexts live in the arena
         self._ring_order = []          # prefixes of the ring's stages, in order
@@ -175,7 +178,7 @@ class ImplModel:
             return
         if self._base_routes is None:
             self._base_routes = set(self.inf.sparse_routes)
-        ahead = int(os.environ.get("SM_ROUTE_AHEAD", "0") or 0)
+        ahead = int(switch("SM_ROUTE_AHEAD", "0") or 0)
         want = self.routes_for(pos + ahead)
         if want is None:
             return
@@ -205,7 +208,7 @@ class ImplModel:
         """Per-stage graph / plan setup (the C++ decode body: reset the naming state, scope,
         install the plan, open the capture)."""
         inf, core = self.inf, self.core
-        if self.plans is not None or os.environ.get("FHE_GRAPH_DIR"):
+        if self.plans is not None or switch("FHE_GRAPH_DIR"):
             core.reset_graph_runtime(inf)
             if self.plans is not None and self._plan_for(b) is None:
                 inf.clear_bootstrap_plan()      # this stage runs eager under a planned model
@@ -638,7 +641,7 @@ def v_state_levels(plan_dirs, n, unit):
     reads them, with the softmax's output (attention.pv_product_name): at its level they hold the limbs it reads and no
     more; over several plans the richest level any of them reads (a block one of them does not plan so: 0).
     `unit`: primes per level (FheOps.unit). KV_V_LEVEL=0: off."""
-    if os.environ.get("KV_V_LEVEL") == "0":
+    if switch("KV_V_LEVEL") == "0":
         return [0] * n
     dirs = (plan_dirs,) if isinstance(plan_dirs, (str, os.PathLike)) else tuple(plan_dirs)
     return list(_v_state_levels(tuple(str(d) for d in dirs), n, unit))
@@ -833,6 +836,7 @@ class PlannedRun:
         for lab, b in self.variants.items():
             live[lab] = live[self.labels[b]]
             metas[lab] = {k: v for k, v in metas[self.labels[b]].items() if k != ref[b].inputs()[0]}
+        settings.check()
         self.progs = _pc.Program.compile(self.work_dir, str(self.plan_dir), config=self.cfg,
                                          blocks=[self.labels[b] for b in ref] + list(self.variants), live_out=live,
                                          input_metas=metas, schedule=self.schedule)
@@ -1214,6 +1218,38 @@ def _sig(r):
     return tuple((n["op_type"], len(n["inputs"]), n.get("step")) for n in r.nodes)
 
 
+def chain_stages(build, metas, stages):
+    """`build()`'s programs once every input of each stage (stage before, stage, the names of what the one before hands
+    it) enters at the level the one before leaves it: the compiler seeds a block's first input alone from the block
+    before, a vocabulary of several ciphertexts hands over more. `metas`: the input levels `build` reads, completed here."""
+    for _ in range(len(stages) + 1):
+        progs, stale = build(), False
+        for before, stage, names in stages:
+            outs = [progs[before].outputs[progs[before].output_index(nm)][1:3] for nm in names]
+            for (nm, lv, deg, _sf), out in zip(progs[stage].inputs, outs, strict=True):
+                if (lv, deg) != tuple(out):
+                    metas[stage][nm], stale = tuple(out), True
+        if not stale:
+            return progs
+    raise RuntimeError(f"stages {[x[1] for x in stages]}: their inputs' levels do not settle")
+
+
+def record_refresh(model, ops_of: dict, ct):
+    """The twin's bootstrap of `ct` outside every stage (a hand-off's K / V), returned refreshed; its nodes join
+    `ops_of` {input (level, deg): nodes}, which StreamedPlannedRun.refresh_ops compiles into programs."""
+    fhe, key = model.inf.fhe, (int(ct.level), int(ct.noise_deg))
+    if fhe.nodes is not None:
+        raise RuntimeError("record_refresh inside a recorded stage")
+    fhe.gen += 1
+    fhe.nodes, fhe.ct_counter, fhe.pt_counter = [], 0, 0
+    try:
+        model.rt.ops.bootstrap(ct)
+        ops_of.setdefault(key, fhe.nodes)
+    finally:
+        fhe.nodes = None
+    return ct
+
+
 class StreamedPlannedRun:
     """PLANNED with streamed weights and pinned K/V (see above). `recorder`: a Recorder on the model's CPU twin whose
     weight sums record streamed rows (LlamaModel.stream_twin); `labels[i]`: the plan block of stage i (the tail is
@@ -1235,6 +1271,8 @@ class StreamedPlannedRun:
         # generation (labels past CutMax: the feedback stage n+2, `feedback`): `variants` {label: stage}, a stage's
         # program for a fed-back token (block_0_feedback), compiled per class from the same stream under its own plan
         self.variants = dict(variants or {})
+        self.refresh_ops = {}              # {(level, deg): the recorded bootstrap of such an input}: `refresh`
+        self.refreshes = {}                # {(level, deg): its program}
         self.kv_first = {}                 # {block: {cache key: Ct}}: its fixed states (model.fixed_cache_keys, give_kv)
         self.pt_cache = pt_cache        # every position's plaintexts staged at setup (`setup`, `_patch`)
         self.plan_windows = [(int(b), str(d)) for b, d in plan_windows] if plan_windows else None
@@ -1367,6 +1405,7 @@ class StreamedPlannedRun:
         tc = time.time()
         for k, c in enumerate(self.classes):
             self._compile_class(k, c)
+        self._compile_refreshes()
         self.compile_s = time.time() - tc
         if self.plan_windows:
             used = {}
@@ -1426,7 +1465,7 @@ class StreamedPlannedRun:
         for st, names in by_step.items():
             if self.tap_steps and st not in self.tap_steps:
                 continue
-            first = int(os.environ.get("PC_TAP_FIRST", "0") or 0)    # diagnostic: the step's first n outputs instead
+            first = int(switch("PC_TAP_FIRST", "0") or 0)    # diagnostic: the step's first n outputs instead
             if first:
                 out += names[:first]
                 continue
@@ -1475,6 +1514,35 @@ class StreamedPlannedRun:
             with open(os.path.join(c["graphs"], f"block_{self.labels[b].split('_')[1]}", "graph.json")) as f:
                 r.nodes = json.load(f)["nodes"]
 
+    def _compile_refreshes(self):
+        """`refresh_ops` compiled one by one under the plan's config and default correction factor (no placements)."""
+        from perseus import _pc
+        for i, (key, nodes) in enumerate(sorted(self.refresh_ops.items())):
+            wd = os.path.join(self.work_dir, f"refresh{i}")
+            os.makedirs(os.path.join(wd, "block_0"), exist_ok=True)
+            with open(os.path.join(wd, "block_0", "graph.json"), "w") as f:
+                json.dump({"version": 2, "nodes": nodes}, f)
+            with open(os.path.join(self.plan_dir, "block_0_placement.json")) as f:
+                plan = {k: v if k in ("version", "rules", "config") else type(v)() for k, v in json.load(f).items()}
+            with open(os.path.join(wd, "block_0_placement.json"), "w") as f:
+                json.dump(plan, f)
+            shutil.copy(os.path.join(self.plan_dir, "PLAN_CMD.txt"), wd)
+            (x,), y = nodes[0]["inputs"], nodes[-1]["output"]
+            settings.check()
+            p = _pc.Program.compile(wd, wd, config=self.cfg, blocks=["block_0"], live_out={"block_0": [y]},
+                                    input_metas={"block_0": {x: key}}, routes_built=list(self.base_routes),
+                                    dense_fallback=self.dense_fallback, schedule=self.schedule)["block_0"]
+            p.relabel(f"refresh{i}")
+            self.refreshes[key] = p
+
+    def refresh(self, ct):
+        """`ct` refreshed on the device by the program of its metadata (record_refresh)."""
+        key = (int(ct.level), int(ct.deg))
+        if key not in self.refreshes:
+            raise KeyError(f"no refresh program for a ciphertext at {key}: recorded {sorted(self.refreshes)}")
+        self.refreshes[key].run([ct], [(0, self.reg_refresh)])
+        return self.ct(self.reg_refresh)
+
     def _write_graphs(self, k, c):
         """Class k's reference token as a graph dir (block_<label>/graph.json); returns the dir."""
         wd = os.path.join(self.work_dir, f"c{k}")
@@ -1513,10 +1581,14 @@ class StreamedPlannedRun:
         for lab, b in self.variants.items():
             live[lab] = live[self.labels[b]]
             metas[lab] = {k: v for k, v in metas[self.labels[b]].items() if k != stage_in[b]}
-        progs = _pc.Program.compile(wd, str(c["plan"]), config=self.cfg,
-                                    blocks=[self.labels[b] for b in ref] + list(self.variants),
-                                    live_out=live, input_metas=metas, routes_built=list(c["routes"]),
-                                    dense_fallback=self.dense_fallback, schedule=self.schedule)
+        def build():
+            settings.check()
+            return _pc.Program.compile(wd, str(c["plan"]), config=self.cfg,
+                                       blocks=[self.labels[b] for b in ref] + list(self.variants),
+                                       live_out=live, input_metas=metas, routes_built=list(c["routes"]),
+                                       dense_fallback=self.dense_fallback, schedule=self.schedule)
+        progs = chain_stages(build, metas, [(self.labels[b - 1], self.labels[b], ref[b - 1].out_names)
+                                            for b in (self.n + 1, self.n + 2) if b in ref])
         c["progs"] = {}
         c["kv_in"], c["kv_out"], c["out"], c["fixed"] = {}, {}, {}, fixed_in
         for key_, b, lab in [(b, b, self.labels[b]) for b in ref] + [(lab, b, lab) for lab, b in self.variants.items()]:
@@ -1585,6 +1657,10 @@ class StreamedPlannedRun:
             self.reg_out[lab] = self.reg_out[b]
         self.tap_regs = [regs + j for j in range(len(self.taps))]
         regs += len(self.taps)
+        if self.refreshes:
+            self.reg_refresh = regs
+            regs += 1
+            progs += [self.refreshes[k] for k in sorted(self.refreshes)]
         # K/V rows: per state, the lowest level any program writes or reads it at
         limbs = functools.lru_cache(None)(lambda level: _pc.chain_limbs(self.cfg["chain.preset"], level))
         n_q, kv_rows = limbs(0), [1] * (n * self.U)
@@ -1598,7 +1674,7 @@ class StreamedPlannedRun:
         # the device page of each K/V unit: the running stage's and the next one's, loading (PC_KV_DEVICE=1: a page of
         # its own, the whole cache on the device)
         units = range(n * self.U)
-        page_of = list(units) if os.environ.get("PC_KV_DEVICE") == "1" else [u % (2 * self.U) for u in units]
+        page_of = list(units) if switch("PC_KV_DEVICE") == "1" else [u % (2 * self.U) for u in units]
         pages = max(page_of, default=-1) + 1
         # plaintext slots: the most (value, level) pairs one token's class programs read (`_patch`'s keys). `_patch`
         # evicts the values a token no longer reads before it stages the new ones, so the store never holds more than
@@ -1653,10 +1729,11 @@ class StreamedPlannedRun:
             held = collections.Counter(h for h in kv_home if h)
             self.log("[planned] K/V units kept on helpers (PC_KV_HOMES): "
                      + ", ".join(f"device {d} {held[d]}" for d in sorted(held)))
-        self.sess = _pc.Session(self.cfg, self.keys, size=self.size, pool=self.pool, pt_slots=n_slots + self.extra_pt_slots, programs=progs,
-                                regs=regs, pt_rows=limbs(pt_level), pt_levels=pt_levels, dyn_rot=self.dyn_rot, stc_cache=self.stc_cache,
-                                streams=self.streams, stream_frames=frames, kv=(kv_rows, page_of),
-                                check_meta=self.check_meta, kv_home=kv_home)
+        self.session_args = dict(size=self.size, pool=self.pool, pt_slots=n_slots + self.extra_pt_slots, programs=progs,
+                                 regs=regs, pt_rows=limbs(pt_level), pt_levels=pt_levels, dyn_rot=self.dyn_rot, stc_cache=self.stc_cache,
+                                 streams=self.streams, stream_frames=frames, kv=(kv_rows, page_of),
+                                 check_meta=self.check_meta, kv_home=kv_home)
+        self.sess = _pc.Session(self.cfg, self.keys, **self.session_args)
         self.store = self.sess.pt_store
         for c in self.classes:
             for b, p in c["progs"].items():
@@ -1664,6 +1741,8 @@ class StreamedPlannedRun:
                 if c["dyn"][b]:
                     p.mark_dynamic(sorted(c["dyn"][b]))
                 c.setdefault("pt_idx", {})[b] = [(i, nm, lv_) for i, (nm, lv_, _d, f) in enumerate(p.pt_refs) if f != "stream"]
+        for p in self.refreshes.values():
+            p.bind(self.sess, self.store)
         c0 = self.classes[0]
         self.sess.stream_order([c0["progs"][b] for b in sorted(c0["progs"], key=_block_order) if c0["progs"][b].coeff_sums])
         self.sess.complete_setup()
@@ -1799,9 +1878,7 @@ class StreamedPlannedRun:
         n = self.n
         c = self.classes[self.class_of[t]]
         p = c["progs"][n + 2]
-        ins = [None] * len(p.inputs)
-        ins[0] = self.reg_out[n + 1][0]
-        p.run(ins, [(j, reg) for j, reg in zip(c["out"][n + 2], self.reg_out[n + 2])])
+        p.run(self._from_stage(n + 1, p), [(j, reg) for j, reg in zip(c["out"][n + 2], self.reg_out[n + 2])])
         return self.reg_out[n + 2][0]
 
     def token(self, t, rows, argmax=None, entry=None, variant=None):
@@ -1852,13 +1929,18 @@ class StreamedPlannedRun:
         self._last = t
         return self.reg_out[n], rec
 
+    def _from_stage(self, b, p):
+        """Program p's inputs: every output of stage b, in order (a vocabulary past 2 N slots takes several)."""
+        regs = self.reg_out[b]
+        if len(p.inputs) != len(regs):
+            raise RuntimeError(f"stage {b} leaves {len(regs)} ciphertexts, the next one reads {len(p.inputs)}")
+        return list(regs)
+
     def argmax(self, t):
         """Issue the CutMax stage on token t's tail output (after `token(t)`); returns its output registers."""
         n = self.n
         p = self.classes[self.class_of[t]]["progs"][n + 1]
-        ins = [None] * len(p.inputs)
-        ins[0] = self.reg_out[n][0]
-        p.run(ins, [(j, reg) for j, reg in zip(self.classes[self.class_of[t]]["out"][n + 1], self.reg_out[n + 1])])
+        p.run(self._from_stage(n, p), [(j, reg) for j, reg in zip(self.classes[self.class_of[t]]["out"][n + 1], self.reg_out[n + 1])])
         return self.reg_out[n + 1]
 
     def _check(self, t, b, r):
@@ -1874,6 +1956,11 @@ class StreamedPlannedRun:
     def ct(self, reg):
         from perseus import _pc
         return _pc.Program.reg_ct(self.sess, reg)
+
+    def key_manifest(self) -> str:
+        """The key request of the opened session: what `perseus run` checks the security of."""
+        from perseus import _pc
+        return _pc.Session.key_manifest(self.cfg, self.keys, **self.session_args)
 
     def close(self):
         self.sess.close()

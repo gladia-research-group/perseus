@@ -5,7 +5,7 @@ with Llama prefill's runtime levers (bootstrap_placements/llama31_8b_prefill128:
 the key bundle's S2D merge / StC P' / level keys, SparseB K 16 + its w14 EvalMod table, the compiler's mult-sum and
 sparse level budget, the warm-up), restricted to the levers whose consumer is on this pipeline's path: the bootstrap
 and key-switch runtime, the program compiler, impl.poly, impl.pcmm, impl.blocked; and Gemma-2 prefill's model levers
-(bootstrap_placements/gemma2_2b_prefill128) for the text encoder, the general Gemma-2 prefill (examples/llama/encoder:
+(bootstrap_placements/gemma2_2b_prefill128) for the text encoder, the general Gemma-2 prefill (decoder/encoder:
 SM_*, PF_ATTN*, PF_GLU_*, PF_SILU_SINGLE, ...), which SANA's own kernels do not read (their ideas are ported into
 them). RECIPE is ViT's planner recipe (Llama prefill's whole recipe on SANA: +30% refreshes per
 block and a destructive refresh in block 24's cross-attention, 11-10). A plan carries both (PLAN_CMD.txt `runtime=`
@@ -14,6 +14,8 @@ block and a destructive refresh in block 24's cross-attention, 11-10). A plan ca
 from __future__ import annotations
 
 import os
+
+from perseus.settings import switch
 
 RUNTIME = {
     # chain + bootstrap
@@ -78,7 +80,7 @@ RUNTIME = {
 }
 
 # runtime keys the drivers' process environment carries (impl.pcmm / impl.poly's, the session's env knobs); the
-# others reach the session as Config fields (bert.planned.plan_config)
+# others reach the session as Config fields (runner.planned.plan_config)
 ENV_KEYS = ("PF_", "PC_STC_CACHE_", "PC_PCMM_WEIGHTS_")
 
 RECIPE = {
@@ -112,11 +114,11 @@ def plan_inputs(a):
         if a.configs is None:
             a.configs = config.plan_configs(d)
         cal = os.path.abspath(os.path.join(d, "pcmm_calib.json"))
-        if not a.pcmm_calib_in and not os.environ.get("PF_PCMM_CALIB_IN") and os.path.exists(cal):
+        if not a.pcmm_calib_in and not switch("PF_PCMM_CALIB_IN") and os.path.exists(cal):
             os.environ["PF_PCMM_CALIB_IN"] = cal
     if a.configs is None:
         a.configs = hf.CONFIGS
-    if not a.pcmm_calib_in and not os.environ.get("PF_PCMM_CALIB_IN"):
+    if not a.pcmm_calib_in and not switch("PF_PCMM_CALIB_IN"):
         a.pcmm_calib_in = hf.PCMM_CALIB
 
 

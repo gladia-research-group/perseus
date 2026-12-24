@@ -13,9 +13,10 @@ per-stage view (wall time with a device sync per stage, level/degree, or an arbi
 from __future__ import annotations
 
 import atexit
-import os
 import sys
 import time
+
+from perseus.settings import switch_on
 
 try:
     from perseus import _pc as _core
@@ -30,7 +31,7 @@ _spru = {"fhe": None}
 
 # StC-first (FIDESLIB_BTS_STC_FIRST) is allowed per call: a stage that needs the shipped order's precision (the CutMax
 # argmax, IMPL_STC_FIRST_ARGMAX=0) runs its bootstraps with it off (stc_first(False)); the default lets FIDESlib decide.
-_stc_first = {"on": os.environ.get("PERSEUS_STC_FIRST_ALLOW", "1") not in ("", "0")}   # 0: every call shipped
+_stc_first = {"on": switch_on("PERSEUS_STC_FIRST_ALLOW", "1", at_import=True)}   # 0: every call shipped
 
 
 class stc_first:
@@ -48,7 +49,7 @@ class stc_first:
         return False
 
 # FIDESLIB_BTS_STC_FIRST_STAGED_ONLY=1: StC-first only for the PCMM (perseus/impl/pcmm.py)
-_STAGED_ONLY = os.environ.get("FIDESLIB_BTS_STC_FIRST_STAGED_ONLY", "0") not in ("", "0")
+_STAGED_ONLY = switch_on("FIDESLIB_BTS_STC_FIRST_STAGED_ONLY", at_import=True)
 
 def bootstrap(ct, slots: int, prescaled: bool = False, *, trace: list | None = None, probe=None):
     """In place on a ``bts.DeviceCt``. ``trace``: append (stage, limbs, deg, ms) per stage (syncs the device,
@@ -114,7 +115,7 @@ def install(enable: bool = True, *, fhe=None, spru_h: int = 0):
         bts.spru_setup(fhe, int(spru_h))
         _spru["fhe"] = fhe
 
-    prof = os.environ.get("PERSEUS_BTS_PROFILE", "0") not in ("", "0")
+    prof = switch_on("PERSEUS_BTS_PROFILE")
     stats = {}
 
     def _hook(ct, slots, prescaled):

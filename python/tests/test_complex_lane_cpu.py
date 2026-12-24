@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT))
 from perseus.impl import fake, layout, linear  # noqa: E402
 from perseus.impl.ops import FheOps  # noqa: E402
 from perseus.impl.rt import Rt  # noqa: E402
-from perseus.examples.gpt2 import head  # noqa: E402
+from perseus.impl import head  # noqa: E402
 
 
 def _rt():

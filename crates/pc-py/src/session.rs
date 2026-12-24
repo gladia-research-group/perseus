@@ -207,13 +207,15 @@ pub(crate) struct PlanSpec {
     pub check_meta: bool,
     /// streamed linears: name -> rows (`Kind::CoeffSum` weight rows the host streams per block)
     pub streams: BTreeMap<String, usize>,
-    /// device weight frames (>= 2)
+    /// device weight frames (>= 1)
     pub stream_frames: usize,
     /// pinned KV units: (units, live rows per unit, device pages); None = KV through the registers
     pub kv: Option<(Vec<usize>, Vec<usize>)>,
     /// PC_KV_HOMES: per KV unit, (the helper that keeps it, 0 = this device; its live rows): a unit a helper keeps has a
     /// one-row page here (both, under PC_REPLICA_CHECK) and its page in that helper's replica lane. Empty: none.
     pub kv_home: Vec<(u8, usize)>,
+    /// exec.coeff_ntt_gb: device GB of stored NTT rows of the streamed weights (0 = none)
+    pub coeff_ntt_gb: f64,
 }
 
 /// The streamed linears: row counts (bind's frame layout) and, once `Session.stream_weights` uploaded them, their
@@ -777,13 +779,20 @@ fn stream_needs(ps: &PlanSpec) -> PyResult<(usize, usize)> {
     let reg = StreamReg { rows: ps.streams.clone(), pinned: HashMap::new() };
     let mut rows = 0;
     let mut frame = 0;
+    let mut streaming = 0;
     for p in &ps.programs {
-        rows = rows.max(pc_program::bind::coeff_rows_needed(p, shape));
+        let r = pc_program::bind::coeff_rows_needed(p, shape);
+        streaming += (r > 0) as usize;
+        rows = rows.max(r);
         let l = pc_program::bind::stream_layout(p, &reg).map_err(|m| PyValueError::new_err(format!("{}: streamed linears not declared in Session(streams=...): {}", p.block, m.join(", "))))?;
         frame = frame.max(l.total as usize);
     }
-    if rows > 0 && ps.stream_frames < 2 {
-        return Err(crate::ConfigError::new_err(format!("Session(stream_frames={}): >= 2 weight frames", ps.stream_frames)));
+    if rows > 0 && ps.stream_frames < 1 {
+        return Err(crate::ConfigError::new_err(format!("Session(stream_frames={}): >= 1 weight frame", ps.stream_frames)));
+    }
+    // stored NTT rows are keyed by their weight frame address: one streaming program, its frame staged once
+    if ps.coeff_ntt_gb > 0.0 && streaming != 1 {
+        return Err(crate::ConfigError::new_err(format!("exec.coeff_ntt_gb={} (PC_COEFF_NTT_GB): stored NTT rows serve one streaming program; the session has {streaming}", ps.coeff_ntt_gb)));
     }
     Ok((rows, frame))
 }
@@ -1438,6 +1447,10 @@ fn setup(cfg: &pc_config::Config, ks: &PyKeySource, origin: &Origin, sizes: Size
         let (coeff_rows, frame_rows) = stream_needs(ps)?;
         if coeff_rows > 0 {
             mp.reserve("encode.coeff", pc_gpu::encode_dev::CoeffRowsDevice::<W>::bytes(&lay, coeff_rows));
+            let nb = pc_gpu::encode_dev::CoeffRowsDevice::<W>::ntt_bytes(&lay, coeff_rows, ps.coeff_ntt_gb);
+            if nb > 0 {
+                mp.reserve("encode.coeff_ntt", nb);
+            }
         }
         if let Some((rows, pages)) = &ps.kv {
             mp.reserve("kv", pc_program::kv::PinnedKv::<W>::bytes(&lay, rows, pages));
@@ -1702,10 +1715,23 @@ fn setup(cfg: &pc_config::Config, ks: &PyKeySource, origin: &Origin, sizes: Size
             let sev: &'static EventPool = unsafe { &*(stream_events.as_ref() as *const EventPool) };
             let (coeff, ring) = if coeff_rows > 0 {
                 let mut c = pc_gpu::encode_dev::CoeffRowsDevice::new(a, &ex.compute, lay, coeff_rows).map_err(e)?;
+                if held.is_some() && ps.coeff_ntt_gb > 0.0 {
+                    return Err(PyValueError::new_err("exec.coeff_ntt_gb (PC_COEFF_NTT_GB): not with weight rows held across GPUs"));
+                }
                 if let Some((rows, _)) = held {
                     c.held = Some(pc_gpu::encode_dev::HeldRows::new(a, n, rows).map_err(e)?);
                     (Some(c), None)
                 } else {
+                let nb = pc_gpu::encode_dev::CoeffRowsDevice::<W>::ntt_bytes(&lay, coeff_rows, ps.coeff_ntt_gb);
+                if nb > 0 {
+                    c.attach_ntt(a, &lay, nb, &chain.primes()).map_err(e)?;
+                    // keep 5 GB of the device free beside the stored rows (graph captures, lazily loaded kernels)
+                    let free = device.mem_info().map_err(|x| e(x.into()))?.0;
+                    if free < 5_000_000_000 {
+                        return Err(PyRuntimeError::new_err(format!("exec.coeff_ntt_gb={} (PC_COEFF_NTT_GB): {:.2} GB of stored NTT rows leave {:.2} GB of the device free, under 5 GB: lower it by {:.2} GB", ps.coeff_ntt_gb, nb as f64 / 1e9, free as f64 / 1e9, (5e9 - free as f64) / 1e9)));
+                    }
+                    eprintln!("[session] stored NTT rows: {:.2} GB (exec.coeff_ntt_gb), {}, device free {:.2} GB", nb as f64 / 1e9, if c.ntt_packed() == Some(true) { "packed 28 bits a word" } else { "plain words" }, free as f64 / 1e9);
+                }
                 let r = pc_program::residency::StreamRing::new(a, &device, n, pc_program::residency::StreamRingCfg { frames: ps.stream_frames, frame_rows }, sev).map_err(|x| PyRuntimeError::new_err(x.to_string()))?;
                 (Some(c), Some(r))
                 }
@@ -1866,6 +1892,7 @@ fn args(config: &PyConfig, keys: &PyKeySource, size: Option<HashMap<String, usiz
                     let mirror = pc_program::replay::replica_check();
                     (rows.iter().enumerate().map(|(u, &r)| if !mirror && kv_home.get(u).is_some_and(|&h| h > 0) { 1 } else { r }).collect(), pages)
                 }),
+                coeff_ntt_gb: cfg.exec.coeff_ntt_gb.unwrap_or(0.0),
             })
         }
     };
@@ -2273,6 +2300,15 @@ impl PySession {
         d.set_item("pinned_bytes", pl.streams.pinned.values().map(|b| b.len() * 4).sum::<usize>())?;
         if let Some(c) = pl.coeff.as_ref() {
             d.set_item("overflows", nogil(py, || c.overflows(&st.ex.compute)).map_err(gerr)?)?;
+            if let Some((rows, reused, b, cap, hits, misses)) = c.ntt_stats() {
+                d.set_item("ntt_rows", rows)?;
+                d.set_item("ntt_reused_rows", reused)?;
+                d.set_item("ntt_packed", c.ntt_packed().unwrap_or(false))?;
+                d.set_item("ntt_bytes", b)?;
+                d.set_item("ntt_capacity", cap)?;
+                d.set_item("ntt_launches", hits)?;
+                d.set_item("ntt_other_launches", misses)?;
+            }
         }
         Ok(d.unbind())
     }

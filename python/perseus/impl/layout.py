@@ -18,6 +18,8 @@ import math
 
 import numpy as np
 
+from perseus.settings import switch
+
 
 @dataclasses.dataclass(frozen=True)
 class Dims:
@@ -508,7 +510,7 @@ def ladder_radix_bits() -> int:
     """LADDER_RADIX_BITS (default 3; 0/1 = the plain ladder)."""
     import os
     try:
-        return int(os.environ.get("LADDER_RADIX_BITS", "3") or 0)
+        return int(switch("LADDER_RADIX_BITS", "3") or 0)
     except ValueError:
         return 0
 
@@ -572,11 +574,12 @@ def cutmax_tile_col_of_slot(m, d: int, W_tile: int):
 
 
 def cutmax_tile_mask(N: int, k: int, vocab: int, W_tile: int, d: int) -> np.ndarray:
-    """cutmax.cu: 1 on the slots that carry a real vocabulary column of tile k."""
+    """cutmax.cu: 1 on the slots that carry a real vocabulary column of tile k (a tile narrower than N: on the first
+    of the N / W_tile lanes a column repeats on)."""
     wreal = min(W_tile, vocab - k * W_tile)
     m = np.arange(W_tile)
     out = np.zeros(N)
-    out[:W_tile] = (cutmax_tile_col_of_slot(m, d, W_tile) < wreal).astype(np.float64)
+    out[::N // W_tile] = (cutmax_tile_col_of_slot(m, d, W_tile) < wreal).astype(np.float64)
     return out
 
 

@@ -41,6 +41,7 @@ from functools import lru_cache
 import numpy as np
 import scipy.sparse as sp
 
+from perseus.settings import switch
 from . import keyset
 
 # Relative device costs of one hoisted baby rotation, one plain rotation (giant / conjugation) and one cached
@@ -73,8 +74,8 @@ class Budget:
         PLAN_LEVEL_UNIT (2) levels a product."""
         import os
         from perseus.plan.placer.place import refresh_env_cap
-        unit = int(os.environ.get("PLAN_LEVEL_UNIT") or 2)
-        land = int(os.environ.get("BTS_LEVEL") or 36)
+        unit = int(switch("PLAN_LEVEL_UNIT") or 2)
+        land = int(switch("BTS_LEVEL") or 36)
         return cls(window=max(1, int(refresh_env_cap() - land) // unit), max_levels=max_levels)
 
     @classmethod

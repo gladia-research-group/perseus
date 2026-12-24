@@ -19,6 +19,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from perseus.settings import switch, switch_on
+
 SCHEMA = 2
 _HERE = Path(__file__).resolve().parent
 _SOURCES = (_HERE / "weights.py", _HERE.parents[1] / "impl" / "layout.py",
@@ -28,7 +30,7 @@ _file_hashes: dict = {}
 
 
 def enabled() -> bool:
-    return os.environ.get("PERSEUS_SLOTVEC_CACHE", "1") not in ("", "0")
+    return switch_on("PERSEUS_SLOTVEC_CACHE", "1")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -77,7 +79,7 @@ def model_ref(weights_path, cfgs, family: str | None = None) -> ModelRef:
 def _cache_dir(*parts: str) -> str:
     """<HF_HOME>/perseus/<parts...>, created on first use (the old perseus.hub.cache_dir, without the
     huggingface_hub import: HF_HOME read at call time with the hub's own default)."""
-    home = os.environ.get("HF_HOME") or os.path.join(os.environ.get("XDG_CACHE_HOME") or "~/.cache", "huggingface")
+    home = switch("HF_HOME") or os.path.join(switch("XDG_CACHE_HOME") or "~/.cache", "huggingface")
     path = os.path.join(os.path.expanduser(home), "perseus", *parts)
     os.makedirs(path, exist_ok=True)
     return path
@@ -152,8 +154,8 @@ def size_cap(gb: float):
 
 
 def default_rules():
-    return [keep_latest_variants(int(os.environ.get("PERSEUS_SLOTVEC_CACHE_VARIANTS", "2"))),
-            size_cap(float(os.environ.get("PERSEUS_SLOTVEC_CACHE_GB", "32")))]
+    return [keep_latest_variants(int(switch("PERSEUS_SLOTVEC_CACHE_VARIANTS", "2"))),
+            size_cap(float(switch("PERSEUS_SLOTVEC_CACHE_GB", "32")))]
 
 
 def prune(d: Path, keep: Path | None = None, rules=None):

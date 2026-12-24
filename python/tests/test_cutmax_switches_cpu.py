@@ -10,7 +10,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from perseus._paths import PKG
-from perseus.examples.gpt2 import head, ref
+from perseus.examples.gpt2 import ref
+from perseus.impl import head
 from perseus.impl import config, fake, layout, poly
 from perseus.impl.ops import FheOps
 from perseus.impl.rt import Rt

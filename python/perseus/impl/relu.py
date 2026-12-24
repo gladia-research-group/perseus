@@ -92,6 +92,125 @@ def odd_series(ops, z, c, w=None, pw=None):
     return rec(c, max(len(c) - 1, 1).bit_length())
 
 
+def cheb_series(ops, z, c, pw=None):
+    """sum_k c_k T_k(z) of any series c of degree d < 2^L in L levels above z (z on [-1, 1]): split at k = 2^(L-1) as
+    r + T_k q down to degree 3, a piece A + B z + (C + D z) z^2 (each constant on z: one product, two levels), so no
+    constant takes a level of its own. `pw`: z's powers (z2: z^2, k: T_k), shared between calls."""
+    c = _cheb_trim(c)
+    pw = {} if pw is None else pw
+
+    def z2():
+        if "z2" not in pw:
+            pw["z2"] = ops.square(z)
+        return pw["z2"]
+
+    def T(k):
+        if k not in pw:
+            h = z2() if k == 2 else ops.square(T(k // 2))
+            pw[k] = ops.add(ops.add(h, h), -1.0)
+        return pw[k]
+
+    def piece(c):
+        c = list(c) + [0.0] * (4 - len(c))
+        A, B, C2, D = c[0] - c[2], c[1] - 3.0 * c[3], 2.0 * c[2], 4.0 * c[3]
+        out = None
+        if D != 0.0:
+            t = ops.mult(z, D)
+            out = ops.mult(ops.add(t, C2) if C2 != 0.0 else t, z2())
+        elif C2 != 0.0:
+            out = ops.mult(z2(), C2)
+        if B != 0.0:
+            t = ops.mult(z, B)
+            out = t if out is None else ops.add(out, t)
+        if out is None:
+            return A
+        return ops.add(out, A) if A != 0.0 else out
+
+    def rec(c):
+        c = list(c)
+        while len(c) > 1 and c[-1] == 0.0:
+            c.pop()
+        d = len(c) - 1
+        if d <= 3:
+            return piece(c)
+        k = 1 << (d.bit_length() - 1)
+        q, r = _cheb_split(c, k)
+        hi, lo = rec(q), rec(r)
+        hi = ops.mult(T(k), hi) if isinstance(hi, float) else ops.mult(hi, T(k))
+        if isinstance(lo, float):
+            return ops.add(hi, lo) if lo != 0.0 else hi
+        return ops.add(hi, lo)
+
+    out = rec(c)
+    assert not isinstance(out, float), "cheb_series: a constant"
+    return out
+
+
+def cheb_series_t3(ops, z, c, pw=None):
+    """sum_k c_k T_k(z) as `cheb_series` (split at k = 2^j as r + T_k q down to degree 3), each cubic piece
+    c0 + c1 z + c2 T_2 + c3 T_3 of scalar products and adds only on one shared T_3 = 2 z T_2 - z (one product): a
+    piece costs no product, and its level is T_3's plus one. Degree 23 in z (z at level 1) fits 5 levels above z:
+    pieces at 4, the degree-7 halves at 5, the T_8 and T_16 products at 6. `pw`: z's powers, shared between calls."""
+    c = _cheb_trim(c)
+    pw = {} if pw is None else pw
+
+    def T(k):
+        if k not in pw:
+            if k == 1:
+                return z
+            if k == 3:
+                h = ops.mult(z, T(2))
+                pw[3] = ops.sub(ops.add(h, h), z)
+            else:
+                h = ops.square(T(k // 2))
+                pw[k] = ops.add(ops.add(h, h), -1.0)
+        return pw[k]
+
+    def piece(c):
+        out = None
+        for j, cj in enumerate(c[1:4], 1):
+            if cj != 0.0:
+                t = ops.mult(T(j), float(cj))
+                out = t if out is None else ops.add(out, t)
+        c0 = float(c[0]) if len(c) else 0.0
+        if out is None:
+            return c0
+        return ops.add(out, c0) if c0 != 0.0 else out
+
+    def rec(c):
+        c = list(c)
+        while len(c) > 1 and c[-1] == 0.0:
+            c.pop()
+        d = len(c) - 1
+        if d <= 3:
+            return piece(c)
+        k = 1 << (d.bit_length() - 1)
+        q, r = _cheb_split(c, k)
+        hi, lo = rec(q), rec(r)
+        hi = ops.mult(T(k), hi) if isinstance(hi, float) else ops.mult(hi, T(k))
+        if isinstance(lo, float):
+            return ops.add(hi, lo) if lo != 0.0 else hi
+        return ops.add(hi, lo)
+
+    out = rec(c)
+    assert not isinstance(out, float), "cheb_series_t3: a constant"
+    return out
+
+
+def relu_direct(ops, x, c, gain=1.0, t3=False):
+    """gain * r(x) of one Chebyshev series r ~ ReLU on [-1, 1] (examples/resnet18/lowdepth.py) by `cheb_series`:
+    degree 31 in 5 levels, 15 in 4. A series whose odd part is linear (a x + E(x), E even: T_2k(x) = T_k(T_2(x)))
+    evaluates E as a series in v = T_2(x) (one square, then half the degree): the same levels, about half the
+    products. `t3`: the even part by `cheb_series_t3` (degree 46: 11 products in 6 levels against 16)."""
+    c = [gain * float(v) for v in c]
+    if len(c) > 3 and all(v == 0.0 for v in c[3::2]):
+        z2 = ops.square(x)
+        v = ops.add(ops.add(z2, z2), -1.0)
+        e = (cheb_series_t3 if t3 else cheb_series)(ops, v, c[0::2])
+        return ops.add(e, ops.mult(x, c[1])) if c[1] != 0.0 else e
+    return cheb_series(ops, x, c)
+
+
 def relu_folded(ops, x, coefs, gain=1.0):
     """`relu_unit` with every series by `odd_series` and the product by x folded into the last one: stage i of
     degree d_i costs ceil(log2(d_i + 1)) levels and the ReLU no level of its own (the last stage's (1 + s) / 2
@@ -105,6 +224,8 @@ def relu_folded(ops, x, coefs, gain=1.0):
 
 
 def relu_config(section):
-    """The configs.json "relu" section -> (stages, {site: B})."""
+    """The configs.json "relu" section -> (stages, {site: B}); a list B is per channel (a float64 array)."""
+    import numpy as np
     stages = [(st["cheb"], float(st["h"])) for st in section["stages"]]
-    return stages, {n: float(v["B"]) for n, v in section["sites"].items()}
+    return stages, {n: np.asarray(v["B"], dtype=np.float64) if isinstance(v["B"], list) else float(v["B"])
+                    for n, v in section["sites"].items()}

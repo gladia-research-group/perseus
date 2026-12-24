@@ -8,11 +8,11 @@ n_layers the tail (final LN + LM head), n_layers+1 CutMax, n_layers+2 the feedba
 """
 from __future__ import annotations
 
-import os
 import time
 
 import numpy as np
 
+from perseus.settings import switch, switch_on
 from perseus.impl.attention import (ComplexKVCache, KVCache, attention_step_masks,
                                     complex_attention_step_masks)
 from perseus.impl.config import Configs
@@ -21,7 +21,7 @@ from perseus.impl.norm import norm_step_masks
 
 from . import slotcache
 from .block import transformer_block
-from .head import (centre_lm, cutmax_argmax, cutmax_argmax_packed, decode_logits, decode_z, feedback_embed,
+from perseus.impl.head import (centre_lm, cutmax_argmax, cutmax_argmax_packed, decode_logits, decode_z, feedback_embed,
                    final_ln, lm_head, make_ones, pack_tiles)
 from . import weights as W
 
@@ -221,13 +221,13 @@ class Gpt2Model(ImplModel):
             self.exit_stage(b, cap)
             return z
         marks, tap = {}, None
-        if os.environ.get("IMPL_CUTMAX_MARKS"):          # refreshes per phase, like [cutmax_bts]
+        if switch("IMPL_CUTMAX_MARKS"):          # refreshes per phase, like [cutmax_bts]
             tap = lambda name, ct: marks.__setitem__(name, int(self.inf.fhe.total_bootstraps))
             b0 = int(self.inf.fhe.total_bootstraps)
         # IMPL_STC_FIRST_ARGMAX=0: the CutMax stage bootstraps in the shipped order (its near-tie decisions need that
         # order's precision; its plan is cut at the shipped landing), the decode blocks keep StC-first
         from perseus.impl import bootstrap as _pyb
-        with self.rt.step("cutmax"), _pyb.stc_first(os.environ.get("IMPL_STC_FIRST_ARGMAX", "1") not in ("", "0")):
+        with self.rt.step("cutmax"), _pyb.stc_first(switch_on("IMPL_STC_FIRST_ARGMAX", "1")):
             if self.complex and len(tiles) == 1:              # the paired LM-head tile
                 z = [cutmax_argmax_packed(self.rt, tiles[0], self.vocab, self.cfgs.cutmax, None, tap=tap)]
             elif self.complex and len(tiles) == 2:

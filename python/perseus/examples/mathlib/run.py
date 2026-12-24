@@ -28,6 +28,7 @@ import time
 
 import numpy as np
 
+from perseus.settings import switch
 from . import tasks as T
 
 
@@ -86,7 +87,7 @@ def _report(a, task, out, mode, extra):
 
 
 def _twin(a, net):
-    from perseus.examples.gpt2 import env
+    from perseus.runner import env
     from perseus.impl import fakecap
     from perseus.impl.layout import Dims
     from perseus.examples.resnet.impl import ResnetImpl
@@ -154,7 +155,7 @@ def run_eager(a, task):
 
 def run_planned(a, task):
     from perseus import _pc
-    from perseus.examples.bert.planned import plan_config
+    from perseus.runner.planned import plan_config
     from perseus.examples.resnet.impl import ResnetPlanned
     net = TaskNet(task)
     model = _twin(a, net)
@@ -164,7 +165,7 @@ def run_planned(a, task):
     if over:
         cfg = cfg.with_env(over)
     keys = _pc.KeySource.generate([], conj=True, layout=a.key_layout)
-    work = a.work_dir or os.path.join(os.environ.get("PC_WORK_DIR", "/tmp"), f"mathlib_{os.getpid()}")
+    work = a.work_dir or os.path.join(switch("PC_WORK_DIR", "/tmp"), f"mathlib_{os.getpid()}")
     run = ResnetPlanned(model, a.plan, cfg, keys, work_dir=work, pool=a.pool or 128,
                         log=lambda m: print(m, flush=True))
     run.tfhe_chunk = a.tfhe_chunk if task.tfhe else 0
@@ -226,9 +227,9 @@ def run_auto(a, argv):
     # the ceiling whose own refresh is past the envelope and whose operands are each within budget) falls back to the
     # shipped soft envelope. Each refresh priced to 1e-3 (PLAN_ERR_TARGET): the planner's default 1e-2 is a model's,
     # and on the pipeline it traded a bootstrap for a refresh of a value of size 3 at CF 8 (z 3.2e-3, not 1.7e-3)
-    pe = os.environ.get("PLAN_ERR_TARGET", "1e-3")
+    pe = switch("PLAN_ERR_TARGET", "1e-3")
     # a code refresh of a value past the default CF's band (a softmax sum, a count) gets a priced CF
-    band = os.environ.get("PLAN_DELIBERATE_BAND_CF", "1")
+    band = switch("PLAN_DELIBERATE_BAND_CF", "1")
     for cap in ([os.environ["PLAN_HARD_ENV_CAP"]] if "PLAN_HARD_ENV_CAP" in os.environ else ["1", "0"]):
         r = subprocess.run(["bash", os.path.join(PKG, "examples", "gpt2", "make_plan.sh"), graph, name],
                            env=dict(cpu, PLAN_SPARSE_SLOTS=a.sparse, PYTHON=sys.executable, PLAN_HARD_ENV_CAP=cap,

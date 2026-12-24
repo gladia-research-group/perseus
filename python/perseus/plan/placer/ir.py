@@ -4,9 +4,10 @@ import heapq
 import json
 import re
 from collections import defaultdict
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
+
+from perseus.settings import switch
 
 # packtag::Field::Real / ::Complex (include/packing/pack_tag.h): the slots hold a real payload / a payload on each part.
 FIELD_REAL = 1
@@ -130,7 +131,7 @@ class Graph:
         # for a library whose route landings differ from the capture's (e.g. FIDESLIB_BTS_RAISE_DROP moves the s=1 route);
         # the planner re-routes auto bootstraps itself, but a deliberate one keeps its captured output level.
         remap: dict[float, float] = {}
-        for tok in os.environ.get("PLAN_DELIB_LANDING_REMAP", "").split(","):
+        for tok in switch("PLAN_DELIB_LANDING_REMAP", "").split(","):
             if ":" in tok:
                 a, b = tok.split(":", 1)
                 remap[float(a)] = float(b)

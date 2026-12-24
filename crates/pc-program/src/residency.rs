@@ -171,7 +171,8 @@ pub trait StreamHost {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StreamRingCfg {
-    /// Device frames (>= 2: one is read while the next one fills).
+    /// Device frames (>= 2: one is read while the next one fills; 1 serves one streaming block, or stages each block
+    /// cold).
     pub frames: usize,
     /// Rows of N floats a frame holds (the largest block's `StreamLayout::total`).
     pub frame_rows: usize,
@@ -273,8 +274,8 @@ impl<'a, 'e> StreamRing<'a, 'e> {
     }
 
     pub fn new(arena: &'a Arena, dev: &Device, n: usize, cfg: StreamRingCfg, events: &'e EventPool) -> Result<Self> {
-        if cfg.frames < 2 || cfg.frame_rows == 0 {
-            return Err(Error::Config { knob: "host.n_in_flight", msg: format!("{} weight frames of {} rows (>= 2 frames, >= 1 row)", cfg.frames, cfg.frame_rows) });
+        if cfg.frames < 1 || cfg.frame_rows == 0 {
+            return Err(Error::Config { knob: "host.n_in_flight", msg: format!("{} weight frames of {} rows (>= 1 frame, >= 1 row)", cfg.frames, cfg.frame_rows) });
         }
         let frames = (0..cfg.frames).map(|_| Ok(Frame::Compute(arena.alloc("stream.frame", cfg.frame_rows * n)?, None))).collect::<Result<Vec<_>>>()?;
         Ok(StreamRing { cfg, n, have: vec![None; frames.len()], frames, hand: Event::new(dev)?, events, stats: StreamStats::default() })

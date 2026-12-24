@@ -42,7 +42,10 @@ def default_plan(model: str, tokens: int | None = None) -> str | None:
 
 def default_windows(model: str, tokens: int | None = None) -> list[tuple[int, str]] | None:
     """The default window plans of `model` for a `tokens`-token context (None past the last window)."""
-    windows = WINDOWS.get(model)
+    from perseus._paths import resolve
+    # a model ported by name (perseus.decoder.arch.port_entry): the window plans on disk
+    windows = WINDOWS.get(model) or [(b, d) for b in (16, 128, 256, 384, 512)
+                                     if os.path.isdir(resolve(d := f"bootstrap_placements/{model}_ctx512_w{b}"))]
     return windows if windows and (tokens is None or tokens <= windows[-1][0]) else None
 
 
@@ -60,9 +63,10 @@ _SCHED2 = {"PC_SCHED2": "1", "PC_SCHED2_FIN": "async"}
 _PART = {"PC_SCHED2_PART": "1", "PC_SCHED2_PART_ALL": "1"}
 # a token's steps placed by search over the GPUs; the weights kept where they are read (as many as fit), the K/V cache
 # on the first GPU, the position's plaintexts copied over without a stop, 1 GB of slots so that none is written again
-# at once; the K buckets dealt over both GPUs (PC_KV_HOMES), each summing its own q.K^T scores
+# at once; the K buckets dealt over both GPUs (PC_KV_HOMES), each summing its own q.K^T scores; the weight sums one by
+# one (PC_COEFF_GROUP): each GPU has room for half of the rows, which groups of sums do not split evenly
 _DECODE2 = {"PC_REPLICA_SEARCH": "1", "PC_STREAM_HELD": "auto", "PC_KV_DEVICE": "1", "PC_PT_MIRROR_ASYNC": "1",
-            "PC_ALLOC_SPARE": "1", "PC_KV_HOMES": "0,1"}
+            "PC_ALLOC_SPARE": "1", "PC_KV_HOMES": "0,1", "PC_COEFF_GROUP": "0"}
 # model -> switches of a run with helper GPUs (PC_REMOTE_DEVICE set) unless the environment sets them: the two-device
 # compile schedule where it beats the replica lane alone
 TWO_GPU_ENV: dict[str, dict[str, str]] = {

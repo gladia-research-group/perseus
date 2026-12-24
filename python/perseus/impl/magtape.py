@@ -13,6 +13,8 @@ import json
 
 import numpy as np
 
+from perseus.settings import switch
+
 # the runtime's own nodes, not the kernels' ops: refreshes, level drops and level hints (value-preserving)
 _REFRESH = ("auto_bootstrap", "deliberate_bootstrap", "hint", "fold_bootstrap", "level_reduce", "level_hint")
 
@@ -58,7 +60,7 @@ def node_stats_batch(V) -> list:
     m, tw = _coeff_perm(n)
     Y = np.empty_like(Z)
     Y[:, m] = Z
-    U = scipy.fft.fft(Y, axis=1, workers=int(os.environ.get("MAGTAPE_THREADS", "8"))) * (tw / n)
+    U = scipy.fft.fft(Y, axis=1, workers=int(switch("MAGTAPE_THREADS", "8"))) * (tw / n)
     mag = np.maximum(np.abs(U.real), np.abs(U.imag))
     mean = Z.real.mean(axis=1)
     mx = mag.max(axis=1)
@@ -86,7 +88,7 @@ class Tape:
         self.active = False
         self.records = []
         self.steps = []
-        self._batch = int(os.environ.get("MAGTAPE_BATCH", "1"))
+        self._batch = int(switch("MAGTAPE_BATCH", "1"))
         self._pend, self._vecs = [], []
 
     def path(self):

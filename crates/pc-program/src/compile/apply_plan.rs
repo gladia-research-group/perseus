@@ -411,6 +411,7 @@ pub fn lower(
                         if *target > lw.meta(r[0]).level {
                             lw.emit(Kind::DropTo(*target), r, &[out.clone()], origin.clone())?;
                         } else {
+                            lw.acct.elided += 1; // the rescale already lands there
                             lw.cur.insert(out.clone(), r[0]);
                         }
                         lw.exit_hook(&out)?;

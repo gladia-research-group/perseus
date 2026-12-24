@@ -1,0 +1,141 @@
+{
+ "source": "security/results/summary.md",
+ "chains": {
+  "d364d0968ad178ca": {
+   "chain": "n32",
+   "n_q": 54,
+   "n_p": 9,
+   "bottom": {
+    "q_top": 1,
+    "ndig": 1,
+    "kp": 9,
+    "nq": 54
+   },
+   "spru_h": 64,
+   "estimates": {
+    "main": {
+     "label": "CKKS main key, n32 (ternary, 2^16, 1705.341)",
+     "bits": 131.28
+    },
+    "sparse": {
+     "label": "Sparse bootstrapping key (n32 family), wide error t = 181 (h = 32, 2^16, 307.636)",
+     "bits": 160.53
+    },
+    "spru": {
+     "label": "SPRU key, wide error t = 181, 63-block model (63 binary blocks of 1024, 307.636)",
+     "bits": 248.94
+    },
+    "pcmm": {
+     "label": "PCMM keys (ternary, 2^12, 86.981)",
+     "bits": 159.71
+    },
+    "ccmm": {
+     "label": "CCMM keys (ternary, 2^13, 140.705)",
+     "bits": 202.96
+    }
+   }
+  },
+  "6cdc01658e29b625": {
+   "chain": "n32a4",
+   "n_q": 51,
+   "n_p": 13,
+   "bottom": {
+    "q_top": 1,
+    "ndig": 1,
+    "kp": 9,
+    "nq": 51
+   },
+   "spru_h": 64,
+   "estimates": {
+    "main": {
+     "label": "CKKS main key, n32a4 (ternary, 2^16, 1733.259)",
+     "bits": 129.06
+    },
+    "sparse": {
+     "label": "Sparse bootstrapping key (n32 family), wide error t = 181 (h = 32, 2^16, 307.636)",
+     "bits": 160.53
+    },
+    "spru": {
+     "label": "SPRU key, wide error t = 181, 63-block model (63 binary blocks of 1024, 307.636)",
+     "bits": 248.94
+    },
+    "pcmm": {
+     "label": "PCMM keys (ternary, 2^12, 86.981)",
+     "bits": 159.71
+    },
+    "ccmm": {
+     "label": "CCMM keys (ternary, 2^13, 140.705)",
+     "bits": 202.96
+    }
+   }
+  },
+  "a9fd4f8f4a02d30c": {
+   "chain": "n32sp",
+   "n_q": 51,
+   "n_p": 13,
+   "bottom": {
+    "q_top": 1,
+    "ndig": 1,
+    "kp": 9,
+    "nq": 51
+   },
+   "spru_h": 64,
+   "estimates": {
+    "main": {
+     "label": "CKKS main key, n32sp (ternary, 2^16, 1728.548)",
+     "bits": 129.58
+    },
+    "sparse": {
+     "label": "Sparse bootstrapping key (n32 family), wide error t = 181 (h = 32, 2^16, 307.636)",
+     "bits": 160.53
+    },
+    "spru": {
+     "label": "SPRU key, wide error t = 181, 63-block model (63 binary blocks of 1024, 307.636)",
+     "bits": 248.94
+    },
+    "pcmm": {
+     "label": "PCMM keys (ternary, 2^12, 86.981)",
+     "bits": 159.71
+    },
+    "ccmm": {
+     "label": "CCMM keys (ternary, 2^13, 140.705)",
+     "bits": 202.96
+    }
+   }
+  },
+  "b174ed2308d01fcc": {
+   "chain": "n32sph",
+   "n_q": 51,
+   "n_p": 13,
+   "bottom": {
+    "q_top": 1,
+    "ndig": 1,
+    "kp": 9,
+    "nq": 51
+   },
+   "spru_h": 64,
+   "estimates": {
+    "main": {
+     "label": "CKKS main key, n32sph (ternary, 2^16, 1729.415)",
+     "bits": 129.35
+    },
+    "sparse": {
+     "label": "Sparse bootstrapping key (n32 family), wide error t = 181 (h = 32, 2^16, 307.636)",
+     "bits": 160.53
+    },
+    "spru": {
+     "label": "SPRU key, wide error t = 181, 63-block model (63 binary blocks of 1024, 307.636)",
+     "bits": 248.94
+    },
+    "pcmm": {
+     "label": "PCMM keys (ternary, 2^12, 86.981)",
+     "bits": 159.71
+    },
+    "ccmm": {
+     "label": "CCMM keys (ternary, 2^13, 140.705)",
+     "bits": 202.96
+    }
+   }
+  }
+ }
+}

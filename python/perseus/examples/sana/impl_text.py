@@ -1,6 +1,6 @@
 """The whole text-to-image forward encrypted: SanaImpl with the text side on the server. The client's ciphertexts are
 the model input's and the carry's rows and the prompt's Gemma embedding rows (E[id] sqrt(2304), the n_tok tokens on the
-real lanes of one chunk); the 26 Gemma-2 stages run the general encoder (examples/llama/encoder.py: the general blocked
+real lanes of one chunk); the 26 Gemma-2 stages run the general encoder (decoder/encoder.py: the general blocked
 prefill at 16 lanes, the instruction prefix's keys / values plaintext), then the caption stage (text.caption: final
 norm, caption_projection, caption_norm) produces SANA's text rows T, then SanaImpl's steps."""
 from __future__ import annotations
@@ -9,9 +9,10 @@ import os
 
 import numpy as np
 
-from perseus.examples.llama import weights as LW
-from perseus.examples.llama.config import load_configs as llama_configs
-from perseus.examples.llama.encoder import Encoder
+from perseus.settings import switch
+from perseus.decoder import weights as LW
+from perseus.decoder.config import load_configs as llama_configs
+from perseus.decoder.encoder import Encoder
 
 from . import hf
 from . import text as TX
@@ -20,7 +21,7 @@ from .layout import G
 
 # the encoder's Gemma-2 configs (SANA_TEXT_CONFIGS): calibrate.py --first 207 on instruction + prompt windows, tune.py,
 # the single SiLU series baked (the softmax design covers the prefix's 207 keys plus the prompt's)
-TEXT_CONFIGS = os.environ.get("SANA_TEXT_CONFIGS", "configs/model/approximation/gemma2_2b_it_t2i/configs.json")
+TEXT_CONFIGS = switch("SANA_TEXT_CONFIGS", "configs/model/approximation/gemma2_2b_it_t2i/configs.json", at_import=True)
 
 
 def text_store():

@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-#define PC_KERNELS_ABI 30u
+#define PC_KERNELS_ABI 32u
 #define PC_RING_ABI 8u
 // the ring tables (RingTable) are compiled once per ring size with -DPC_LOGN; everything else is N = 2^16
 #ifndef PC_LOGN
@@ -909,10 +909,28 @@ static_assert(sizeof(SmallInt1Args) == 56, "SmallInt1Args layout");
 // Streamed-weight inner sum (coeffrows.cuh): out (+)= sum_{r < n} ct[r] * pt_r over Q limbs 0..L-1 (prime
 // id = limb), pt_r[k] = round(rows[r][k] * scale) (half to even, |.| clamped at 2^62 past the int64 range and counted
 // in *overflow when non-null) mod p, NTT'd. `ct[r]`, `out`: part 0 row 0 of a ciphertext buffer, part 1 at
-// +part_stride words, row l at +l*N. `rows[r]`: N float32 coefficients (device memory). `scratch`: n*L*N words.
-// accumulate != 0 adds onto out (a sum longer than PC_COEFF_MAXT runs in chunks). n in [1, MAXT], L in [1, MAXL].
+// +part_stride words, row l at +l*N. `rows[r]`: N float32 coefficients (device memory, 16-byte aligned). `scratch`:
+// n*L*N words, then n*N int64 (the rounded coefficients of the two-pass path, L >= 3). accumulate != 0 adds onto out
+// (a sum longer than PC_COEFF_MAXT runs in chunks). n in [1, MAXT], L in [1, MAXL]. `pad`: bit 0 = the one-pass
+// rounding at every L; bits 1-2 = 1 + log2 of the warps per segment of the products' pass (1, 2 or 4 warps; 0 = by
+// the term count); bits 3-4 (ABI 31) = limbs per block of the two-pass column passes (0, 1, 2, 3 = 1, 2, 3, 6). Every
+// pad gives the same words.
+// ABI 31: m in [2, MAXM] = m sums over the same n terms in one launch (each term ciphertext read once for all of
+// them): rows[k n + r] is sum k's row of term r (n m <= MAXT), sum k lands on outs[k] (`out` unused); the scratch
+// holds n m rows. m = 0 or 1: the one sum onto `out`. The same words as one launch per sum.
+// ABI 32: pad bit 6 (PC_COEFF_STORE) = no sum: the n m expanded rows (round, NTT: the words the products take) stored
+// to ct[q] (16-byte aligned, W [L][N] each; `out`, `outs` unused); pad bit 5 (PC_COEFF_NTT) = rows[q] are such stored
+// rows (W [L][N], 16-byte aligned, at least L limbs) instead of float32 coefficients: the sum without the expansion
+// (`scratch` unused), the same words as the expanding launch over the rows they were stored from. Not both. Pad bit 7
+// (PC_COEFF_PACKED, with one of them; u32 words, every prime of the L limbs below 2^PC_PACK_BITS): the stored rows
+// packed as the seeded c0 rows (PC_PACK_BITS bits a coefficient, one bit stream per limb, limb l at l *
+// PC_PACK_ROW_WORDS words; 4-byte aligned).
+#define PC_COEFF_NTT 32
+#define PC_COEFF_STORE 64
+#define PC_COEFF_PACKED 128
 #define PC_COEFF_MAXT 32
 #define PC_COEFF_MAXL 64
+#define PC_COEFF_MAXM 4
 struct CoeffArgs {
     void* scratch;
     void* out;
@@ -925,8 +943,10 @@ struct CoeffArgs {
     int32_t n, L, accumulate, pad;
     const float* rows[PC_COEFF_MAXT];
     const void* ct[PC_COEFF_MAXT];
+    void* outs[PC_COEFF_MAXM];
+    int32_t m, pad2;
 };
-static_assert(sizeof(CoeffArgs) == 80 + 16 * PC_COEFF_MAXT, "CoeffArgs layout");
+static_assert(sizeof(CoeffArgs) == 88 + 16 * PC_COEFF_MAXT + 8 * PC_COEFF_MAXM, "CoeffArgs layout");
 
 // ------------------------------------------------------------------------------------------------ tfhe (ABI 22)
 // CKKS <-> TFHE scheme switching (pc-tfhe is the bit-exact host reference). One launcher, op-coded. Blind rotation

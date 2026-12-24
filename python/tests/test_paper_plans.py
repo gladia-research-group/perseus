@@ -31,15 +31,16 @@ MAIN = "gpt2_decode"
 # the released DaCapo / Orion drivers were repo scripts, not ported
 UPSTREAM = ("scripts/utils/orion_upstream/plan.sh", "scripts/utils/dacapo_upstream/plan.sh")
 GPT2_TOOL = "python/perseus/examples/gpt2/make_plan.sh"
-LLAMA_TOOL = "python/perseus/examples/llama/make_plan.sh"
+LLAMA_TOOL = "python/perseus/decoder/make_plan.sh"
 # tool spellings in PLAN_CMD.txt (the C++-runtime layout, then this one) -> the package's script
 TOOLS = {
     "examples/gpt2_from_primitives/make_plan.sh": PKG / "examples" / "gpt2" / "make_plan.sh",
-    "examples/llama_from_primitives/make_plan.sh": PKG / "examples" / "llama" / "make_plan.sh",
+    "examples/llama_from_primitives/make_plan.sh": PKG / "decoder" / "make_plan.sh",
+    "python/perseus/examples/llama/make_plan.sh": PKG / "decoder" / "make_plan.sh",
     GPT2_TOOL: PKG / "examples" / "gpt2" / "make_plan.sh",
-    LLAMA_TOOL: PKG / "examples" / "llama" / "make_plan.sh",
+    LLAMA_TOOL: PKG / "decoder" / "make_plan.sh",
 }
-LLAMA_TOOLS = (LLAMA_TOOL, "examples/llama_from_primitives/make_plan.sh")
+LLAMA_TOOLS = (LLAMA_TOOL, "python/perseus/examples/llama/make_plan.sh", "examples/llama_from_primitives/make_plan.sh")
 # the stamp keys: a contract, not plan content
 STAMPS = ("capture_env", "config")
 # what the runtime binds of a plan, compared one by one (`summary.*` = nested summary keys)
@@ -222,7 +223,7 @@ def replan(name: str, log: Path) -> tuple[Path, float]:
                CUDA_VISIBLE_DEVICES="", OMP_NUM_THREADS="4", PYTHONPATH=pypath)
     env.update(kv.split("=", 1) for kv in recipe)
     model = _plan_line(plan_dir, "model")
-    if model:       # a decoder plan's model (examples/llama/arch.py MODELS): its layout sizes the sparse routes
+    if model:       # a decoder plan's model (decoder/arch.py MODELS): its layout sizes the sparse routes
         env["PERSEUS_DECODER"] = model
     pre = []
     if name in KEEP_SITES:          # the kept-sites plan first, into the dir the recipe names

@@ -1,13 +1,13 @@
-"""ViT-B/16 PLANNED on the new runtime: `examples.bert.planned.EncoderPlannedPrefill` on `VitPrefill` (patch embedding
+"""ViT-B/16 PLANNED on the new runtime: `runner.planned.EncoderPlannedPrefill` on `VitPrefill` (patch embedding
 as a PCMM in block 0, two-page bidirectional CCMM attention). One recorded stream serves every image: the op stream
 depends on the token count only, the image enters as block 0's encrypted patch rows."""
 from __future__ import annotations
 
-import os
 
 import numpy as np
 
-from perseus.examples.bert.planned import EncoderPlannedPrefill
+from perseus.settings import switch_on
+from perseus.runner.planned import EncoderPlannedPrefill
 
 
 class VitPlannedPrefill(EncoderPlannedPrefill):
@@ -16,7 +16,7 @@ class VitPlannedPrefill(EncoderPlannedPrefill):
         rows = np.asarray(rows, dtype=np.float64)
         n = len(rows)
         full = -(-n // 128) * 128
-        if os.environ.get("VIT_PAD", "1") not in ("", "0") and full > n:
+        if switch_on("VIT_PAD", "1") and full > n:
             rows = np.vstack([rows, rows[n - (full - n):]])
         return rows
 

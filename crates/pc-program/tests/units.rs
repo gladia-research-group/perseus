@@ -76,7 +76,7 @@ fn pairs(plan: &str, graph: &str) {
     let mut n_pairs = 0;
     for (label, p) in dc.programs.iter().filter_map(|(l, r)| r.as_ref().ok().map(|p| (l, p))) {
         let mut q = p.clone();
-        batch::batch(&mut q, 8, Schedule::Siblings, false, Some(pr));
+        batch::batch(&mut q, 8, Schedule::Siblings, false, Some(pr), 0);
         assert_eq!(member_set(p), member_set(&q), "{label}: pairing runs different ops");
         ordered(label, &q);
         let mut formed = 0;
@@ -219,4 +219,34 @@ fn mult_pt_add_pairs() {
     let batched = Op { kind: Kind::Batched(vec![op(Kind::MultPt(0), vec![0], 2)]), ins: vec![], outs: vec![], pre: vec![], origin: Origin::Node(2), inplace: false };
     let batch = prog(vec![batched, op(Kind::Add, vec![1, 2], 3)], vec![3]);
     assert!(batch.mult_pt_adds().is_empty());
+}
+
+/// The unbatched programs (capture order) batched again on `Schedule::Siblings` with the fused relinearization-rescales
+/// pulled (`rr_k` = 4, config `exec.pull_rr`) and without: the same member ops, every op after its inputs' producers, a
+/// batch's members independent, no more `MultRescale` launches than without.
+fn rr_pull(plan: &str, graph: &str) {
+    let pd = assets().join("bootstrap_placements").join(plan);
+    let gd = assets().join("graphs").join(graph);
+    if !pd.join("block_0_placement.json").is_file() || !gd.join("block_0/graph.json").is_file() {
+        println!("SKIP {plan}: plan or graph not on disk");
+        return;
+    }
+    let dc = compile_dir(&pd, &gd, &CompileOpts { keep_going: true, no_batch: true, ..Default::default() }).expect("plan dir");
+    let rr_launches = |q: &Program| q.ops.iter().filter(|o| o.members().iter().any(|m| matches!(m.kind, Kind::MultRescale { .. }))).count();
+    for (label, p) in dc.programs.iter().filter_map(|(l, r)| r.as_ref().ok().map(|p| (l, p))) {
+        let (mut a, mut b) = (p.clone(), p.clone());
+        batch::batch(&mut a, 8, Schedule::Siblings, false, None, 0);
+        batch::batch(&mut b, 8, Schedule::Siblings, false, None, 4);
+        assert_eq!(member_set(&a), member_set(&b), "{label}: the pull runs different ops");
+        ordered(label, &b);
+        let (la, lb) = (rr_launches(&a), rr_launches(&b));
+        assert!(lb <= la, "{label}: {lb} relinearization-rescale launches pulled against {la}");
+        println!("{plan} {label}: relinearization-rescale launches {la} -> {lb} pulled, launches {} -> {}", a.ops.len(), b.ops.len());
+    }
+}
+
+#[test]
+fn rr_pull_only_reorders() {
+    rr_pull("resnet18_imagenet", "resnet18_imagenet");
+    rr_pull("gpt2_prefill128", "gpt2_prefill128");
 }

@@ -70,9 +70,19 @@ impl<'a, W: DevWord> Encryptor<'a, W> {
         Ok(n)
     }
 
+    /// The error sampler (`sample_vec(prng, N)`: the draw `encrypt_sk` makes per message, in order).
+    pub fn gauss(&self) -> &DiscreteGaussian {
+        &self.gauss
+    }
+
     /// Host rows `[row][N]` (rows `0..nrows`) of `m + e` (e fresh Gaussian), or of `e` alone when `m` is None.
     fn noisy_rows(&self, primes: &[u64], n: usize, nrows: usize, m: Option<&[Vec<u64>]>, prng: &mut Prng) -> Vec<W> {
         let e = self.gauss.sample_vec(prng, n);
+        Self::noisy_rows_of(primes, n, nrows, m, &e)
+    }
+
+    /// `noisy_rows` for a drawn error vector `e`.
+    pub fn noisy_rows_of(primes: &[u64], n: usize, nrows: usize, m: Option<&[Vec<u64>]>, e: &[i64]) -> Vec<W> {
         let mut out = vec![W::default(); nrows * n];
         out.par_chunks_mut(n).enumerate().for_each(|(r, o)| {
             let p = primes[r];
@@ -104,10 +114,29 @@ impl<'a, W: DevWord> Encryptor<'a, W> {
         let k = ct.k();
         check_msgs(&ctx.lay, msgs, k, top)?;
         let primes = ctx.chain.primes();
+        let h: Vec<Vec<W>> = msgs.iter().map(|m| self.noisy_rows(&primes, ctx.lay.n, top + 1, Some(m), prng)).collect();
+        self.encrypt_sk_rows(ctx, s, secret, &h, meta, ct)
+    }
+
+    /// `encrypt_sk` from the host rows of `m + e` (`noisy_rows_of`, one per message, rows `0..=top`): the uploads,
+    /// the NTT and the kernel (one nonce per ciphertext, in order).
+    pub fn encrypt_sk_rows<M: DevStrategy<W>>(
+        &mut self,
+        ctx: &Context<'_, W, M>,
+        s: &Stream<Compute>,
+        secret: &DevSecret<'_, W>,
+        h: &[Vec<W>],
+        meta: CtMeta,
+        ct: &mut Ct<'_, W>,
+    ) -> Result<()> {
+        let top = ctx.top_of(meta.level)?;
+        let k = ct.k();
+        if h.len() != k || h.iter().any(|x| x.len() != (top + 1) * ctx.lay.n) {
+            return Err(shape("encrypt", format!("{} row sets for a batch of {k} ciphertexts of {} rows", h.len(), top + 1)));
+        }
         let rows: Vec<usize> = (0..=top).collect();
-        for (c, m) in msgs.iter().enumerate() {
-            let h = self.noisy_rows(&primes, ctx.lay.n, top + 1, Some(m), prng);
-            ct.buf.upload_rows(s, c, 0, &rows, &h)?;
+        for (c, x) in h.iter().enumerate() {
+            ct.buf.upload_rows(s, c, 0, &rows, x)?;
         }
         ntt::forward(ctx, s, &mut ct.buf, Span::Q { top }, Parts::C0)?;
         let base = ct.buf.w();

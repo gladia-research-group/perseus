@@ -8,20 +8,21 @@ import time
 
 import numpy as np
 
+from perseus.settings import switch, switch_on
 from . import sinc as sc
 from .pcmm import FINISH_GRAPH, MM_SYNC, _N32_CAP, KeyRng, _ks_key, _twiddles, find_prime
 
 # PF_CCMM_LANES=n: the output refreshes rotate over n key-switch workspaces (bts.ks_lane), like PF_PCMM_LANES
-_DBG = os.environ.get("PF_CCMM_DBG", "0") not in ("", "0")
+_DBG = switch_on("PF_CCMM_DBG", at_import=True)
 # PF_CCMM_MAGS=1 (fake only): every call's max |a|, |b|, |out| against its amax / bmax / 2^shift (the device bounds)
-_MAGS = os.environ.get("PF_CCMM_MAGS", "0") not in ("", "0")
+_MAGS = switch_on("PF_CCMM_MAGS", at_import=True)
 # PF_CCMM_CAP_SLACK=1: the operands' entry hint a unit below the cap, so a degree-2 operand (its pending rescale a
 # level the StC-high entry check counts) at the cap is refreshed by the plan, not refused at run time
-_SLACK = os.environ.get("PF_CCMM_CAP_SLACK", "0") not in ("", "0")
+_SLACK = switch_on("PF_CCMM_CAP_SLACK", at_import=True)
 # PF_FUSE_PROBE=dir (diagnostic): the first pv0 call's merged outputs decrypted before the refresh (coefficient form)
 # and after it (SinC slots) -> dir/ccmm_pv_out.npz
-_PROBE = os.environ.get("PF_FUSE_PROBE", "")
-LANES = min(max(int(os.environ.get("PF_CCMM_LANES", "0") or 0), 2), 4) if os.environ.get("PF_CCMM_LANES", "0") not in ("", "0") else 0
+_PROBE = switch("PF_FUSE_PROBE", "", at_import=True)
+LANES = min(max(int(switch("PF_CCMM_LANES", "0", at_import=True) or 0), 2), 4) if switch_on("PF_CCMM_LANES", at_import=True) else 0
 
 NB, NS, KY, SW = 1 << 16, 1 << 13, 64, 8
 # PF_CCMM_MERGE=1: operands duplicated on batch l + 16 (sinc.dup) make every output even in Y = X^1024, so output pairs
@@ -29,8 +30,8 @@ NB, NS, KY, SW = 1 << 16, 1 << 13, 64, 8
 # PF_CCMM_MERGE4=1 (with PF_CCMM_MERGE): operands on l < 8 duplicated on l + 8 k (sinc.dup n = 4: the half-head
 # view's) make every output a polynomial in Y^4, and output quadruples merge as o0 + X^1024 o1 + X^2048 o2 + X^3072 o3:
 # 4 outputs per SinCBoot
-MERGE = os.environ.get("PF_CCMM_MERGE", "0") not in ("", "0")
-MERGE_N = (4 if os.environ.get("PF_CCMM_MERGE4", "0") not in ("", "0") else 2) if MERGE else 1
+MERGE = switch_on("PF_CCMM_MERGE", at_import=True)
+MERGE_N = (4 if switch_on("PF_CCMM_MERGE4", at_import=True) else 2) if MERGE else 1
 
 
 def _mn(merge) -> int:
@@ -43,7 +44,7 @@ def _desc_merge(n):
     return n == 2 if n <= 2 else n
 # PF_CCMM_RAISE="pv:3,qk:0": the output refreshes' raise drop per site prefix (an output that only feeds a few linear
 # levels before the next StC-first input lands lower, with fewer limbs through its CtS / EvalMod)
-_RAISE = [e.split(":") for e in os.environ.get("PF_CCMM_RAISE", "").split(",") if e]
+_RAISE = [e.split(":") for e in switch("PF_CCMM_RAISE", "", at_import=True).split(",") if e]
 
 
 def raise_of(site: str) -> int:
@@ -56,7 +57,7 @@ def raise_of(site: str) -> int:
 def fake_landing(fhe=None) -> int:
     """The level a fake records a CCMM output at (raise drop 0): PF_CCMM_FAKE_LAND when set, else the Shadow's
     (`Shadow.finish_landing("ccmm")`: SinCBoot's StC stage past the StC-first landing, where the device lands)."""
-    env = os.environ.get("PF_CCMM_FAKE_LAND", "")
+    env = switch("PF_CCMM_FAKE_LAND", "")
     if env:
         return int(env)
     sh = getattr(fhe, "shadow", None)
@@ -165,12 +166,12 @@ class Ccmm:
         self.fhe = ops.fhe
         self.bts = getattr(ops.core, "bts", None)
         self.keys = None
-        self.cap = int(os.environ.get("PF_CCMM_CAP", "0")) or None
-        self.land = int(os.environ.get("PF_CCMM_LAND", "0")) or None
+        self.cap = int(switch("PF_CCMM_CAP", "0")) or None
+        self.land = int(switch("PF_CCMM_LAND", "0")) or None
         if self.bts is None:
             self.cap = self.cap or _N32_CAP
             # an explicit landing (PF_CCMM_LAND / PF_CCMM_FAKE_LAND) overrides the Shadow's in the capture too
-            fake_env = os.environ.get("PF_CCMM_FAKE_LAND", "")
+            fake_env = switch("PF_CCMM_FAKE_LAND", "")
             self.land_override = self.land or (int(fake_env) if fake_env else None)
             self.land = self.land or fake_landing(self.fhe)
         self.c_unit = None
@@ -313,7 +314,7 @@ class Ccmm:
         names = [self.fhe.var_name(x) for x in mine] + ([] if prep is None else prep.names)
         levels = [ops.level(x) for x in mine] + ([] if prep is None else prep.levels)
         want = None
-        if self.bts is not None and os.environ.get("PF_CCMM_VERIFY") and prep is None:
+        if self.bts is not None and switch("PF_CCMM_VERIFY") and prep is None:
             want = out_scale * exact([ops.decrypt_slots_complex(x) for x in xa],
                                      [ops.decrypt_slots_complex(x) for x in xb], b_transposed)
             if _mn(merge) > 1:
@@ -554,7 +555,7 @@ def engine(rt):
 
 
 def enabled():
-    return os.environ.get("PF_ATTN", "") == "ccmm"
+    return switch("PF_ATTN", "") == "ccmm"
 
 
 def rot_steps():

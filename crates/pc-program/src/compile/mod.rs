@@ -689,7 +689,13 @@ fn compile_block_with(
     if cfg.exec.mult_sum.unwrap_or(false) {
         msum::fuse(&mut p);
     }
-    batch::batch(&mut p, k_max, opts.schedule, opts.batch_cf_free, pair);
+    // PC_PULL_RR (exec.pull_rr): one activation's fused relinearization-rescales pulled into K-batches of four
+    let rr_k = match cfg.exec.pull_rr {
+        None | Some(0) => 0,
+        Some(4) => 4,
+        Some(v) => return Err(Error::Config { knob: "exec.pull_rr", msg: format!("PC_PULL_RR={v}: unset / 0 (off) or 4 (batches of four)") }),
+    };
+    batch::batch(&mut p, k_max, opts.schedule, opts.batch_cf_free, pair, rr_k);
     let word_bytes = 4u64;
     // PC_SCHED2: the ops reordered by a two-device list schedule, each op's device as a hint for the replica lane
     if two::on() {

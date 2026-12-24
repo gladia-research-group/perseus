@@ -8,7 +8,7 @@
 
 Per token the client sends block 0's input (`pack_tokens` layout at the compiled input level, a seeded frame: c1 as
 its seeds) and gets back the LM-head tile and, with --argmax, CutMax's z, each dropped to the rows the client decodes
-(`serve.export_frame`; z, within Z_BOUND, to the chain's bottom); it decodes logits / z itself (`examples.gpt2.head`).
+(`serve.export_frame`; z, within Z_BOUND, to the chain's bottom); it decodes logits / z itself (`impl.head`).
 """
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ import time
 
 import numpy as np
 
+from perseus.settings import switch
 from . import export_frame, private_dir
 
 PRESET = "n32_gpt2_decode"
@@ -43,7 +44,8 @@ class Gpt2Handler:
         from perseus.impl import config, fake, fakecap
         from perseus.impl.driver import PlannedRun, Recorder
         from perseus.impl.layout import Dims
-        from perseus.examples.gpt2 import env, weights
+        from perseus.examples.gpt2 import weights
+        from perseus.runner import env
         from perseus.examples.gpt2.model import Gpt2Model
         self.a, self._pc = a, _pc
         plan = resolve(a.plan)
@@ -138,7 +140,7 @@ def client_main(a):
     from perseus.client import Client, ClientSecret, Remote, contract_hash, pack_token_rows
     from perseus.impl.layout import Dims
     from perseus.examples.gpt2 import oracle_io, weights
-    from perseus.examples.gpt2.head import decode_logits, decode_z
+    from perseus.impl.head import decode_logits, decode_z
     from perseus.examples.gpt2.model import dist_gate, dist_report
     os.environ["ALL_BLOCKS_IO_DIR"] = a.io_dir or ""
     os.environ.setdefault("STEPS_T", "128")
@@ -208,13 +210,13 @@ def main(argv=None):
     ap.add_argument("--layers", type=int, default=None)
     ap.add_argument("--argmax", action="store_true")
     ap.add_argument("--packing", default="cachemir_complex")
-    ap.add_argument("--weights", default=os.environ.get("WEIGHTS_PATH"))
-    ap.add_argument("--io-dir", default=os.environ.get("ALL_BLOCKS_IO_DIR"))
+    ap.add_argument("--weights", default=switch("WEIGHTS_PATH"))
+    ap.add_argument("--io-dir", default=switch("ALL_BLOCKS_IO_DIR"))
     ap.add_argument("--key-layout", choices=("dense", "packed"), default="packed")
     ap.add_argument("--pt-rows", type=int, default=28)
     ap.add_argument("--stc-cache", type=int, default=8)
     ap.add_argument("--threads", type=int, default=8, help="client keygen threads")
-    ap.add_argument("--work-dir", default=os.path.join(os.environ.get("PC_WORK_DIR", "/tmp"), "m12_served"))
+    ap.add_argument("--work-dir", default=os.path.join(switch("PC_WORK_DIR", "/tmp"), "m12_served"))
     ap.add_argument("--out", default=None)
     a = ap.parse_args(argv)
     a.work_dir = private_dir(a.work_dir)

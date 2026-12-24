@@ -2,10 +2,10 @@
 l + 16), normalised per (query, head) row with per-slot seeds, unpacked for the P.V CCMM."""
 from __future__ import annotations
 
-import os
 
 import numpy as np
 
+from perseus.settings import switch, switch_on
 from . import sinc as sc
 from . import smcheb
 from .attention import _recip_rounds, sink_only
@@ -16,17 +16,17 @@ LO = (sc.slot_coords()[2] < 16).astype(float)
 # the half-head view's unpack mask: the first half's batch slots (kv' with e = 0) alone, P copied onto e = 1 after
 LO_HALF = ((sc.slot_coords()[2] < 8) & (((sc.slot_coords()[2] // sc.HALF_STEP) % 2) == 0)).astype(float)
 # PF_SM_R_REFRESH=1 (with unpacked): one refresh of the last reciprocal R instead of P's 16 CCMM-entry refreshes
-R_REFRESH = os.environ.get("PF_SM_R_REFRESH", "0") not in ("", "0")
-R_SCALE = float(os.environ.get("PF_SM_R_SCALE", "1"))   # refresh R / R_SCALE (|R| <= 32.5), R_SCALE rides the Z masks
+R_REFRESH = switch_on("PF_SM_R_REFRESH", at_import=True)
+R_SCALE = float(switch("PF_SM_R_SCALE", "1", at_import=True))   # refresh R / R_SCALE (|R| <= 32.5), R_SCALE rides the Z masks
 # PF_SM_R_ITER=1: the R refresh as two passes (the residual refreshed at 2^PF_SM_R_ITER_P, bts2's form from leaf ops)
-R_ITER = os.environ.get("PF_SM_R_ITER", "0") not in ("", "0")
+R_ITER = switch_on("PF_SM_R_ITER", at_import=True)
 # PF_SM_PAIR=1: the later rounds' Z refreshes as one complex bootstrap per score ciphertext pair (y_a + i y_b, split
 # after: 2 Re y_a, 2 Re y_b = the cleanses' values) instead of two real-route ones
-PAIR = os.environ.get("PF_SM_PAIR", "0") not in ("", "0")
+PAIR = switch_on("PF_SM_PAIR", at_import=True)
 # PF_SM_PAIR_ROUNDS=1: pair only those rounds (the ones the plan refreshes); unset = every round >= 1
-PAIR_ROUNDS = {int(v) for v in os.environ.get("PF_SM_PAIR_ROUNDS", "").split(",") if v}
-R_ITER_P = int(os.environ.get("PF_SM_R_ITER_P", "8"))
-_DBG_X = os.environ.get("PF_SM_DBG_X", "0") not in ("", "0")
+PAIR_ROUNDS = {int(v) for v in switch("PF_SM_PAIR_ROUNDS", "", at_import=True).split(",") if v}
+R_ITER_P = int(switch("PF_SM_R_ITER_P", "8", at_import=True))
+_DBG_X = switch_on("PF_SM_DBG_X", at_import=True)
 
 
 def pack(rt, S):

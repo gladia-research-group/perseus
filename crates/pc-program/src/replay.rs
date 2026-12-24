@@ -28,6 +28,20 @@ use pc_shadow::{CtMeta, Shadow, PtMeta};
 use std::ffi::c_void;
 use std::time::Instant;
 
+/// Store the NTT rows the streamed sums collected (`CoeffRowsDevice::fill_ntt`): after a block's eager run, before
+/// its capture (the captured launches read the rows stored by then). No-op without stored rows.
+fn fill_ntt_rows<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>) -> Result<()> {
+    if let Some(c) = rt.coeff.as_deref_mut() {
+        let n = c.fill_ntt(rt.ctx, &rt.ex.compute)?;
+        if n > 0 {
+            if let Some((rows, reused, b, cap, _, _)) = c.ntt_stats() {
+                eprintln!("[coeff_ntt] stored {n} NTT rows ({rows} in all: {:.2} of {:.2} GB, {reused} in float rows they freed)", b as f64 / 1e9, cap as f64 / 1e9);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The route objects a runtime holds, by family (one each; `BtsRoute::run` takes the per-call `Route`).
 pub struct Routes<'r, 'a, W: DevWord, M: DevStrategy<W>> {
     pub list: Vec<(RouteKind, &'r dyn BtsRoute<'a, W, M>)>,
@@ -2666,6 +2680,13 @@ fn prof_step(label: &str, name: &str) -> Option<String> {
     Some(m.get(base).cloned().unwrap_or_else(|| "?".into()))
 }
 
+/// PC_TL (diagnostic): the profile class and output var name of step `i` of `b`.
+pub fn step_desc<W: DevWord>(b: &Bound<'_, W>, i: usize) -> (String, String) {
+    let s = &b.steps[i];
+    let (cls, _) = prof_class(&s.op, 1, |f| b.finishes.get(f as usize).map_or((0, String::new()), |fs| (fs.outs.len(), fs.desc.to_string())));
+    (cls, b.names.get(s.var as usize).cloned().unwrap_or_default())
+}
+
 /// (class, count) of a step (a unit of `n` steps of one op) for PC_STEP_PROFILE.
 fn prof_class(op: &StepOp, n: usize, outs: impl Fn(u32) -> (usize, String)) -> (String, usize) {
     match op {
@@ -2722,7 +2743,7 @@ fn exec_at<'a, W: DevWord, M: DevStrategy<W>>(
                 UnitKind::MultIAdd { .. } => *fused += 1,
                 _ => *ks_owner = None,
             }
-            exec_unit(label, rt, unit, steps, slots.as_mut_ptr(), slots.len(), gather, held.as_mut(), t.groups, t.relin, t.lists, t.pts, stale)
+            exec_unit(label, rt, unit, steps, slots.as_mut_ptr(), slots.len(), gather, held.as_mut(), t.groups, t.relin, t.lists, t.pts, stale, (t.coeff_sums, t.stream_base, t.stream_src))
         }
         None => {
             if lane0 && !quiet(&steps[i].op) {
@@ -2911,7 +2932,7 @@ fn issue_range<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: 
             let n = unit.map_or(1, |(_, e)| e - i);
             let (cls, cnt) = prof_class(&b.steps[i].op, n, |f| b.finishes.get(f as usize).map_or((0, String::new()), |fs| (fs.outs.len(), fs.desc.to_string())));
             let cls = match b.names.get(b.steps[i].var as usize).and_then(|nm| prof_step(&b.label, nm)) {
-                Some(st) => st,
+                Some(st) => format!("{st}/{cls}"),
                 None => cls,
             };
             let mut g = PROF.lock().unwrap();
@@ -3417,6 +3438,8 @@ fn unit_fits<'a, W: DevWord, M: DevStrategy<W>>(u: &Unit, slots: &[Ct<'a, W>], s
         UnitKind::RotAcc { .. } => one(&u.ins, true),
         UnitKind::Mult { b, .. } => one(&u.ins, true) && one(b, true),
         UnitKind::Refresh { .. } => one(&u.ins, true),
+        // as one sum (`CoeffRowsDevice::sum_meta` checks the terms)
+        UnitKind::CoeffGroup { .. } => true,
         UnitKind::Pair { routes: rs, kind } => match (meta(&u.ins[0]), meta(&u.ins[1])) {
             (Some(x), Some(y)) if x.level == y.level && x.deg == y.deg && rs[0].raise_drop == rs[1].raise_drop => nf_key(x.nf) == nf_key(y.nf),
             // a loose pair (bts.pair_loose): two levels or raise drops, as the route takes them
@@ -3479,6 +3502,7 @@ fn exec_unit<'a, W: DevWord, M: DevStrategy<W>>(
     lists: &[Vec<i64>],
     pts: &[BoundPt],
     stale: bool,
+    coeff: (&[CoeffSumStep], *const f32, &pc_gpu::encode_dev::HostRows),
 ) -> Result<()> {
     let span = &steps[u.lo as usize..u.hi as usize];
     if u.ins.iter().chain(span.iter().map(|st| &st.out)).any(|&s| s as usize >= n_slots) {
@@ -3519,6 +3543,27 @@ fn exec_unit<'a, W: DevWord, M: DevStrategy<W>>(
             // SAFETY: as the other units' outputs: the only mutable reference into the slots during the unit
             let out = unsafe { &mut *slots.add(o as usize) };
             rotate::rotate_acc(rt.ctx, rt.ex, kc, rt.sh, &keys, acc, &xs[1..], gal, st, out)?;
+        }
+        UnitKind::CoeffGroup { cs } => {
+            let (sums, base, src) = coeff;
+            let crd = rt.coeff.as_deref_mut().ok_or_else(|| rerr(block, "coeff_sum group: the runtime has no CoeffRowsDevice (Rt::coeff)"))?;
+            let n = rt.ctx.lay.n;
+            let mut rows: Vec<Vec<*const f32>> = Vec::with_capacity(cs.len());
+            for &c in cs {
+                let s = sums.get(c as usize).ok_or_else(|| rerr(block, format!("coeff_sum {c} out of range")))?;
+                if s.ins != u.ins {
+                    return Err(rerr(block, format!("coeff_sum group at step {}: sum {c} reads other terms", u.lo)));
+                }
+                rows.push(match crd.held.as_mut() {
+                    Some(h) => h.get(&rt.ex.compute, src, &s.rows)?,
+                    None if base.is_null() => return Err(rerr(block, "coeff_sum group before the block's weight frame was staged (residency::StreamRing::adopt)")),
+                    // SAFETY: the frame holds `Bound::streams.total` rows of N floats (StreamRing sized it); bind checked rows
+                    None => s.rows.iter().map(|&r| unsafe { base.add(r as usize * n) }).collect(),
+                });
+            }
+            // SAFETY: bind formed the unit over distinct output slots none of which is a term (checked above too)
+            let mut outs: Vec<&mut Ct<'a, W>> = span.iter().map(|st| unsafe { &mut *slots.add(st.out as usize) }).collect();
+            crd.sum_group(rt.ctx, &rt.ex.compute, rt.sh, &mut outs, &xs, &rows)?;
         }
         UnitKind::RotateSum { l, g } => {
             let st = lists.get(*l as usize).ok_or_else(|| rerr(block, format!("step list {l} out of range")))?;
@@ -4122,6 +4167,7 @@ impl Replayer {
             } else {
                 issue(rt, b, self.cfg.check_meta, &mut info, None, sched)?;
             }
+            fill_ntt_rows(rt)?;
             self.stats.eager += 1;
             self.stats.pairs += info.pairs[0];
             self.stats.pairs_split += info.pairs[1];
@@ -4198,6 +4244,8 @@ impl Replayer {
         // first run with these rows: eager (this token's result, warms the caches), then capture without executing
         let in_metas: Vec<CtMeta> = b.inputs.iter().map(|(_, s, _)| b.slots[*s as usize].meta).collect();
         issue(rt, b, self.cfg.check_meta, &mut info, None, sched)?;
+        // the rows this run's streamed sums expanded stored as NTT rows before the capture (exec.coeff_ntt_gb)
+        fill_ntt_rows(rt)?;
         self.stats.pairs += info.pairs[0];
         self.stats.pairs_split += info.pairs[1];
         self.stats.fused += info.fused;

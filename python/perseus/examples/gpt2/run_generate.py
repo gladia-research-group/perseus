@@ -21,9 +21,10 @@ import time
 
 import numpy as np
 
+from perseus.settings import switch
 from perseus.impl.driver import PlannedRun, Recorder
 
-from .run_decode import gpu_busy
+from perseus.runner.env import gpu_busy
 
 
 class GenRecorder(Recorder):
@@ -186,9 +187,9 @@ def main(argv=None):
     ap.add_argument("--device", type=int, default=None,
                     help="GPU index (default: the first of CUDA_VISIBLE_DEVICES)")
     ap.add_argument("--plan", default=None, help="decode plan dir with block_0_feedback (default: the decode default)")
-    ap.add_argument("--weights", default=os.environ.get("WEIGHTS_PATH"))
-    ap.add_argument("--configs", default=os.environ.get("CONFIGS_PATH"))
-    ap.add_argument("--io-dir", default=os.environ.get("ALL_BLOCKS_IO_DIR"))
+    ap.add_argument("--weights", default=switch("WEIGHTS_PATH"))
+    ap.add_argument("--configs", default=switch("CONFIGS_PATH"))
+    ap.add_argument("--io-dir", default=switch("ALL_BLOCKS_IO_DIR"))
     ap.add_argument("--packing", choices=("cachemir", "cachemir_complex"), default="cachemir_complex")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                     help="override one of the port's session env values (env.ENV), repeatable")
@@ -214,7 +215,8 @@ def main(argv=None):
     from perseus.impl import config, fake, fakecap
     from perseus.impl.layout import Dims
 
-    from . import env, oracle_io, weights
+    from . import oracle_io, weights
+    from perseus.runner import env
     from .model import Gpt2Model
     chain = "n32"
     over = {**env.plan_runtime(a.plan, chain), "GPT2_PACKING": a.packing, **dict(kv.split("=", 1) for kv in a.set)}
@@ -246,7 +248,7 @@ def main(argv=None):
     cfg = pcfg.plan_runtime(a.plan, chain, base=pcfg.preset("n32_gpt2_decode"))
     if a.no_graphs:
         cfg["exec.use_graphs"] = False
-    work = a.work_dir or os.path.join(os.environ.get("PC_WORK_DIR", "/tmp"), f"gen_ref_{os.getpid()}")
+    work = a.work_dir or os.path.join(switch("PC_WORK_DIR", "/tmp"), f"gen_ref_{os.getpid()}")
     keys = None if a.compile_only else _pc.KeySource.generate([], conj=True, layout=a.key_layout)
     run = GenerateRun(GenRecorder(rmodel, n), resolve(a.plan), cfg, keys, work_dir=work, pt_rows=a.pt_rows,
                       stc_cache=a.stc_cache)

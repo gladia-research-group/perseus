@@ -9,6 +9,9 @@
 //! without the site's prescale and offset, which the replay never reads), and two such siblings make a batch: the
 //! replay runs them as one complex refresh (pc-gpu `BtsRoute::run_pair`), each member keeping its own CF. `Schedule::Siblings` pulls them together from further
 //! apart than other siblings (`pull_pairs`).
+//! Streamed-weight sums over one set of term ciphertexts (`PC_COEFF_GROUP`, the baby steps a BSGS linear's giant
+//! steps share) batch last, up to `coeff_group()` members: the replay runs them chunk by chunk across the members
+//! (pc-gpu `CoeffRowsDevice::sum_group`), a chunk's term ciphertexts read from memory once.
 use crate::program::{BatchReport, Kind, KindCount, Op, Pairing, Program, VarId};
 use pc_shadow::Route;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -33,6 +36,12 @@ fn cap(p: &Program, op: &Op, k_max: usize, pair: Option<Pairing>) -> usize {
     }
 }
 
+/// PC_COEFF_GROUP: the most streamed-weight sums over one term set batched together (default 8; 0 / 1 = off).
+pub fn coeff_group() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PC_COEFF_GROUP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8))
+}
+
 /// The batching key of a single op: None = never batched; `pass` = None accepts every class.
 fn key(p: &Program, op: &Op, pass: Option<usize>, cf_free: bool, pair: Option<Pairing>) -> Option<String> {
     let k = &op.kind;
@@ -41,6 +50,7 @@ fn key(p: &Program, op: &Op, pass: Option<usize>, cf_free: bool, pair: Option<Pa
         Kind::Rotate(_) | Kind::RotateSum(_) | Kind::Conjugate => 1,
         Kind::Mult | Kind::Square | Kind::MultRescale { .. } => 2,
         Kind::Rescale => 3,
+        Kind::CoeffSum { .. } => 4,
         _ => return None,
     };
     if pass.is_some_and(|c| c != class) {
@@ -68,6 +78,12 @@ fn key(p: &Program, op: &Op, pass: Option<usize>, cf_free: bool, pair: Option<Pa
         Kind::MultPt(id) => {
             let pt = &p.pt_refs[*id as usize];
             format!("pt@{}d{}", pt.level, pt.deg)
+        }
+        // the term set (the members' rows differ)
+        Kind::CoeffSum { .. } => {
+            let mut t = op.ins.clone();
+            t.sort_unstable();
+            format!("{t:?}")
         }
         _ => String::new(),
     };
@@ -175,8 +191,12 @@ const PAIR_WINDOW: usize = 2560;
 /// buffers hold as many as the PCMM finish batch).
 pub const PULL_K: usize = 4;
 
-/// `pair`: refreshes batch in pairs (see the module doc).
-pub fn batch(p: &mut Program, k_max: u32, schedule: Schedule, cf_free: bool, pair: Option<Pairing>) {
+/// `pair`: refreshes batch in pairs (see the module doc). `rr_k` (config `exec.pull_rr`, 0 = off): `Schedule::Siblings`
+/// also pulls the siblings of fused relinearization-rescales (`MultRescale`, made by `rr::fuse` before the batching)
+/// together, up to `rr_k` members: the same product in independent chains of one shape (the ciphertexts of one
+/// polynomial activation) as one K-batch, one read of the relinearization key; off, `one_pass` batches them only when
+/// their inputs already exist.
+pub fn batch(p: &mut Program, k_max: u32, schedule: Schedule, cf_free: bool, pair: Option<Pairing>, rr_k: usize) {
     let k = k_max.max(1) as usize;
     if k > 1 {
         match schedule {
@@ -190,7 +210,7 @@ pub fn batch(p: &mut Program, k_max: u32, schedule: Schedule, cf_free: bool, pai
                             pull_pairs(p, pr, true);
                         }
                     }
-                    pull(p, k.min(PULL_K), cf_free, pair);
+                    pull(p, k, rr_k, cf_free, pair);
                 }
                 for pass in 0..4 {
                     one_pass(p, pass, k, cf_free, pair);
@@ -199,11 +219,16 @@ pub fn batch(p: &mut Program, k_max: u32, schedule: Schedule, cf_free: bool, pai
             Schedule::Lockstep => lockstep(p, k, cf_free, pair),
         }
     }
+    if coeff_group() > 1 {
+        one_pass(p, 4, coeff_group(), cf_free, pair);
+    }
     p.batch_report = report(p, k_max, pair.filter(|_| k > 1));
 }
 
 /// `Schedule::Siblings`' grouping pass (see there).
-fn pull(p: &mut Program, k_max: usize, cf_free: bool, pair: Option<Pairing>) {
+/// `k`: the compile's `k_max`; a batch takes `PULL_K` members at most (`rr_k` for a fused relinearization-rescale, whose
+/// siblings it gathers only when `rr_k` > 0).
+fn pull(p: &mut Program, k: usize, rr_k: usize, cf_free: bool, pair: Option<Pairing>) {
     let ops = std::mem::take(&mut p.ops);
     let n = ops.len();
     let mut prod: HashMap<VarId, usize> = HashMap::new();
@@ -225,6 +250,7 @@ fn pull(p: &mut Program, k_max: usize, cf_free: bool, pair: Option<Pairing>) {
         .iter()
         .map(|o| match &o.kind {
             Kind::RotateSum(_) | Kind::Mult | Kind::Square => key(p, o, None, cf_free, pair),
+            Kind::MultRescale { .. } if rr_k > 0 => key(p, o, None, cf_free, pair),
             Kind::Bootstrap(_) if paired(p, o, pair) => None,
             Kind::Bootstrap(s) if p.bts_sites[*s as usize].route.slots == 0 && (p.bts_sites[*s as usize].route.stc_first || pull_dense()) => key(p, o, None, cf_free, pair),
             _ => None,
@@ -245,6 +271,10 @@ fn pull(p: &mut Program, k_max: usize, cf_free: bool, pair: Option<Pairing>) {
         }
         done[i] = true;
         let mut members = vec![i];
+        let k_max = match ops[i].as_ref().map(|o| &o.kind) {
+            Some(Kind::MultRescale { .. }) => rr_k.min(k),
+            _ => k.min(PULL_K),
+        };
         if let Some(k) = &keys[i] {
             for &j in bucket[k.as_str()].iter().filter(|&&j| j > i && j <= i + PULL_WINDOW) {
                 if members.len() >= k_max {

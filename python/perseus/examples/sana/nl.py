@@ -16,6 +16,7 @@ import os
 
 import numpy as np
 
+from perseus.settings import switch, switch_on
 from perseus.impl.config import NormCfg, parse_norm
 from perseus.impl.poly import _cheb_trim, eval_chebyshev, inv_sqrt_newton_d2
 
@@ -25,7 +26,7 @@ from .kernels import GUARD
 def joint_force():
     """PF_JOINT_FORCE=1 (Llama prefill's): the joint (complex-packed) refreshes a deliberate bootstrap, not a hint."""
     import os
-    return os.environ.get("PF_JOINT_FORCE", "0") not in ("", "0")
+    return switch_on("PF_JOINT_FORCE")
 
 # Llama prefill's PF_SILU_SINGLE on the unit forms: a site's SiLU as x (s(t) + 1/2), s the odd series of
 # sigma(xmax t) - 1/2 on t = u, of the smallest degree in SILU_SINGLE_DEGS (series_units breakpoints: 8 / 10 / 12 / 14
@@ -39,13 +40,13 @@ SILU_SINGLE_TOL, SILU_SINGLE_EPS = 2.0, 1e-8
 # shallow; here h comes out of act1 and the conv at the series' own depth, so the early product only forced a refresh
 # of h (30 per block). Taken last, and with ff_in landing at 26, h needs none where act1's series costs 5 levels
 # (degree <= 28): 36 FFN refreshes in those blocks instead of 60. Without ff_in:0 it costs refreshes: set both
-GLU_LATE = os.environ.get("SANA_GLU_LATE", "0") not in ("", "0")
+GLU_LATE = switch_on("SANA_GLU_LATE", at_import=True)
 # SANA_SILU_XFOLD=1: the single series' u s(u) as ONE Chebyshev series of degree n + 1 (x T_k = (T_{k+1} + T_{k-1}) / 2,
 # numpy chebmulx): the same polynomial a level shallower than s(u) then times u. The degree lists sit at the depth
 # classes' tops minus one (27 / 59 / 119 / 123; 15 / 23 / 31 / 63 / 127 under PF_SILU_SINGLE_ERR), so n + 1 keeps
 # the series' depth. With GLU_LATE, h (u s(u)) lands a level shallower: ff_out's entry hints stop firing where
 # act1's and the gate's products were the one level over the StC-first cap.
-SILU_XFOLD = os.environ.get("SANA_SILU_XFOLD", "0") not in ("", "0")
+SILU_XFOLD = switch_on("SANA_SILU_XFOLD", at_import=True)
 
 
 def _gs(ops_or_np, D, a, b, iters, rt=None):
@@ -117,12 +118,12 @@ class PolyNL:
         # [2 delta / sigma, top]: the op stream, hence a plan, unchanged); SANA_LA_FLOOR_REFIT=1 refits each la.den
         # reciprocal on [2 delta / sigma, its top] (fewer iterations: a new capture and plan).
         import os
-        self.la_floor = float(os.environ.get("SANA_LA_FLOOR") or 0.0)
-        if self.la_floor and os.environ.get("SANA_LA_FLOOR_REFIT") == "1":
+        self.la_floor = float(switch("SANA_LA_FLOOR") or 0.0)
+        if self.la_floor and switch("SANA_LA_FLOOR_REFIT") == "1":
             from .fit import fit_recip_cgs
             # SANA_LA_RECIP_TGT (default 1e-6, fit_recip_cgs's): the refit's relative error; 1e-5 takes one Goldschmidt
             # iteration (a level) off 26 of the 28 blocks at rho 1e-4, far under a refresh's own error
-            tgt = float(os.environ.get("SANA_LA_RECIP_TGT") or 1e-6)
+            tgt = float(switch("SANA_LA_RECIP_TGT") or 1e-6)
             cfg = self.cfg = dict(cfg, recip=dict(cfg["recip"]))
             for k, p in cfg["recip"].items():
                 if k.endswith(".la.den") and (2 * self._la_delta(p) > p["lo"] or tgt != 1e-6):
@@ -257,14 +258,14 @@ class PolyNL:
                 # PF_SILU_SINGLE_ERR=<abs> (Llama prefill's, shipped 2e-2): instead the smallest degree of
                 # PF_SILU_SINGLE_DEGS (Llama's 15,23,31,63,127) whose max |x| |s - f| stays within <abs>
                 import os
-                if float(os.environ.get("PF_SILU_SINGLE_ERR", "0") or 0):
+                if float(switch("PF_SILU_SINGLE_ERR", "0") or 0):
                     tol = float(os.environ["PF_SILU_SINGLE_ERR"])
                     # SANA_SILU_ERR_SITES=<site>:<abs>,...: those sites' own tolerance (a site the tighter budget
                     # moved a degree class up without a gain on held-out prompts goes back)
-                    for ent in filter(None, os.environ.get("SANA_SILU_ERR_SITES", "").split(",")):
+                    for ent in filter(None, switch("SANA_SILU_ERR_SITES", "").split(",")):
                         if ent.rsplit(":", 1)[0] == site:
                             tol = float(ent.rsplit(":", 1)[1])
-                    degs = tuple(int(v) for v in os.environ.get("PF_SILU_SINGLE_DEGS", "15,23,31,63,127").split(","))
+                    degs = tuple(int(v) for v in switch("PF_SILU_SINGLE_DEGS", "15,23,31,63,127").split(","))
                 for n in degs:
                     c = C.chebinterpolate(lambda t: 1.0 / (1.0 + np.exp(-xm * t)) - 0.5, n)
                     c[0::2] = 0.0

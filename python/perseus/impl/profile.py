@@ -6,9 +6,9 @@ from __future__ import annotations
 
 import collections
 import functools
-import os
 import time
 
+from perseus.settings import switch_on
 from .ops import FheOps
 
 _TIMED = ("add", "sub", "mult", "square", "negate", "rotate", "conjugate", "inplace_add", "copy",
@@ -56,7 +56,7 @@ class TimedOps(FheOps):
 
 # IMPL_PROFILE_SYNC=1: a device fence after every timed call (slower, but no call is billed for
 # the queued work of the calls before it)
-_SYNC = os.environ.get("IMPL_PROFILE_SYNC", "0") not in ("", "0")
+_SYNC = switch_on("IMPL_PROFILE_SYNC", at_import=True)
 
 
 def _wrap(name):

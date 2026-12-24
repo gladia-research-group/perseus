@@ -28,7 +28,7 @@ IO_DIR = os.environ.get("ALL_BLOCKS_IO_DIR") or f"{OLD}/oracle/gpt2/all_blocks_i
 
 
 def _band(d):
-    """The rotation steps the GPT-2 port needs (examples/gpt2/env.rotation_audit + the radix ladder groups)."""
+    """The rotation steps the GPT-2 port needs (runner/env.rotation_audit + the radix ladder groups)."""
     from perseus.impl.layout import attention_rot_steps, ladder_radix_bits, ladder_radix_steps, linear_rot_steps
     steps = set()
     for d_in, d_out in ((d.hid, d.hid), (d.hid, d.E), (d.E, d.hid), (d.hid, d.N), (d.N, d.hid)):
@@ -51,7 +51,8 @@ def _block0(model, core, row):
 @pytest.mark.skipif(not (os.path.exists(WEIGHTS) and os.path.exists(os.path.join(IO_DIR, "all_blocks_L00_T1.json"))),
                     reason="GPT-2 weights / oracle io (all_blocks_L00_T1.json) missing")
 def test_eager_gpt2_block0(monkeypatch):
-    from perseus.examples.gpt2 import env, oracle_io, weights
+    from perseus.examples.gpt2 import oracle_io, weights
+    from perseus.runner import env
     from perseus.examples.gpt2.model import Gpt2Model
     from perseus.impl import config, fake
     from perseus.impl.layout import Dims

@@ -3,10 +3,10 @@ bidirectional Chunks): the client encrypts the patch pixels (CLS row zero); stag
 plus the per-token offsets (CLS, position embeddings, conv bias) as plaintext, then the 12 pre-LN blocks."""
 from __future__ import annotations
 
-import os
 
 import numpy as np
 
+from perseus.settings import switch, switch_on
 from perseus.impl import blocked as BL
 from perseus.impl.pcmm import PcmmLinear, band_shift, run as pcmm_run
 from perseus.impl.prefill import Chunks, evict_block_masks, name_inputs
@@ -16,7 +16,7 @@ from perseus.examples.gpt2.prefill import Gpt2Prefill, _bias_blocks, _gelu_block
 from . import weights as V
 
 # PF_LAST_QUERY=1 (blocked attention): the last block computes [CLS] alone past its K / V (the head reads nothing else)
-_LAST_QUERY = os.environ.get("PF_LAST_QUERY", "0") not in ("", "0")
+_LAST_QUERY = switch_on("PF_LAST_QUERY", at_import=True)
 
 
 def _pad(Wm, r, c):
@@ -80,7 +80,7 @@ def vit_block(rt, Xs, w, cfgs, ch: Chunks, B, tap=None, layer=0, last=None):
             k, v, q = qkv_split(rt, _bias_blocks(rt, pcmm_run(rt, y, w["qkv"]), w["qkv"], ch, g, B), B)
             Kc.append(k); Vv.append(v); Q.append(q)
     with rt.step("attn"):
-        if os.environ.get("PF_ATTN", "") == "ccmm":     # two-page bidirectional CCMM (ccmm_mha_paged.py)
+        if switch("PF_ATTN", "") == "ccmm":     # two-page bidirectional CCMM (ccmm_mha_paged.py)
             if last is not None:
                 raise ValueError("PF_LAST_QUERY: blocked attention only")
             from perseus.impl import ccmm_mha_paged
@@ -166,7 +166,7 @@ class VitPrefill(Gpt2Prefill):
         slice is identically zero (a zero-magnitude value is not refreshable by the planner)."""
         from perseus.examples.gpt2.prefill import _tapped
         n = len(rows)
-        if os.environ.get("VIT_PAD", "1") not in ("", "0"):
+        if switch_on("VIT_PAD", "1"):
             full = -(-n // 128) * 128
             rows = np.vstack([rows, rows[n - (full - n):]]) if full > n else rows
         ch = Chunks(len(rows), self.blocks.t, bidir=True, keys=n)

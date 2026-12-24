@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-import os
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
+from perseus.settings import switch, switch_on
 from .. import btserr
 from .ir import FIELD_REAL, Graph, is_kv_cache_read
 from .sim import PlannerShadow
@@ -20,7 +20,7 @@ def mag_safety_of(step: str | None, base: float) -> float:
     one position's (a prefill's last query and its tail) varies across prompts far more than a max over all of them."""
     k = base
     if step:
-        for kv in (os.environ.get("PLAN_MAG_SAFETY_STEPS") or "").split(","):
+        for kv in (switch("PLAN_MAG_SAFETY_STEPS") or "").split(","):
             name, _, v = kv.partition(":")
             if name.strip() and v.strip() and step.startswith(name.strip()):
                 k = max(k, float(v))
@@ -187,7 +187,7 @@ class RefreshPlanner:
         # PLAN_STEP_ROUTE_PRICING=1: a sparse site of a step whose route follows the cache length (a PLAN_STEP_LANDING
         # step, SM_PERIODIC=2) runs on the bigger routes too once its value's period outgrows the planned one: its CF is
         # priced on the worst of them the accuracy table measured
-        if route and p is not None and os.environ.get("PLAN_STEP_ROUTE_PRICING", "0") not in ("", "0") \
+        if route and p is not None and switch_on("PLAN_STEP_ROUTE_PRICING") \
                 and _step_landing_floor(self.shadow.plan.get("plan.step_landing") or "", p.step) is not None:
             # with the period range captured over several positions, only a value whose period outgrows the planned
             # route moves, and only up to the route its largest period fills
@@ -212,7 +212,7 @@ class RefreshPlanner:
         # (FIDESLIB_BTS_STC_FIRST_STAGED_ONLY=1, no FIDESLIB_BTS_STC_FIRST on the plan's runtime line): every refresh
         # site of the plan bootstraps in the shipped order, so none takes the slim (slot) law; landed where that order
         # lands when the recipe names it (plan.stc_first_fallback), else at the recipe's dense landing as before
-        _staged_only = os.environ.get("PLAN_STC_FIRST_STAGED_ONLY", "0") not in ("", "0")
+        _staged_only = switch_on("PLAN_STC_FIRST_STAGED_ONLY")
         if (pol.slim_cubic > 0 and not choice.route and p is not None
                 and (_staged_only or (sh.has_shipped and (_too_big or not _step_ok or force_shipped)))):
             import dataclasses as _dc

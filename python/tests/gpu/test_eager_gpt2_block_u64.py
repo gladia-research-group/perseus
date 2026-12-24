@@ -60,7 +60,8 @@ def _core64():
 @pytest.mark.skipif(not (os.path.exists(WEIGHTS) and os.path.exists(os.path.join(IO_DIR, "all_blocks_L00_T1.json"))),
                     reason="GPT-2 weights / oracle io (all_blocks_L00_T1.json) missing")
 def test_eager_gpt2_block0_u64(monkeypatch):
-    from perseus.examples.gpt2 import env, oracle_io, weights
+    from perseus.examples.gpt2 import oracle_io, weights
+    from perseus.runner import env
     from perseus.examples.gpt2.model import Gpt2Model
     from perseus.impl import config, fake
     from perseus.impl.layout import Dims

@@ -1,12 +1,12 @@
 """SANA's side of its text encoder: the prompt rows' layout (16 lanes, 2048 channels per block: the general encoder's,
-examples/llama/encoder.py, which runs the 26 Gemma-2 layers), the caption stage (Gemma's final norm,
+decoder/encoder.py, which runs the 26 Gemma-2 layers), the caption stage (Gemma's final norm,
 caption_projection, caption_norm) and its relayout to SANA's 64 lanes (to_sana)."""
 from __future__ import annotations
 
-import os
 
 import numpy as np
 
+from perseus.settings import switch_on
 from perseus.impl.prefill import split
 
 from . import kernels as KN
@@ -64,7 +64,7 @@ def sm_fold():
     """PF_SM_FOLD=1 (Llama's SM_FOLD idea on Gemma's attention): the softcap's domain map (1 / its half-width) folded
     into the score producers (s_pub's matrix, the prompt scores' 1 / sqrt(d) mask) and the exp's domain map folded
     into the softcap series' coefficients (it outputs the exp's [-1, 1] variable): two levels per layer, exact."""
-    return os.environ.get("PF_SM_FOLD", "0") not in ("", "0")
+    return switch_on("PF_SM_FOLD")
 
 
 def KN_unscale(rt, X, r, site):

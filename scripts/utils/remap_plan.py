@@ -31,7 +31,8 @@ def record(out, wrot):
     sys.path.insert(0, os.getcwd())
     import numpy as np
     from speedrun.server import PREFILL_PLAN, PROMPT
-    from perseus.examples.gpt2 import env, weights
+    from perseus.examples.gpt2 import weights
+    from perseus.runner import env
     plan = os.environ.get("PLAN", PREFILL_PLAN)
     os.environ.setdefault("KV_ARENA_GB", "0")
     over = {**env.plan_runtime(plan, "n32"), "GPT2_PACKING": "cachemir"}

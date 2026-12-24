@@ -8,10 +8,10 @@ p x_in + r z2, the client's, plus q F), then the last's latent (a x_in + b F, a 
 from __future__ import annotations
 
 import math
-import os
 
 import numpy as np
 
+from perseus.settings import switch_on
 from perseus.impl.driver import ImplModel
 from perseus.impl.prefill import name_inputs, split
 
@@ -52,7 +52,7 @@ class Pcmms:
             # is pre-divided down to it (pc-gpu matmul::pcmm::prediv_log2, planner.pcmm_prediv_caps): a larger stamp at
             # shift <= 1 (24-bit weights on a small |y|: ff_in) came out 2.7% wrong, so it takes shift 2
             # PF_PREDIV_SHIFT_FIX=1 (default off until run E's GPU run has started; levers.RUNTIME sets it for new captures)
-            if (os.environ.get("PF_PREDIV_SHIFT_FIX", "0") not in ("", "0") and p.shift <= 1
+            if (switch_on("PF_PREDIV_SHIFT_FIX") and p.shift <= 1
                     and round(math.log2(p.w_scale * 2.0 ** p.shift)) > 20):
                 p.shift = 2
             if lin.name.rsplit(".", 1)[-1] in KN.PREDIV_FOLD:      # its producer hands it x / 2^s (in_div)
@@ -78,7 +78,7 @@ class Pcmms:
             top = min(2 ** (wbits - 1) - 1, 127 * (256 ** nb - 1) // 255)
             ws = 2.0 ** math.floor(math.log2(top / np.abs(self.weights(lin)).max()))
             shift = band_shift(lin.name)
-            if (os.environ.get("PF_PREDIV_SHIFT_FIX", "0") not in ("", "0") and shift <= 1
+            if (switch_on("PF_PREDIV_SHIFT_FIX") and shift <= 1
                     and round(math.log2(ws * 2.0 ** shift)) > 20):
                 shift = 2
             in_div = 1.0

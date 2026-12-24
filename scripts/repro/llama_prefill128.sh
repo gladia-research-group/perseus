@@ -4,4 +4,4 @@
 # replayed as CUDA graphs, 4 StC-first cache entries.
 #   GPU=0 NODE=1 MEMS=1,2 bash scripts/repro/llama_prefill128.sh
 source "$(dirname "$0")/common.sh"
-bind $PY -m perseus.examples.llama.run_prefill --tokens 128 --graphs --stc-cache 4 --device "$GPU" "$@"
+bind $PY -m perseus.decoder.run_prefill --tokens 128 --graphs --stc-cache 4 --device "$GPU" "$@"

@@ -110,12 +110,14 @@ def _eager(a, sd, act, x, y, ref):
     return np.stack(lgs)
 
 
-def _twin(a, net):
-    """The CPU twin session (perseus.impl.fakecap) and the model on it; `--capture` writes the stage graphs."""
-    from perseus.examples.gpt2 import env
+def _twin(a, net, impl=None):
+    """The CPU twin session (perseus.impl.fakecap) and the model on it; `--capture` writes the stage graphs. `impl`:
+    the driver class (default ResnetImpl)."""
+    from perseus.runner import env
     from perseus.impl import fakecap
     from perseus.impl.layout import Dims
     from .impl import ResnetImpl
+    impl = impl or ResnetImpl
     over = dict(kv.split("=", 1) for kv in a.set)
     if a.plan:      # the record runs under the plan's runtime switches, as its capture did (--set wins)
         from perseus.config import _plan_cmd, _runtime_line
@@ -127,7 +129,7 @@ def _twin(a, net):
     # the reactive ceiling at the planner's (make_plan.sh MAX_LEVEL): a stage output the twin refreshed reactively
     # would carry that refresh's name, which the compiled program (reactive refreshes erased) does not produce
     _, inf = fakecap.make_session(Dims.gpt2(), set(net.rotations()), limit=a.twin_limit, bts_out=a.twin_bts_out)
-    model = ResnetImpl(inf, net, core=fakecap.core)
+    model = impl(inf, net, core=fakecap.core)
     if a.capture:
         model.set_capture(a.capture)
         from perseus.impl.magtape import save_rot_steps
@@ -159,7 +161,7 @@ def _fake(a, sd, act, x, y, ref):
 
 def _planned(a, sd, act, x, y, ref):
     from perseus import _pc
-    from perseus.examples.bert.planned import plan_config
+    from perseus.runner.planned import plan_config
     from .impl import ResnetPlanned
     from .model import ResNet20
     net = ResNet20(sd, act, scales=a.scales, refresh=not a.one_stage, one_stage=a.one_stage, argmax=a.tfhe_argmax,

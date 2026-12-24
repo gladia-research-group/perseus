@@ -48,6 +48,8 @@ from fractions import Fraction
 
 import numpy as np
 
+from perseus.settings import switch
+
 FUNCS: dict = {}      # name -> Fn
 _N32_CAP = 44         # the deepest input level that reaches the StC-first entry after a pending rescale (as tfhe.py)
 _LAND: dict = {}
@@ -77,7 +79,7 @@ class Fn:
 
 
 def _preset():
-    return os.environ.get("CHAIN_PRESET", "n32") or "n32"
+    return switch("CHAIN_PRESET", "n32") or "n32"
 
 
 def _register(name, fn, sigma_in, check):

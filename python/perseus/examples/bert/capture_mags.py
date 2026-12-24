@@ -17,7 +17,7 @@ def main(argv=None):
     ap.add_argument("--configs", default=None)
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     a = ap.parse_args(argv)
-    from perseus.examples.gpt2 import env
+    from perseus.runner import env
     from .run_bert import ARM, CONFIGS
     over = {**ARM, "GPT2_PACKING": "cachemir", **dict(kv.split("=", 1) for kv in a.set)}
     for k, v in {"CHAIN": "n32", **env.ENV, **over}.items():

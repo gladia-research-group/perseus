@@ -25,6 +25,7 @@ import time
 
 import numpy as np
 
+from perseus.settings import switch
 from . import tasks as T
 
 
@@ -83,7 +84,7 @@ def _report(a, task, out, mode, extra):
 
 
 def _twin(a, net):
-    from perseus.examples.gpt2 import env
+    from perseus.runner import env
     from perseus.impl import fakecap
     from perseus.impl.layout import Dims
     from perseus.examples.resnet.impl import ResnetImpl
@@ -151,13 +152,13 @@ def run_eager(a, task):
 
 def run_planned(a, task):
     from perseus import _pc
-    from perseus.examples.bert.planned import plan_config
+    from perseus.runner.planned import plan_config
     from perseus.examples.resnet.impl import ResnetPlanned
     net = TaskNet(task)
     model = _twin(a, net)
     cfg = plan_config(a.plan)
     keys = _pc.KeySource.generate([], conj=True, layout=a.key_layout)
-    work = a.work_dir or os.path.join(os.environ.get("PC_WORK_DIR", "/tmp"), f"linalg_{os.getpid()}")
+    work = a.work_dir or os.path.join(switch("PC_WORK_DIR", "/tmp"), f"linalg_{os.getpid()}")
     run = ResnetPlanned(model, a.plan, cfg, keys, work_dir=work, pool=a.pool or 32,
                         log=lambda m: print(m, flush=True))
     t0 = time.time()
@@ -216,7 +217,7 @@ def run_auto(a, argv):
     name = os.path.relpath(plan, bp)
     subprocess.run(["bash", os.path.join(PKG, "examples", "gpt2", "make_plan.sh"), graph, name], check=True,
                    env=dict(cpu, PLAN_SPARSE_SLOTS=a.sparse, PYTHON=sys.executable,
-                            PLAN_DELIBERATE_BAND_CF=os.environ.get("PLAN_DELIBERATE_BAND_CF", "1")))
+                            PLAN_DELIBERATE_BAND_CF=switch("PLAN_DELIBERATE_BAND_CF", "1")))
     subprocess.run([*me, *rest, "--plan", plan], check=True)
 
 

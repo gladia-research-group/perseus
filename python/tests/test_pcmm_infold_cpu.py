@@ -1,4 +1,4 @@
-"""PF_PCMM_INFOLD (examples/llama/prefill._infold): a PCMM whose stamp w_scale 2^shift passes the pre-division limit
+"""PF_PCMM_INFOLD (decoder/prefill._infold): a PCMM whose stamp w_scale 2^shift passes the pre-division limit
 2^PREDIV_STAMP_LOG2 takes 2^k more in its weights (its stamp lands on the limit) while its inputs' producer folds in
 2^-k on a plaintext it multiplies anyway. The weight side: k is the stamp's excess, none at band shift <= PREDIV_SHIFT,
 and the linear's effective weights times 2^-k inputs give the same product. The producer side: blocked.norm_blocked's
@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from perseus._paths import PKG  # noqa: E402
 
-from perseus.examples.llama import prefill as LP  # noqa: E402
+from perseus.decoder import prefill as LP  # noqa: E402
 from perseus.impl import blocked, config, fake, layout, prefill  # noqa: E402
 from perseus.impl.ops import FheOps  # noqa: E402
 from perseus.impl.pcmm import PcmmLinear  # noqa: E402

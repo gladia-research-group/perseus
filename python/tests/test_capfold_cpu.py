@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from perseus.examples.llama import tune  # noqa: E402
+from perseus.decoder import tune  # noqa: E402
 from perseus.impl.config import parse_softmax  # noqa: E402
 from perseus.impl.ops import NumpyOps  # noqa: E402
 from perseus.impl.poly import eval_chebyshev  # noqa: E402

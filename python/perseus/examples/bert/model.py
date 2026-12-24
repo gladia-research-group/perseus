@@ -9,11 +9,11 @@ prefill_block_blocked: Q / K / V at 1/2, the up-projection at 1/2 (times 1 / S u
 2 n / descale."""
 from __future__ import annotations
 
-import os
 import time
 
 import numpy as np
 
+from perseus.settings import switch, switch_on
 from perseus.impl import blocked as BL
 from perseus.impl.driver import ImplModel
 from perseus.impl.pcmm import PcmmLinear, band_shift, run as pcmm_run
@@ -23,7 +23,7 @@ from perseus.examples.gpt2 import weights as W
 from perseus.examples.gpt2.prefill import _bias_blocks, _gelu_blocks, qkv_encode, qkv_split
 
 # PF_LAST_QUERY=1 (blocked attention): the last block computes [CLS] alone past its K / V (the head reads nothing else)
-_LAST_QUERY = os.environ.get("PF_LAST_QUERY", "0") not in ("", "0")
+_LAST_QUERY = switch_on("PF_LAST_QUERY", at_import=True)
 
 
 def affine_blocked(rt, Xs, gamma, beta, ch: Chunks, B, site):
@@ -55,7 +55,7 @@ def bert_block(rt, Xs, w, cfgs, ch: Chunks, B, b: int, last=None):
             k, v, q = qkv_split(rt, _bias_blocks(rt, pcmm_run(rt, x, w["qkv"]), w["qkv"], ch, g, B), B)
             Kc.append(k); V.append(v); Q.append(q)
     with rt.step("attn"):
-        if os.environ.get("PF_ATTN", "") == "ccmm":     # CCMM attention on the d_head-64 SinC packing (ccmm_mha.py)
+        if switch("PF_ATTN", "") == "ccmm":     # CCMM attention on the d_head-64 SinC packing (ccmm_mha.py)
             if last is not None:
                 raise ValueError("PF_LAST_QUERY: blocked attention only")
             from perseus.impl import ccmm_mha
@@ -92,7 +92,7 @@ class BertPrefill(ImplModel):
 
     @property
     def blocks(self):
-        return BL.Blocks(self.rt.dims, int(os.environ.get("PF_NCH", "512")))
+        return BL.Blocks(self.rt.dims, int(switch("PF_NCH", "512")))
 
     def weights(self, b):
         """Block b's PCMM linears (blocked head-grouped order, unfolded LayerNorms) and the descaled LN affines."""

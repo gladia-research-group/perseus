@@ -8,16 +8,18 @@ import os
 
 import numpy as np
 
+from perseus.settings import switch
+
 NAME = "Efficient-Large-Model/Sana_Sprint_0.6B_1024px_diffusers"
 REVISION = "aa76e7f4f4928f378716b6716a2130fba3caf5b1"
 MAX_SEQ = 300                   # max_sequence_length: the text tokens the transformer attends
-RES = int(os.environ.get("SANA_RES", "768"))   # the image's side in pixels (the 1024 px checkpoint at 768: 24 x 24
+RES = int(switch("SANA_RES", "768", at_import=True))   # the image's side in pixels (the 1024 px checkpoint at 768: 24 x 24
                                 # latent tokens). SANA_RES=704: 22 x 22 = 484 tokens, 4 chunk pairs instead of 5 (a plan is
                                 # cut for one resolution: export it for capture, plan and run, like SANA_TIGHT_ROWS)
 GUIDANCE = 4.5                  # the pipeline's embedded guidance scale
 T_MAX = 1.57080                 # max_timesteps: the first step at t = pi / 2
 T_MID = 1.3                     # intermediate_timesteps: the second step's t
-STEPS = (T_MAX, T_MID)[:int(os.environ.get("SANA_STEPS", "2"))]   # the pipeline's default 2 steps; SANA_STEPS=1:
+STEPS = (T_MAX, T_MID)[:int(switch("SANA_STEPS", "2", at_import=True))]   # the pipeline's default 2 steps; SANA_STEPS=1:
                                 # (T_MAX,) (ghosts compositional prompts). A plan is cut for one: export it for capture,
                                 # plan and run, like SANA_RES
 
@@ -126,8 +128,8 @@ PCMM_CALIB = "configs/model/approximation/sana_sprint_t2i/pcmm_calib.json"
 def scratch(*parts) -> str:
     """A path under the scratch root (SANA_SCRATCH, default $HF_HOME/perseus/sana): the float dumps, statistics,
     fitted configs and outputs."""
-    root = os.environ.get("SANA_SCRATCH") or os.path.join(
-        os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface")), "perseus", "sana")
+    root = switch("SANA_SCRATCH") or os.path.join(
+        switch("HF_HOME", os.path.expanduser("~/.cache/huggingface")), "perseus", "sana")
     p = os.path.join(root, *parts)
     os.makedirs(os.path.dirname(p) if os.path.splitext(p)[1] else p, exist_ok=True)
     return p

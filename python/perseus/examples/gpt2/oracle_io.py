@@ -8,9 +8,11 @@ import json
 import os
 from dataclasses import dataclass, field
 
+from perseus.settings import switch
+
 
 def _env_or(k: str, d: str) -> str:
-    v = os.environ.get(k)
+    v = switch(k)
     return v if v else d
 
 

@@ -7,12 +7,14 @@ from pathlib import Path
 
 import numpy as np
 
+from perseus.settings import switch
+
 MODEL = "textattack/bert-base-uncased-SST-2"
 TEXT128 = Path(__file__).with_name("bert128_text.txt")
 
 
 def export_dir():
-    hf = os.environ.get("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
+    hf = switch("HF_HOME", os.path.expanduser("~/.cache/huggingface"))
     return Path(hf) / "perseus" / "models" / MODEL / "classic"
 
 
@@ -51,6 +53,18 @@ def text128():
     if n != 128:
         raise ValueError(f"{TEXT128} tokenizes to {n} tokens, not 128")
     return ids, n
+
+
+def drawn(count: int, seed: int, T: int):
+    """`count` texts of random SST-2 validation sentences, each filling all T tokens: [(ids, T)]."""
+    sents = [s for s, _lab in sentences(10 ** 9)]
+    rng = np.random.default_rng(seed)
+    out = []
+    while len(out) < count:
+        ids, n = encode(" ".join(sents[i] for i in rng.integers(len(sents), size=T)), T)
+        assert n == T
+        out.append((ids, n))
+    return out
 
 
 def _ln(x, g, b, eps=1e-12):

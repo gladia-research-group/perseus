@@ -26,6 +26,8 @@ import time
 
 import numpy as np
 
+from perseus.settings import switch
+
 VOCAB = 50257
 N = 1 << 15             # slots
 HID = 1024          # Dims.gpt2().hid (the padded width the head interleaves by)
@@ -85,8 +87,8 @@ class Head:
             return [tfhe.tfhe_lut_taylor(ops, x, "taylor", self.taylor_f, self.taylor_df, sl),
                     tfhe.tfhe_lut(ops, x, "taylor.plain", sl)]
         if self.mode == "cutmax":           # the CKKS baseline: the shipped decode's packed CutMax, StC-first refreshes
-            from perseus.examples.gpt2 import env
-            from perseus.examples.gpt2.head import cutmax_argmax_packed, pack_tiles
+            from perseus.runner import env
+            from perseus.impl.head import cutmax_argmax_packed, pack_tiles
             from perseus.impl import bootstrap as _pyb
             from perseus.impl.config import load_configs
             from perseus._paths import resolve
@@ -98,7 +100,7 @@ class Head:
         oh, mask = sel.topk_sample(ops, xs[:2], self.valid, self.g, k=self.k, L=self.L, W=self.W, probes=self.probes,
                                    R=self.R, fine=self.fine, minp=self.minp if self.mode == "minp" else None,
                                    topp=self.topp if self.mode == "topp" else None)
-        return oh + [mask] + (list(sel.DEBUG) if os.environ.get("PF_SELECT_DEBUG") else [])
+        return oh + [mask] + (list(sel.DEBUG) if switch("PF_SELECT_DEBUG") else [])
 
     def stages(self):
         return [("select", self.stage)]
@@ -173,7 +175,7 @@ class Sampler:
         return self.head.rotations()
 
     def __call__(self, rt, tiles, pos):
-        from perseus.examples.gpt2.head import pack_tiles
+        from perseus.impl.head import pack_tiles
         ops = rt.ops
         if len(tiles) == 1:              # t0 + i t1: Re and Im, tagged real (their refreshes take the real route)
             z, zc = tiles[0], ops.conjugate(tiles[0])
@@ -186,11 +188,11 @@ class Sampler:
 
 def sampler_env():
     """GPT2_SAMPLER=<head plan dir> (GPT2_SAMPLER_SEED): the generation's `Sampler`, or None (CutMax's argmax)."""
-    plan = os.environ.get("GPT2_SAMPLER")
+    plan = switch("GPT2_SAMPLER")
     if not plan:
         return None
     from perseus._paths import resolve
-    return Sampler(str(resolve(plan)), int(os.environ.get("GPT2_SAMPLER_SEED", "0")))
+    return Sampler(str(resolve(plan)), int(switch("GPT2_SAMPLER_SEED", "0")))
 
 
 def _tv(lg, a, b):
@@ -336,7 +338,7 @@ def fake(a, L):
 
 
 def _config(plan, preset):
-    """bert.planned.plan_config on `preset` (CutMax: the decode preset, whose sparse 1-slot refreshes it plans)."""
+    """runner.planned.plan_config on `preset` (CutMax: the decode preset, whose sparse 1-slot refreshes it plans)."""
     import json
     from pathlib import Path
     from perseus import config as pcfg
@@ -381,14 +383,14 @@ def _compile_dir(plan, work):
 
 def planned(a, L):
     from perseus import _pc
-    from perseus.examples.bert.planned import plan_config
+    from perseus.runner.planned import plan_config
     from perseus.examples.resnet.impl import ResnetPlanned
     from perseus.examples.resnet.run import _twin
     h = Head(a.mode, k=a.k, L=a.L, W=a.W, probes=a.probes, fine=a.fine, minp=a.minp, topp=a.topp)
     model = _twin(a, h)
     h.rt = model.rt
     keys = _pc.KeySource.generate([], conj=True, layout="packed")
-    work = a.work_dir or os.path.join(os.environ.get("PC_WORK_DIR", "/tmp"), f"tfhe_head_{os.getpid()}")
+    work = a.work_dir or os.path.join(switch("PC_WORK_DIR", "/tmp"), f"tfhe_head_{os.getpid()}")
     cfg = _config(a.plan, "n32_gpt2_decode") if a.mode == "cutmax" else plan_config(a.plan)
     cfg["exec.use_graphs"] = bool(a.graphs)          # the head repeats per token: graph replay pays after the first
     run = ResnetPlanned(model, _compile_dir(a.plan, work), cfg, keys, work_dir=work, pt_rows=28, pool=a.pool, stc_cache=a.stc_cache,
@@ -416,7 +418,7 @@ def planned(a, L):
         st = run.sess.tfhe_stats() if run.tfhe_chunk else {}
         print(f"[tfhe_head] wall {walls[-1]:.3f}s; switch calls {st.get('calls')} values {st.get('values')} (cumulative)",
               flush=True)
-    if os.environ.get("PF_HEAD_DUMP"):
+    if switch("PF_HEAD_DUMP"):
         np.save(os.environ["PF_HEAD_DUMP"], np.array([[np.real(v) for v in o] for o in outs]))
     _report(a, h, L, outs, walls)
     run.close()

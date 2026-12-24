@@ -12,10 +12,11 @@ import bisect
 import json
 import logging
 import math
-import os
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
+
+from perseus.settings import switch_on
 
 log = logging.getLogger(__name__)
 
@@ -478,7 +479,7 @@ def choose_site(
 
     # PLAN_PREFER_SPARSE=1: a sparse route that meets err_target wins over a more accurate dense candidate (the
     # error-only argmin never sees that the sparse route is cheaper and, for repetition-aware transforms, lands higher)
-    prefer_sparse = os.environ.get("PLAN_PREFER_SPARSE", "0") not in ("", "0")
+    prefer_sparse = switch_on("PLAN_PREFER_SPARSE")
     feasible_sparse: SiteChoice | None = None
 
     def consider(cand: SiteChoice, score: float | None = None) -> None:

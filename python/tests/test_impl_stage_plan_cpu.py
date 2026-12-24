@@ -51,7 +51,7 @@ def test_stage_starting_with_a_product_compiles(tmp_path):
     realizes y once (a shared deg-2 operand) and must seed x at its captured 32: seeded from y's level minus the
     product's cost (30) it pinned y at 32 and the compiled program, which starts x at 32, failed the level check
     ("v_1 expected 32 actual 34")."""
-    from perseus.examples.bert.planned import plan_config
+    from perseus.runner.planned import plan_config
     from perseus._paths import ASSETS, PKG
     g = tmp_path / "graph"
     (g / "block_0").mkdir(parents=True)

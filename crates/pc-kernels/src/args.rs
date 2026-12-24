@@ -6,7 +6,7 @@ use std::ffi::c_void;
 /// `cudaStream_t`
 pub type CudaStream = *mut c_void;
 
-pub const ABI: u32 = 30;
+pub const ABI: u32 = 32;
 // a layout change bumps both sides: the header's PC_KERNELS_ABI must equal ABI
 const _: () = assert!(ABI == crate::cuh_define(crate::ARGS_CUH, "PC_KERNELS_ABI"), "ABI != args.cuh PC_KERNELS_ABI");
 pub const LOG_N: u32 = 16;
@@ -818,6 +818,15 @@ pub struct SmallInt1Args {
 /// Terms per `coeff_sum` launch and limbs it covers (args.cuh PC_COEFF_MAXT / PC_COEFF_MAXL).
 pub const COEFF_MAXT: usize = 32;
 pub const COEFF_MAXL: usize = 64;
+/// Sums one `coeff_sum` launch takes over the same terms (args.cuh PC_COEFF_MAXM, ABI 31).
+pub const COEFF_MAXM: usize = 4;
+/// CoeffArgs::pad bits (ABI 32, args.cuh PC_COEFF_NTT / PC_COEFF_STORE): the rows are stored NTT rows (W [L][N]); the
+/// launch stores its expanded rows to `ct[q]` instead of summing.
+pub const COEFF_PAD_NTT: i32 = 32;
+pub const COEFF_PAD_STORE: i32 = 64;
+/// CoeffArgs::pad bit (args.cuh PC_COEFF_PACKED): the stored rows packed (`pack_row`'s format a limb, limb l at
+/// l * pack_row_words(N) words), u32 words, every prime of the limbs below 2^PACK_BITS.
+pub const COEFF_PAD_PACKED: i32 = 128;
 
 /// Streamed-weight inner sum from float32 coefficient rows (args.cuh CoeffArgs, ABI 9).
 #[repr(C)]
@@ -837,6 +846,10 @@ pub struct CoeffArgs {
     pub pad: i32,
     pub rows: [*const f32; COEFF_MAXT],
     pub ct: [*const c_void; COEFF_MAXT],
+    /// m >= 2: m sums over the same terms, sum k's rows at rows\[k n ..\], its output at outs\[k\] (ABI 31)
+    pub outs: [*mut c_void; COEFF_MAXM],
+    pub m: i32,
+    pub pad2: i32,
 }
 
 /// SPRU extraction (args.cuh SpruExtractArgs).
@@ -1185,7 +1198,7 @@ const _: () = {
     assert!(size_of::<MulAddArgs>() == 104);
     assert!(size_of::<MulAddNArgs>() == 328);
     assert!(size_of::<TfheArgs>() == 32 + 6 * 8 + 16 + 64);
-    assert!(size_of::<CoeffArgs>() == 80 + 16 * COEFF_MAXT);
+    assert!(size_of::<CoeffArgs>() == 88 + 16 * COEFF_MAXT + 8 * COEFF_MAXM);
     assert!(size_of::<MdEpiToArgs>() == 152);
     assert!(size_of::<RescaleCombineToArgs>() == 104);
 };

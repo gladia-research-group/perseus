@@ -13,6 +13,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from perseus.settings import switch, switch_on
+
 N, S_SWITCH = 1 << 16, 16
 N1 = N // S_SWITCH
 SIGMA = 3.2
@@ -281,7 +283,7 @@ def deferred_planes(workers):
 
 def weight_bits():
     """PF_PCMM_WBITS (default 16): integer weight width (8 bits per digit plane)."""
-    return int(os.environ.get("PF_PCMM_WBITS", "16"))
+    return int(switch("PF_PCMM_WBITS", "16"))
 
 
 @dataclass
@@ -343,23 +345,23 @@ _shifts = None
 def band_shift(name):
     global _shifts
     import json
-    if os.environ.get("PF_PCMM_SHIFT"):
+    if switch("PF_PCMM_SHIFT"):
         return int(os.environ["PF_PCMM_SHIFT"])
-    if os.environ.get("PF_PCMM_CALIB"):
+    if switch("PF_PCMM_CALIB"):
         return 0                                   # calibrating: the fake is exact whatever the shift
     if _shifts is None:
-        path = os.environ.get("PF_PCMM_CALIB_IN", "")
+        path = switch("PF_PCMM_CALIB_IN", "")
         _shifts = json.load(open(path)) if path else {}
     if name not in _shifts:
         raise KeyError(f"pcmm: no calibrated max |y| for {name} (PF_PCMM_CALIB_IN / PF_PCMM_SHIFT)")
-    band = float(os.environ.get("PF_PCMM_BAND", "0.25"))
-    ymax = _shifts[name] * float(os.environ.get("PF_PCMM_MARGIN", "1.5"))
+    band = float(switch("PF_PCMM_BAND", "0.25"))
+    ymax = _shifts[name] * float(switch("PF_PCMM_MARGIN", "1.5"))
     return max(0, math.ceil(math.log2(ymax / band)))
 
 
 def _record_calib(name, ys):
     import json
-    path = os.environ.get("PF_PCMM_CALIB", "")
+    path = switch("PF_PCMM_CALIB", "")
     if not path or not name:
         return
     m = max(float(np.abs(y).max()) for y in ys)
@@ -369,42 +371,42 @@ def _record_calib(name, ys):
 
 
 # PF_PCMM_PHASES=1 (diagnostic: syncs every phase): per-phase wall of the output finishes, printed at exit
-_PHASES = {} if os.environ.get("PF_PCMM_PHASES", "0") not in ("", "0") else None
-_INTERLEAVE = int(os.environ.get("PF_PCMM_INTERLEAVE", "0") or 0)
+_PHASES = {} if switch_on("PF_PCMM_PHASES", at_import=True) else None
+_INTERLEAVE = int(switch("PF_PCMM_INTERLEAVE", "0", at_import=True) or 0)
 # PF_MM_SYNC=1 (diagnostic): device syncs around the PCMM / CCMM stages so t_in / t_mm / t_out time them; off, stream
 # order carries the work (-4.9 s of 161 on the Llama 128-token prefill)
-MM_SYNC = any(os.environ.get(k, "0") not in ("", "0") for k in ("PF_MM_SYNC", "PF_MM_TSYNC"))   # PF_MM_TSYNC: dev's name
+MM_SYNC = any(switch_on(k, at_import=True) for k in ("PF_MM_SYNC", "PF_MM_TSYNC"))   # PF_MM_TSYNC: dev's name
 # PF_FINISH_GRAPH=1: each output refresh as one bts.finish_stc_first call (a CUDA graph per shape with
 # FIDESLIB_FINISH_GRAPH=1) instead of the per-stage calls
-FINISH_GRAPH = os.environ.get("PF_FINISH_GRAPH", "0") not in ("", "0")
+FINISH_GRAPH = switch_on("PF_FINISH_GRAPH", at_import=True)
 # PF_PCMM_RAISE="gate_up:1,qkv:3": the finishes of those linears raise d composite levels below the top (the route's raise
 # variant, their outputs land 2 d level units deeper, where the consumer has the slack); "gate_up:1:0-23" only on blocks 0..23
-_RAISE = [e.split(":") for e in os.environ.get("PF_PCMM_RAISE", "").split(",") if e]
+_RAISE = [e.split(":") for e in switch("PF_PCMM_RAISE", "", at_import=True).split(",") if e]
 # PF_PCMM_RAISE_HI: PF_PCMM_RAISE's syntax for the second half of a linear's outputs (gate_up: the up half, whose
 # refresh only feeds the GLU product, can land lower than the gate half that feeds the SiLU)
-_RAISE_HI = [e.split(":") for e in os.environ.get("PF_PCMM_RAISE_HI", "").split(",") if e]
+_RAISE_HI = [e.split(":") for e in switch("PF_PCMM_RAISE_HI", "", at_import=True).split(",") if e]
 # PF_PCMM_RAISE_OUT="qkv:2:5,qkv:1:4:1-1": output m of those linears raises d levels below the top ("linear:m:d", on
 # blocks lo..hi when named), ahead of PF_PCMM_RAISE_HI / PF_PCMM_RAISE: the finishes whose consumers have the slack
 # (the planner's deliberate-drop probe, PLAN_RAISE_DELIB)
-_RAISE_OUT = [e.split(":") for e in os.environ.get("PF_PCMM_RAISE_OUT", "").split(",") if e]
+_RAISE_OUT = [e.split(":") for e in switch("PF_PCMM_RAISE_OUT", "", at_import=True).split(",") if e]
 # PF_PCMM_RAISE_UP=d[:lo-hi] (pr9's spelling of the same lever): PF_PCMM_RAISE_HI=gate_up:d[:lo-hi]
-if os.environ.get("PF_PCMM_RAISE_UP"):
+if switch("PF_PCMM_RAISE_UP", at_import=True):
     _RAISE_HI.append(["gate_up"] + os.environ["PF_PCMM_RAISE_UP"].split(":"))
 # PF_PCMM_BATCH=K (2..4, default 4; 0 = one finish at a time): the output finishes in groups of K, each CtS stage batched
 # (bts.cts_stage_batch). It takes precedence over PF_PCMM_INTERLEAVE / PF_PCMM_LANES / PF_FINISH_GRAPH
 # (10-19 A/B with DISCARD_SCRATCH: Llama pf128 -2.3..-2.9 s, BERT -0.9, GPT-2 pf128 -0.3..-0.7, ViT -1.6..-2.5 s/image)
-_BATCH = int(os.environ.get("PF_PCMM_BATCH", "4") or 0)
+_BATCH = int(switch("PF_PCMM_BATCH", "4", at_import=True) or 0)
 if _BATCH > 4:
     raise ValueError(f"PF_PCMM_BATCH={_BATCH}: at most 4")
 # PF_PCMM_BATCH_DROPS=1 (default): with per-output drops (PF_PCMM_RAISE_HI), batch the outputs of each drop together
-_BATCH_DROPS = os.environ.get("PF_PCMM_BATCH_DROPS", "1") not in ("", "0")
+_BATCH_DROPS = switch_on("PF_PCMM_BATCH_DROPS", "1", at_import=True)
 # PF_PCMM_LANES=n: consecutive output finishes rotate over n key-switch workspaces (bts.ks_lane; 1 means 2, at most 4), so
 # independent refreshes do not serialize on one workspace and overlap on the GPU
-_DBG = os.environ.get("PF_PCMM_DBG", "0") not in ("", "0")   # diagnostic: first call's input / output fingerprints
+_DBG = switch_on("PF_PCMM_DBG", at_import=True)   # diagnostic: first call's input / output fingerprints
 # PF_FUSE_PROBE=dir (diagnostic): the first b0.out call's inputs decrypted before and after the StC-first input
 # transform (slot vectors of the coefficient-form ciphertexts) -> dir/pcmm_out_in.npz
-_PROBE = os.environ.get("PF_FUSE_PROBE", "")
-_LANES = min(max(int(os.environ.get("PF_PCMM_LANES", "0") or 0), 2), 4) if os.environ.get("PF_PCMM_LANES", "0") not in ("", "0") else 0
+_PROBE = switch("PF_FUSE_PROBE", "", at_import=True)
+_LANES = min(max(int(switch("PF_PCMM_LANES", "0", at_import=True) or 0), 2), 4) if switch_on("PF_PCMM_LANES", at_import=True) else 0
 
 
 def _raise_of(lin, table=None):
@@ -497,7 +499,7 @@ def session_specs(lins, t: int) -> list[tuple]:
     there: the planner's PLAN_PCMM_STAMPS (`plan.placer.planner.pcmm_prediv_caps`)."""
     specs = [(lin.name, int(lin.t or t), int(lin.n_in), int(lin.n_out), int(lin.Wd.shape[0]), float(lin.w_scale),
               int(lin.shift)) for lin in lins]
-    out = os.environ.get("PF_PCMM_STAMPS_OUT")
+    out = switch("PF_PCMM_STAMPS_OUT")
     if out:
         import json
         stamps = {s[0]: round(math.log2(s[5] * 2.0 ** s[6])) for s in specs}
@@ -536,8 +538,8 @@ class Pcmm:
         self._dbg_seen = set()
         self.keygen_s = self.t_in = self.t_mm = self.t_out = 0.0
         # StC-first entry / landing levels: measured on the GPU, n32 values on the fake (PF_PCMM_CAP / _LAND)
-        self.cap = int(os.environ.get("PF_PCMM_CAP", "0")) or None
-        self.land = int(os.environ.get("PF_PCMM_LAND", "0")) or None
+        self.cap = int(switch("PF_PCMM_CAP", "0")) or None
+        self.land = int(switch("PF_PCMM_LAND", "0")) or None
         if self.bts is None:
             self.cap = self.cap or _N32_CAP
             self.land = self.land or _N32_LAND
@@ -588,7 +590,7 @@ class Pcmm:
         names = [self.fhe.var_name(x) for x in xr]
         levels = [ops.level(x) for x in xr]
         want = None
-        if self.bts is not None and os.environ.get("PF_PCMM_VERIFY"):     # the exact products of the decrypted inputs
+        if self.bts is not None and switch("PF_PCMM_VERIFY"):     # the exact products of the decrypted inputs
             want = [_exact(self, [ops.decrypt_slots_complex(x) for x in xr], lin, m) for m in range(lin.n_out)]
         outs = self._device(xr, lin) if self.bts is not None else self._fake(xr, lin)
         if want is not None:
@@ -631,7 +633,7 @@ class Pcmm:
         return outs
 
     def _device(self, xr, lin):
-        cf = os.environ.get("PF_PCMM_CF", "")    # the PCMM refresh's own correction factor (its outputs are band-scaled)
+        cf = switch("PF_PCMM_CF", "")    # the PCMM refresh's own correction factor (its outputs are band-scaled)
         if not cf:
             return self._device_cf(xr, lin)
         self.bts.set_correction_factor(self.fhe, int(cf))
@@ -880,4 +882,4 @@ def rot_steps():
 
 
 def enabled():
-    return os.environ.get("PF_LINEAR", "") == "pcmm"
+    return switch("PF_LINEAR", "") == "pcmm"

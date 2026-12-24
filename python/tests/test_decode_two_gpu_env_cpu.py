@@ -10,7 +10,7 @@ from perseus.examples.defaults import apply_env
 SCHED2 = {"PC_SCHED2": "1", "PC_SCHED2_FIN": "async"}
 PART = {"PC_SCHED2_PART": "1", "PC_SCHED2_PART_ALL": "1"}
 DECODE2 = {"PC_REPLICA_SEARCH": "1", "PC_STREAM_HELD": "auto", "PC_KV_DEVICE": "1", "PC_PT_MIRROR_ASYNC": "1",
-           "PC_ALLOC_SPARE": "1"}
+           "PC_ALLOC_SPARE": "1", "PC_COEFF_GROUP": "0"}
 LLAMA_PF = {"PC_ROT_CANCEL": "1", "PC_SHRINK_SLOTS": "4096", "PC_SHRINK_MATCH": "attn_softmax"}
 # model -> (one GPU, one helper, two helpers)
 WANT = {

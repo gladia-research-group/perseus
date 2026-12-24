@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import importlib
 import logging
-import os
 import types
+
+from perseus.settings import switch
 
 log = logging.getLogger(__name__)
 
@@ -61,7 +62,7 @@ def client_extension(choice: str | None = None) -> types.ModuleType:
     one (ImportError with its recipe when it is not built); None reads
     ``PERSEUS_CLIENT_EXTENSION`` (same values) and otherwise falls back to ``default()``."""
     if choice is None:
-        choice = os.environ.get("PERSEUS_CLIENT_EXTENSION") or None
+        choice = switch("PERSEUS_CLIENT_EXTENSION") or None
     if choice is None:
         return default()
     if choice not in ("core", "client"):

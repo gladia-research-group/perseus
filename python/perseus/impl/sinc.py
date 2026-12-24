@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from perseus.settings import switch_on
+
 SLOTS = 1 << 15
 D = 128
 NCT = 16
@@ -159,7 +161,7 @@ def stage_a(rt, x, site="sinc.a"):
 
 # PF_SINC_A2=1: stage A as two 3-bit field swaps ([0, 3) <-> [6, 9), then [3, 6) <-> [9, 12)): 2 x 15 diagonals and
 # one more level instead of 127 diagonals
-A2 = __import__("os").environ.get("PF_SINC_A2", "0") not in ("", "0")
+A2 = switch_on("PF_SINC_A2", at_import=True)
 A2_BABY = 4
 A2_GIANT = range(-2, 2)
 
@@ -231,7 +233,7 @@ def _bi_mask(v):
 
 
 # PF_SINC_BI_HOIST=1: stage_b_inv with the rotations hoisted to the 16 sources and the 8 sums (24 instead of 128)
-BI_HOIST = __import__("os").environ.get("PF_SINC_BI_HOIST", "0") not in ("", "0")
+BI_HOIST = switch_on("PF_SINC_BI_HOIST", at_import=True)
 
 
 def stage_b_inv(rt, ys, vs, site="sinc.bi"):
@@ -423,7 +425,7 @@ def rot_steps() -> set[int]:
     st |= {(4 * o - OFFSET) % SLOTS for o in range(16)} | {OFFSET}
     if BI_HOIST:
         st |= {(OFFSET - 4 * o) % SLOTS for o in range(16)} | {4 * v for v in range(1, 16)}
-    if __import__("os").environ.get("PF_CCMM_MERGE", "0") not in ("", "0"):
+    if switch_on("PF_CCMM_MERGE"):
         st |= {(OFFSET - 4 * o + 16) % SLOTS for o in range(16)} | {(OFFSET - 4 * o) % SLOTS for o in range(16)}
         st |= {16, SLOTS - 16} | {4 * v for v in range(1, 16)}
     if A2:

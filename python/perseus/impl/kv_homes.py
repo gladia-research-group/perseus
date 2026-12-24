@@ -8,7 +8,8 @@ reference key) stays on device 0.
 """
 from __future__ import annotations
 
-import os
+
+from perseus.settings import switch
 
 # K buckets per run, the runs dealt round robin over the devices: the batching runs the head sums of 4 consecutive
 # products as one launch (8 buckets under SM_QKT_SHARE, whose pairs share a product), so a run of 8 keeps each launch
@@ -21,7 +22,7 @@ K_BUCKET = "kb."
 def devices() -> tuple[int, ...]:
     """PC_KV_HOMES=<d>,<d>,...: the devices the K buckets are dealt over (unset, `0` or `off`: none, every state on
     device 0)."""
-    v = os.environ.get("PC_KV_HOMES", "").strip()
+    v = switch("PC_KV_HOMES", "").strip()
     if v in ("", "0", "off"):
         return ()
     return tuple(int(x) for x in v.split(",") if x.strip())

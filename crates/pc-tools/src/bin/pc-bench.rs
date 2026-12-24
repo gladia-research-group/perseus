@@ -88,6 +88,8 @@ struct Args {
     chain: String,
     /// FIDESLIB_CTS_ALT_BUDGET for the dense route (0 = off)
     cts_alt: u32,
+    /// the dense route's level budget {CtS, StC} (default the setup's)
+    budget: Option<[u32; 2]>,
 }
 
 fn parse(a: &[String]) -> Res<Args> {
@@ -113,6 +115,7 @@ fn parse(a: &[String]) -> Res<Args> {
         // PC_BENCH_CHAIN: the default chain preset (bts-prec --all runs this harness without --chain)
         chain: std::env::var("PC_BENCH_CHAIN").unwrap_or_else(|_| "n32".into()),
         cts_alt: 0,
+        budget: None,
     };
     let mut i = 1;
     let list = |s: &str| -> Res<Vec<f64>> { s.split(',').map(|x| x.parse::<f64>().map_err(|e| e.into())).collect() };
@@ -124,6 +127,13 @@ fn parse(a: &[String]) -> Res<Args> {
             "--reps" => r.reps = v.parse()?,
             "--drop" => r.drop = v.parse()?,
             "--cts-alt" => r.cts_alt = v.parse()?,
+            "--budget" => {
+                let b = list(&v)?;
+                if b.len() != 2 {
+                    return Err(format!("--budget {v}: CtS,StC").into());
+                }
+                r.budget = Some([b[0] as u32, b[1] as u32]);
+            }
             "--cf" => {
                 r.cfs = if let Some((lo, hi)) = v.split_once("..") { (lo.parse()?..=hi.parse()?).collect() } else { list(&v)?.into_iter().map(|x| x as u32).collect() }
             }
@@ -228,6 +238,10 @@ fn run_t<W: pc_gpu::context::DevWord, M: pc_gpu::context::DevStrategy<W>>(a: Arg
     let mut setup = setup0;
     setup.raise_drops = vec![a.drop];
     setup.cts_alt_budget = a.cts_alt;
+    if let Some(b) = a.budget {
+        setup.level_budget = b;
+    }
+    println!("[pc-bench] level budget {:?}, CtS alt {}, raise drop {}", setup.level_budget, setup.cts_alt_budget, a.drop);
     setup.k_max = kmax;
     setup.lt_group = a.lt_group;
     if let Some(src) = a.ks_source {
@@ -326,12 +340,14 @@ fn run_t<W: pc_gpu::context::DevWord, M: pc_gpu::context::DevStrategy<W>>(a: Arg
     let sh = pc_gpu::bts::dense::shadow_of(&ctx.scale);
     let enc = Encoder::new(&chain);
     // input level (primes dropped): 44 = the planner's reactive ceiling (AUTO_BTS_LEVEL), 0 = fresh at the top
-    let top = chain.q.len() - 1 - a.level as usize;
+    // on a chain with single-prime levels (n32sph) a level is a point of its virtual grid: its top limb from the shape
+    let top = pc_shadow::meta::top_limb(pc_shadow::ChainShape::from_tables(&ctx.scale), a.level)? as usize;
+    println!("[pc-bench] input level {} = top limb {top}", a.level);
     let slots = n / 2;
     // fresh encryptions of k messages at the top level, deg 1
     let mut fresh_at = |x: &mut Ct<'_, W>, ex: &mut Executor<'_, W>, k: usize, vals: &[Vec<Complex>], top: usize| -> Res<()> {
         let sf = ctx.scale.sf(top as i32)?;
-        let mut meta = CtMeta::new((chain.q.len() - 1 - top) as u32, 1).with_nf(sf);
+        let mut meta = CtMeta::new(pc_shadow::meta::level_from_top_limb(pc_shadow::ChainShape::from_tables(&ctx.scale), top as u32)?, 1).with_nf(sf);
         meta.slots = slots as u32;
         x.buf.k = k;
         let msgs: Vec<Vec<Vec<u64>>> = vals.iter().map(|v| enc.encode_slots(v, slots, top, Payload::Complex, sf)).collect::<std::result::Result<_, _>>()?;
@@ -375,7 +391,7 @@ fn run_t<W: pc_gpu::context::DevWord, M: pc_gpu::context::DevStrategy<W>>(a: Arg
                 // one staged run with an event after every stage (per-stage device ms)
                 {
                     fresh_at(&mut x, &mut ex, k, &vals, top)?;
-                    let evs: Vec<Event> = (0..12).map(|_| Event::timing(&dev)).collect::<std::result::Result<_, _>>()?;
+                    let evs: Vec<Event> = (0..20).map(|_| Event::timing(&dev)).collect::<std::result::Result<_, _>>()?;
                     let mut names = Vec::new();
                     let st_api = route.staged().ok_or("staged")?;
                     let mut cx = BtsCx { ctx: &ctx, ex: &mut ex, sh: &sh, ks: &kplans, ops: &mut ops, work: &mut work };

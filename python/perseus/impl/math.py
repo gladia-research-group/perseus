@@ -52,6 +52,7 @@ import builtins
 import numpy as np
 from numpy.polynomial import chebyshev as _C
 
+from perseus.settings import switch
 from . import poly
 from .ops import NumpyOps
 
@@ -803,7 +804,7 @@ def _stage(d, lo, hi):
 
 def _cache_path():
     import os
-    d = os.environ.get("PERSEUS_CACHE_DIR") or os.path.join(os.path.expanduser("~"), ".cache", "perseus")
+    d = switch("PERSEUS_CACHE_DIR") or os.path.join(os.path.expanduser("~"), ".cache", "perseus")
     return os.path.join(d, "math_sign_ladders.json")
 
 

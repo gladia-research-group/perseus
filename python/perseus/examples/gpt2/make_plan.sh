@@ -108,13 +108,24 @@ print(*fed_back_entry(sys.argv[1]))' "$GRAPH_DIR/block_0/graph.json")
     # FEEDBACK_ENTRY_LEVEL/DEG override the capture-derived entry (a bootstrap landing that differs from the capture)
     plan_blocks "$TMP" "${OUT_NAME}_feedback" FIRST_ENTRY_LEVEL="${FEEDBACK_ENTRY_LEVEL:-$ENTRY_LEVEL}" FIRST_ENTRY_DEG="${FEEDBACK_ENTRY_DEG:-$ENTRY_DEG}"
     FB="bootstrap_placements/${OUT_NAME}_feedback/block_0_placement.json"
-    "$PYTHON" - "$B0" "$FB" <<'PY'
+    exits() { "$PYTHON" - "$B0" "$FB" <<'PY'
 import json, sys
 a, b = (json.load(open(p))["summary"] for p in sys.argv[1:])
 key = lambda s: (s["exit_var"], s["exit_level"], s.get("exit_deg") or 1)
 if key(a) != key(b):
     sys.exit(f"feedback entry moves block 0's exit {key(a)} -> {key(b)}: block 1's plan would not bind")
 PY
+    }
+    if ! exits; then
+        # alone, block 0 loses a refresh the cut placed for the blocks after it: again on block 0's own placements
+        echo "again on block 0's placements"
+        mkdir "$TMP/keep"; cp "$B0" "$TMP/keep/"
+        KEEP_RAISE=$("$PYTHON" -c 'import json, sys; print(",".join(f"{k}:{v}" for k, v in (json.load(open(sys.argv[1])).get("raise_drop") or {}).items()))' "$B0")
+        rm -rf "bootstrap_placements/${OUT_NAME}_feedback"
+        plan_blocks "$TMP" "${OUT_NAME}_feedback" FIRST_ENTRY_LEVEL="${FEEDBACK_ENTRY_LEVEL:-$ENTRY_LEVEL}" \
+            FIRST_ENTRY_DEG="${FEEDBACK_ENTRY_DEG:-$ENTRY_DEG}" PLAN_KEEP_PLACEMENTS="$TMP/keep" PLAN_RAISE_PRESET="$KEEP_RAISE"
+        exits
+    fi
     cp "$FB" "bootstrap_placements/$OUT_NAME/block_0_feedback_placement.json"
     rm -rf "$TMP" "bootstrap_placements/${OUT_NAME}_feedback"
     echo "feedback entry: level $ENTRY_LEVEL deg $ENTRY_DEG"

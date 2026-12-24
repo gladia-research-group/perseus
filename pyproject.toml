@@ -45,6 +45,7 @@ Issues = "https://github.com/gladia-research-group/perseus/issues"
 Paper = "https://arxiv.org/abs/2611.04488"
 
 [project.scripts]
+perseus = "perseus.__main__:main"
 perseus-export = "perseus.export:main"
 perseus-calibrate = "perseus.calibrate.cli:main"
 perseus-plan = "perseus.plan.placer.__main__:main"

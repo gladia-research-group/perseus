@@ -504,7 +504,7 @@ def make_fake(N=1024, hid=32, dim=24, H=4, H_real=3, E=128, E_real=96, limit=46,
         from .layout import ladder_radix_bits, ladder_radix_steps
         steps |= ladder_radix_steps(dims, ladder_radix_bits())
         if 0 < H_real and 2 * H_real <= H:
-            steps.add(H_real * (N // hid))           # Q off K's padding heads (examples/llama weights.q_pad_heads)
+            steps.add(H_real * (N // hid))           # Q off K's padding heads (decoder/weights.q_pad_heads)
             sh, t = H_real * (N // hid), N // hid    # SM_HEAD_PACK's push: the lane and half rotations of K and V
             steps |= {(-r - sh) % N for r in range(t)} | {(1 - r - sh) % N for r in range(t)}
         rot_steps = steps | {(-s) % N for s in steps} | {s - N for s in steps}

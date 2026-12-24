@@ -31,6 +31,7 @@ import hashlib
 
 import numpy as np
 
+from perseus.settings import switch, switch_on
 from perseus.impl import tfhe
 
 SPAN = 1.9          # |d s_0| <= SPAN: the sign LUT's (-2, 2) with room for the noise
@@ -51,7 +52,7 @@ def _mask(n, idx, v=1.0):
 def _clean(ops, s, n, heads):
     """3 s^2 - 2 s^3 on the heads (0 and 1 are fixed points; the error e -> 3 e^2). PF_SELECT_CLEAN=0: skipped."""
     import os
-    if os.environ.get("PF_SELECT_CLEAN", "1") in ("0", ""):
+    if switch("PF_SELECT_CLEAN", "1") in ("0", ""):
         return s
     s2 = ops.square(s)
     return ops.mult(s2, ops.add_pt(ops.mult_pt(s, _mask(n, heads, -2.0), kind="mask"), _mask(n, heads, 3.0), kind="mask"))
@@ -70,7 +71,7 @@ _COMP = {}
 def ckks_res():
     """The CKKS sign's resolution (PF_SELECT_SIGN=ckks:<res>), or None (the TFHE sign)."""
     import os
-    v = os.environ.get("PF_SELECT_SIGN", "")
+    v = switch("PF_SELECT_SIGN", "")
     return float(v.split(":", 1)[1]) if v.startswith("ckks") else None
 
 
@@ -80,7 +81,7 @@ def hybrid():
     early rounds are cheaper in CKKS, the small late ones in TFHE); <res2>: the smaller ones too, as CKKS at that
     resolution (the hybrid's all-CKKS control). None otherwise."""
     import os
-    v = os.environ.get("PF_SELECT_SIGN", "")
+    v = switch("PF_SELECT_SIGN", "")
     if not v.startswith("hybrid"):
         return None
     f = v.split(":")
@@ -134,7 +135,7 @@ def count_ckks():
     """PF_SELECT_COUNT=ckks: top-k's count comparisons as CKKS signs on an all-slot constant (1-slot refreshes)
     instead of a switch each (whose finish is a dense refresh)."""
     import os
-    return os.environ.get("PF_SELECT_COUNT", "") == "ckks"
+    return switch("PF_SELECT_COUNT", "") == "ckks"
 
 
 def msign(ops, d, n, heads, R, levels, tag, res=None, pow2=False):
@@ -255,7 +256,7 @@ def _bcast(ops, x, B, n):
 def native():
     """PF_SELECT_NATIVE=1: top-k's maximum, threshold search and mask as native TFHE programs."""
     import os
-    return os.environ.get("PF_SELECT_NATIVE", "0") not in ("", "0")
+    return switch_on("PF_SELECT_NATIVE")
 
 
 NAT_S = 128.0       # _prog_max: the logits' distance to block 0's maximum per native unit (|m - m_0| < NAT_S / 2)
@@ -277,20 +278,20 @@ def _tree(pr, src, rows, bufs, until=1):
 def nat_count():
     """PF_SELECT_NAT_COUNT: _prog_search's counts, `exact` (default: staircase-rounded group counts) or `plain`."""
     import os
-    return os.environ.get("PF_SELECT_NAT_COUNT", "exact") or "exact"
+    return switch("PF_SELECT_NAT_COUNT", "exact") or "exact"
 
 
 def nat_draw():
     """PF_SELECT_NAT_DRAW=1 (with PF_SELECT_NATIVE): the Gumbel-max over the members as one native program."""
     import os
-    return os.environ.get("PF_SELECT_NAT_DRAW", "0") not in ("", "0")
+    return switch_on("PF_SELECT_NAT_DRAW")
 
 
 def nat_tau():
     """PF_SELECT_NAT_TAU: the native draw scales y by this, cancelling its comparison noise's temperature
     (softmax(y / sqrt(1 + 6 sigma^2 / pi^2)))."""
     import os
-    return float(os.environ.get("PF_SELECT_NAT_TAU", "1.08") or 1.08)
+    return float(switch("PF_SELECT_NAT_TAU", "1.08") or 1.08)
 
 
 NAT_GROUP = 32      # exact counts: rows per group (its count read by a staircase at 1.9 / NAT_GROUP per count)
@@ -374,7 +375,7 @@ def nat_arity():
     """PF_SELECT_NAT_ARITY: the native threshold search's split per step (2: binary; 3, 5 (default), 9:
     `_prog_search_kary`); PF_SELECT_NAT_STEPS: its steps (default: the binary search's resolution)."""
     import os
-    return int(os.environ.get("PF_SELECT_NAT_ARITY", "5") or 5), int(os.environ.get("PF_SELECT_NAT_STEPS", "0") or 0)
+    return int(switch("PF_SELECT_NAT_ARITY", "5") or 5), int(switch("PF_SELECT_NAT_STEPS", "0") or 0)
 
 
 def _prog_search_kary(L, k, W, probes, slots, offset=0.0):
@@ -430,7 +431,7 @@ def _prog_search_kary(L, k, W, probes, slots, offset=0.0):
         g = gs
     # the mask at the steps' effective threshold (lo - dg / 2) less PF_SELECT_NAT_MARGIN logits
     import os
-    offset -= float(os.environ.get("PF_SELECT_NAT_MARGIN", "") or (0.1 if arity == 3 else 0.2))
+    offset -= float(switch("PF_SELECT_NAT_MARGIN", "") or (0.1 if arity == 3 else 0.2))
     pr.lin(P, Y, LO, [(r, 0) for r in range(L)], ca=1, cb=-1, c=1.0 + 0.95 + dg / 2 - offset * 1.9 / D)
     pr.store(P, L, "out", slots)
     return tfhe.register_prog(pr)
@@ -502,7 +503,7 @@ def nuc_offs():
     """PF_SELECT_TOPP_K (1, 2, 4: default): top-p's thresholds per step from one many-LUT bootstrap; a head's bits at
     the slot offsets (0, 1, 2, 4)[:k]."""
     import os
-    return (0, 1, 2, 4)[:int(os.environ.get("PF_SELECT_TOPP_K", "4") or 4)]
+    return (0, 1, 2, 4)[:int(switch("PF_SELECT_TOPP_K", "4") or 4)]
 
 
 def _exp_ckks(ops, x, lo, hi, sq=5, deg=10):
@@ -589,7 +590,7 @@ def _topp_mask(ops, y, n, heads, *, p, W):
     # the mask at the steps' effective threshold (lo - dg / 2) less PF_SELECT_TOPP_MARGIN logits: a bit read past its
     # bucket could lift lo past the top one (an empty nucleus)
     import os
-    margin = float(os.environ.get("PF_SELECT_TOPP_MARGIN", "") or 0.35 * kt)
+    margin = float(switch("PF_SELECT_TOPP_MARGIN", "") or 0.35 * kt)
     lob = _bcast(ops, lo, B, n)
     dt = ops.add_pt(ops.sub(y, lob), _mask(n, heads, dg / 2 / sc + margin), kind="mask")
     return msign(ops, dt, n, heads, W + 1.0, 1, "tk.mask")

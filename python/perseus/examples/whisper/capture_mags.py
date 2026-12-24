@@ -41,7 +41,7 @@ def main(argv=None):
     if not a.configs:
         from .run_encoder import DEFAULT_CONFIGS
         a.configs = DEFAULT_CONFIGS
-    from perseus.examples.gpt2 import env
+    from perseus.runner import env
     from .run_encoder import runtime_env
     over = {**runtime_env(a.plan), "GPT2_PACKING": "cachemir", **dict(kv.split("=", 1) for kv in a.set)}
     for k, v in {"CHAIN": "n32", **env.ENV, **over}.items():
@@ -85,7 +85,7 @@ def encoder_tapes(graph_dir, configs, clip):
 
 def decoder_mags(a):
     from perseus._paths import resolve
-    from perseus.examples.gpt2 import env
+    from perseus.runner import env
     from .run_asr import DEC_CONFIGS, decoder_env, teacher_rows, utterance
     from .run_encoder import dims
     over = decoder_env(a.plan, a.set)

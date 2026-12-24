@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from perseus.settings import switch, switch_on
 from . import tfhe
 
 
@@ -103,15 +104,14 @@ def encode_digits(x, nd):
     return ((2.0 * d - 3.0) / 4.0).reshape(-1)
 
 
-import os as _os
-MULTI = _os.environ.get("PC_TFHE_MULTI", "1") not in ("0", "")
-FAN4 = _os.environ.get("PC_TFHE_FAN4", "1") not in ("0", "")
-DIV_GFORM = _os.environ.get("PC_TFHE_DIV_GFORM", "1") not in ("0", "")
-SPLIT = _os.environ.get("PC_TFHE_SPLIT", "auto")    # mul's products past one wave in the next round: auto / 1 / 0
+MULTI = switch_on("PC_TFHE_MULTI", "1", at_import=True)
+FAN4 = switch_on("PC_TFHE_FAN4", "1", at_import=True)
+DIV_GFORM = switch_on("PC_TFHE_DIV_GFORM", "1", at_import=True)
+SPLIT = switch("PC_TFHE_SPLIT", "auto", at_import=True)    # mul's products past one wave in the next round: auto / 1 / 0
 BATCH_WAVE = 188               # LWEs of one batch-path wave (one per block, one block per SM of the RTX PRO 6000)
 
 
-FAN4ALL = _os.environ.get("PC_TFHE_FAN4ALL", "1") not in ("0", "")
+FAN4ALL = switch_on("PC_TFHE_FAN4ALL", "1", at_import=True)
 
 
 def _prefix_fans(nd, first4=True, later4=True):
@@ -153,7 +153,7 @@ def _fan4_helps(n):
     return rounds(n, 4) < rounds(n, 3)
 
 
-TREE_DP = _os.environ.get("PC_TFHE_TREE_DP", "1") not in ("0", "")
+TREE_DP = switch_on("PC_TFHE_TREE_DP", "1", at_import=True)
 
 
 def _partitions(ms):

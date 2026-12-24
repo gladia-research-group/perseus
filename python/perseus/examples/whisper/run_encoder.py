@@ -18,6 +18,7 @@ import time
 
 import numpy as np
 
+from perseus.settings import switch
 from . import weights as _W
 DEFAULT_CONFIGS = f"configs/model/approximation/whisper_base_en_{_W.T}/configs.json"     # per window (T positions)
 # ViT's plan runtime (the encoder plans share its planner path), less what is ViT's own
@@ -55,7 +56,7 @@ def clips(path, n=None, spread=False, max_s=None, log=print):
 
 def runtime_env(plan):
     """The plan's runtime switches; with no plan, the template's (TEMPLATE_PLAN less TEMPLATE_DROP, plus TEMPLATE_SET)."""
-    from perseus.examples.gpt2 import env
+    from perseus.runner import env
     if plan:
         return env.plan_runtime(plan, "n32")
     rt = {k: v for k, v in env.plan_runtime(TEMPLATE_PLAN, "n32").items() if k not in TEMPLATE_DROP}
@@ -65,10 +66,10 @@ def runtime_env(plan):
 def setup(a):
     """The env, the fake session (capture, or the planned run's CPU twin) and the encoder model: (model, inf, sess)."""
     from perseus._paths import resolve
-    from perseus.examples.gpt2 import env
+    from perseus.runner import env
     if a.plan:
         a.plan = resolve(a.plan)
-    fast = {k: os.environ.get(k, v) for k, v in (("FIDESLIB_ENCODE_NOSYNC", "1"), ("FIDESLIB_CCMM_ASYNC", "1"),
+    fast = {k: switch(k, v) for k, v in (("FIDESLIB_ENCODE_NOSYNC", "1"), ("FIDESLIB_CCMM_ASYNC", "1"),
                                                  ("FIDESLIB_PCMM_NOSYNC", "1"), ("FIDESLIB_ENCODE_PINNED_RING", "256"),
                                                  ("FIDESLIB_STC_POW2_KEY", "1"))}
     over = {**fast, **runtime_env(a.plan), "GPT2_PACKING": "cachemir", **dict(kv.split("=", 1) for kv in a.set)}
@@ -82,15 +83,15 @@ def setup(a):
             for line in open(cmd).read().splitlines():
                 if line.startswith("configs="):
                     a.configs = line[len("configs="):].split()[0]
-    pcmm = os.environ.get("PF_LINEAR", "") == "pcmm"
-    if pcmm and a.plan and not os.environ.get("PF_PCMM_CALIB_IN"):
+    pcmm = switch("PF_LINEAR", "") == "pcmm"
+    if pcmm and a.plan and not switch("PF_PCMM_CALIB_IN"):
         cal = os.path.join(a.plan, "pcmm_calib.json")
         if os.path.exists(cal):
             os.environ["PF_PCMM_CALIB_IN"] = cal
     if pcmm:
         over = {"FIDESLIB_BTS_STC_FIRST": "2", "FIDESLIB_BTS_STC_FIRST_ROUTES": "dense",
-                "FIDESLIB_BTS_STC_FIRST_STAGED_ONLY": os.environ.get("PF_PCMM_STAGED_ONLY", "1"), **over}
-    cvd = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+                "FIDESLIB_BTS_STC_FIRST_STAGED_ONLY": switch("PF_PCMM_STAGED_ONLY", "1"), **over}
+    cvd = switch("CUDA_VISIBLE_DEVICES", "")
     env.export_env(a.device, chain="n32", CKKS_COMPLEX="1", **over)
     os.environ["CUDA_VISIBLE_DEVICES"] = "" if a.fake else cvd
     if a.capture:
@@ -104,7 +105,7 @@ def setup(a):
     from .encoder import WhisperEncoder
     d0 = dims()
     rot = prefill_rot_steps(d0) | diag_rot_steps(d0) | (pcmm_rot_steps() if pcmm else set()) \
-        | blocked_rot_steps(Blocks(d0, int(os.environ.get("PF_NCH", "512"))), ladder_radix_bits()) \
+        | blocked_rot_steps(Blocks(d0, int(switch("PF_NCH", "512"))), ladder_radix_bits()) \
         | fakecap.GPT2_BAND | (ladder_radix_steps(d0, ladder_radix_bits()) if ladder_radix_bits() >= 2 else set())
     fakecap.session_env(env.ENV, {"CKKS_COMPLEX": "1", **over})
     _, inf = fakecap.make_session(d0, rot)
@@ -219,7 +220,9 @@ def export_caches(plan, files, level=None, device=None, sets=(), log=print, work
     limb), "noise_level", "noise_factor"}), each first dropped to `level` (device level) when given; the session
     closed after (`graphs`: each stage replayed as CUDA graphs, as run_encoder --graphs). The decoder imports them into
     its own session on the same chain (run_asr). Run it in a process of its own: the encoder's env (its module-level
-    switches) must not reach the decoder's."""
+    switches) must not reach the decoder's. Returns ({file: limbs}, {file: seconds}): the forward drained (the client's
+    input encryption apart, as run_planned's s/clip), the export (device to host) and the narrowing to uint32 (the
+    pipe's, apart)."""
     import argparse
     from perseus import _pc
     from . import weights as W
@@ -227,50 +230,57 @@ def export_caches(plan, files, level=None, device=None, sets=(), log=print, work
                            structure_only=False, layers=None, profile=False)
     model, _inf, _sess = setup(a)
     # after setup: the prefill modules read the plan's runtime switches (PF_*) when they are imported
-    from perseus.examples.bert.planned import plan_config
+    from perseus.runner.planned import plan_config
     from perseus.examples.vit.planned import VitPlannedPrefill
     rows = [W.mel_rows(W.log_mel(W.load_audio(f), model.store.path)) for f in files]
     keys = _pc.KeySource.generate([], conj=True, layout="packed", secret=secret)    # the client's (run_asr.client_secret)
-    work = work_dir or os.path.join(os.environ.get("PC_WORK_DIR", "/tmp"), f"whisper_enc_{os.getpid()}")
+    work = work_dir or os.path.join(switch("PC_WORK_DIR", "/tmp"), f"whisper_enc_{os.getpid()}")
     run = VitPlannedPrefill(model, a.plan, plan_config(a.plan, graphs), keys, work_dir=work, pt_rows=28, stc_cache=16,
                             log=log)
     run.prepare(rows[0])
     save_xkv_metas(run, a.plan, log)
     run.setup(rows[0])
-    out = {}
+    out, times = {}, {}
     for f, r in zip(files, rows):
+        vals = run.input_values(r)
         t0 = time.time()
-        regs = run.run(vals=run.input_values(r))
+        regs = run.run(vals=vals)
         run.fhe.device_sync()
-        wall = time.time() - t0
-        res = []
-        for g in regs:                  # one at a time: run.ct draws on the session's small ciphertext pool
+        t1 = time.time()
+        res, buf, narrow = [], None, 0.0
+        for i, g in enumerate(regs):    # one at a time: run.ct draws on the session's small ciphertext pool
             ct = run.ct(g)
             if level is not None:
                 run.fhe.drop_to_level(ct, int(level))
             x = dict(run.fhe.export_limbs(ct))
             del ct
-            res.append({"c0": np.asarray(x["c0"], dtype=np.uint32), "c1": np.asarray(x["c1"], dtype=np.uint32),
-                        "level": int(x["level"]), "noise_level": int(x["noise_level"]),
-                        "noise_factor": float(x["noise_factor"])})
+            t2 = time.time()
+            if buf is None:             # the clip's limbs in one block (per-state arrays fragment the exports' heap)
+                buf = np.empty((len(regs), 2, *x["c0"].shape), dtype=np.uint32)
+            buf[i, 0], buf[i, 1] = x["c0"], x["c1"]
+            res.append({"c0": buf[i, 0], "c1": buf[i, 1], "level": int(x["level"]),
+                        "noise_level": int(x["noise_level"]), "noise_factor": float(x["noise_factor"])})
+            narrow += time.time() - t2
         out[f] = res
-        log(f"[whisper] {os.path.basename(f)}: encoder {wall:.1f}s, {len(res)} cache states exported")
+        times[f] = {"encoder_s": t1 - t0, "export_s": time.time() - t1 - narrow, "narrow_s": narrow}
+        log(f"[whisper] {os.path.basename(f)}: encoder {t1 - t0:.2f}s, {len(res)} cache states exported in "
+            f"{times[f]['export_s']:.2f}s (narrowing {narrow:.2f}s apart)")
     run.close()
-    return out
+    return out, times
 
 
 def run_planned(a, model):
     """PLANNED on the device: record + compile + session once, then one timed forward per clip (block 0's inputs
     encrypted, every block issued, the device drained); s/clip = the median of the clip walls."""
     from perseus import _pc
-    from perseus.examples.bert.planned import plan_config
+    from perseus.runner.planned import plan_config
     from perseus.examples.vit.planned import VitPlannedPrefill
     from . import weights as W
     store = model.store
     files = clips(a.audio, a.n, max_s=W.MAX_CLIP_S)
     rows = [W.mel_rows(W.log_mel(W.load_audio(f), store.path)) for f in files]
     keys = _pc.KeySource.generate([], conj=True, layout=a.key_layout)
-    work = a.work_dir or os.path.join(os.environ.get("PC_WORK_DIR", "/tmp"), f"whisper_enc_{os.getpid()}")
+    work = a.work_dir or os.path.join(switch("PC_WORK_DIR", "/tmp"), f"whisper_enc_{os.getpid()}")
     run = VitPlannedPrefill(model, a.plan, plan_config(a.plan, a.graphs), keys, work_dir=work, pt_rows=a.pt_rows,
                             stc_cache=a.stc_cache, log=lambda m: print(m, flush=True))
     t_set = time.time()
@@ -331,7 +341,7 @@ def main(argv=None):
         print("the device path runs planned (--plan); capture with --fake", file=sys.stderr)
         return 2
     if not (a.fake or a.compile_only or a.force):
-        from perseus.examples.gpt2.run_decode import gpu_busy
+        from perseus.runner.env import gpu_busy
         busy = gpu_busy(a.device)
         if busy:
             print(f"GPU {a.device} has other processes: {busy}; refusing (use --force)", file=sys.stderr)

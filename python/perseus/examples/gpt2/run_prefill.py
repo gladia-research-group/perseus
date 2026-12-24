@@ -16,13 +16,14 @@ import time
 
 import numpy as np
 
-from .run_decode import gpu_busy
+from perseus.settings import switch
+from perseus.runner.env import gpu_busy
 
 
 def _step_profile_map(work, labels):
     """PC_STEP_PROFILE_MAP=<json> (with PC_STEP_PROFILE=1): write the recorded blocks' {label: {var: step}} there; the
     replay's profile then books time by graph step (diagnostic)."""
-    out = os.environ.get("PC_STEP_PROFILE_MAP", "")
+    out = switch("PC_STEP_PROFILE_MAP", "")
     if not out:
         return
     import json
@@ -45,7 +46,7 @@ def _planned(a, model, store, rows, gt, ref, results=None):
     cfg = pcfg.plan_runtime(a.plan, "n32", base=pcfg.preset("n32_gpt2_prefill"))
     cfg["exec.use_graphs"] = bool(a.graphs)
     keys = _pc.KeySource.generate([], conj=True, layout=a.key_layout)
-    work = a.work_dir or os.path.join(os.environ.get("PC_WORK_DIR", "/tmp"), f"m8_prefill_{os.getpid()}")
+    work = a.work_dir or os.path.join(switch("PC_WORK_DIR", "/tmp"), f"m8_prefill_{os.getpid()}")
     run = PlannedPrefill(model, resolve(a.plan), cfg, keys, work_dir=work, pt_rows=a.pt_rows, stc_cache=a.stc_cache,
                          check_meta=a.check_meta, log=lambda m: print(m, flush=True), schedule=a.schedule)
     t_set = time.time()
@@ -70,7 +71,7 @@ def _planned(a, model, store, rows, gt, ref, results=None):
     # GPT2_PF_WARMUP (the old driver's semantics, default 1; 0 = time the cold first pass, "same" = warm on the
     # timed prompt): one untimed forward of another prompt of the same length first (the same tokens with positions
     # 1.. reversed, the position embeddings kept in place), then the `--repeat` timed forwards
-    warm = os.environ.get("GPT2_PF_WARMUP", "1")
+    warm = switch("GPT2_PF_WARMUP", "1")
     if warm not in ("", "0"):
         from . import weights
         wpe = np.asarray(store.tensor(weights.WPE)[:a.tokens])
@@ -96,7 +97,7 @@ def _planned(a, model, store, rows, gt, ref, results=None):
         print(f"[prefill] forward {k}: wall {walls[-1]:.2f}s ({walls[-1] / a.tokens:.3f} s/tok), host issue {host:.2f}s, "
               f"served {''.join(i['served'][0] for i in info)}, free {frees[-1]} GB", flush=True)
     wall = sorted(walls)[len(walls) // 2]
-    if os.environ.get("PF_GRAPH_VERIFY") and a.graphs:
+    if switch("PF_GRAPH_VERIFY") and a.graphs:
         run.verify_graphs()     # graph replay vs eager on one encryption, every stage's output compared
     if ref is not None:
         for b in range(model.n_layers):
@@ -135,8 +136,8 @@ def main(argv=None, results=None):
     ap.add_argument("--capture", default=None)
     ap.add_argument("--structure-only", action="store_true")
     ap.add_argument("--plan", default=None)
-    ap.add_argument("--weights", default=os.environ.get("WEIGHTS_PATH"))
-    ap.add_argument("--configs", default=os.environ.get("CONFIGS_PATH"))
+    ap.add_argument("--weights", default=switch("WEIGHTS_PATH"))
+    ap.add_argument("--configs", default=switch("CONFIGS_PATH"))
     ap.add_argument("--cpp-bootstrap", action="store_true")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     ap.add_argument("--force", action="store_true")
@@ -177,27 +178,27 @@ def main(argv=None, results=None):
     if busy and not a.force:
         print(f"GPU {a.device} has other processes: {busy}; refusing (use --force)", file=sys.stderr)
         return 2
-    from . import env
+    from perseus.runner import env
     # the fastest measured config is the default: sync-free encodes / PCMM / CCMM + StC-first power-of-two cache keys
     # (2026-10-18, prefill-128 45.9 -> 40.5 s, same top-1 / KL; it replaces the host wait on device-encoded plaintexts
     # that FIDESlib f12c06e had restored for this path). The shell or --set overrides each (FIDESLIB_ENCODE_NOSYNC=0:
     # the wait).
     fast = {"FIDESLIB_ENCODE_NOSYNC": "1", "FIDESLIB_CCMM_ASYNC": "1", "FIDESLIB_PCMM_NOSYNC": "1",
             "FIDESLIB_ENCODE_PINNED_RING": "256", "FIDESLIB_STC_POW2_KEY": "1"}
-    over = {**{k: os.environ.get(k, v) for k, v in fast.items()}, **env.plan_runtime(a.plan, "n32"),
+    over = {**{k: switch(k, v) for k, v in fast.items()}, **env.plan_runtime(a.plan, "n32"),
             "GPT2_PACKING": "cachemir", **dict(kv.split("=", 1) for kv in a.set)}
     for k, v in over.items():          # a plan's PF_* switches (the arm it was made for); the shell's win
         if k.startswith("PF_"):
             os.environ.setdefault(k, str(v))
-    pcmm = os.environ.get("PF_LINEAR", "") == "pcmm"
-    if pcmm and a.plan and not os.environ.get("PF_PCMM_CALIB_IN"):   # a PCMM plan carries its calibration
+    pcmm = switch("PF_LINEAR", "") == "pcmm"
+    if pcmm and a.plan and not switch("PF_PCMM_CALIB_IN"):   # a PCMM plan carries its calibration
         from perseus._paths import resolve
         cal = os.path.join(resolve(a.plan), "pcmm_calib.json")
         if os.path.exists(cal):
             os.environ["PF_PCMM_CALIB_IN"] = cal
     if pcmm:   # StC-first on the dense route, for the PCMM only
         over = {"FIDESLIB_BTS_STC_FIRST": "2", "FIDESLIB_BTS_STC_FIRST_ROUTES": "dense",
-                "FIDESLIB_BTS_STC_FIRST_STAGED_ONLY": os.environ.get("PF_PCMM_STAGED_ONLY", "1"), **over}
+                "FIDESLIB_BTS_STC_FIRST_STAGED_ONLY": switch("PF_PCMM_STAGED_ONLY", "1"), **over}
     env.export_env(a.device, chain="n32", CKKS_COMPLEX="1", **over)
     if a.fake:
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
@@ -209,10 +210,10 @@ def main(argv=None, results=None):
     from perseus.impl.layout import Dims
     from perseus.impl.pcmm import rot_steps as pcmm_rot_steps
     blocked_steps = set()
-    if os.environ.get("PF_LAYOUT", "") == "blocked":
+    if switch("PF_LAYOUT", "") == "blocked":
         from perseus.impl.blocked import Blocks, blocked_rot_steps
         from perseus.impl.layout import ladder_radix_bits
-        blocked_steps = blocked_rot_steps(Blocks(Dims.gpt2(), int(os.environ.get("PF_NCH", "512"))), ladder_radix_bits())
+        blocked_steps = blocked_rot_steps(Blocks(Dims.gpt2(), int(switch("PF_NCH", "512"))), ladder_radix_bits())
     from perseus.impl.prefill import diag_rot_steps, prefill_rot_steps
     from . import weights
     from .prefill import Gpt2Prefill, exact_blocks, plain_logits, report
@@ -278,7 +279,7 @@ def main(argv=None, results=None):
             line += f" maxerr={err.max():.3g} (pos {int(err.argmax())}) |x|={np.abs(ref[b]).max():.3g}"
         print(line, flush=True)
 
-    if a.taps and os.environ.get("PF_LAYOUT", "") != "blocked":
+    if a.taps and switch("PF_LAYOUT", "") != "blocked":
         from .prefill import block0_taps, tap_rows
         from perseus.impl.prefill import Chunks
         want = block0_taps(store, rows, d)
@@ -304,7 +305,7 @@ def main(argv=None, results=None):
     wall = time.time() - t0
     out = {"wall": wall, "bts": int(inf.fhe.total_bootstraps)}
     if a.tail:
-        from .head import decode_logits, decode_z
+        from perseus.impl.head import decode_logits, decode_z
         lg = decode_logits(model.rt, model.tail_tiles, model.vocab, model.W_tile)
         rows_, s = report(lg[None, :], gt[-1:])
         out.update(s)

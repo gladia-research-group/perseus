@@ -9,10 +9,10 @@ write it carry 1 / r on their columns."""
 from __future__ import annotations
 
 import dataclasses
-import os
 
 import numpy as np
 
+from perseus.settings import switch_on
 from perseus.impl.prefill import join, split
 
 from . import kernels as KN
@@ -91,7 +91,7 @@ class BlockWeights:
 # [o1, o2]: out1's finishes per block (15; 12 folded) go, exact. With SANA_PREDIV_FOLD's "outm" both attention outputs
 # take the merged linear's pre-division (attn1 on its reciprocals, attn2 on its unpack mask). Names: {pre}b<k>.qx (W1
 # carries the step's gate) and {pre}b<k>.outm; their bands: qx's, and out1's + out2's
-ATTN_MERGE = os.environ.get("SANA_ATTN_MERGE", "0") not in ("", "0")
+ATTN_MERGE = switch_on("SANA_ATTN_MERGE", at_import=True)
 
 
 def ff_perm():

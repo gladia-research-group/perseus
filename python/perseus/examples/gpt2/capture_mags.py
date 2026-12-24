@@ -15,6 +15,8 @@ import os
 import sys
 import time
 
+from perseus.settings import switch
+
 
 def fake_model(store_path, configs_path, packing):
     """The GPT-2 port on the numpy fake at full size: (model, fhe, inf)."""
@@ -54,8 +56,8 @@ def main(argv=None):
     ap.add_argument("graph_dir")
     ap.add_argument("--packing", choices=("cachemir", "cachemir_complex"), default="cachemir_complex")
     ap.add_argument("--argmax", action="store_true", help="also tape CutMax (block 13), as run_decode --argmax")
-    ap.add_argument("--weights", default=os.environ.get("WEIGHTS_PATH"))
-    ap.add_argument("--configs", default=os.environ.get("CONFIGS_PATH"))
+    ap.add_argument("--weights", default=switch("WEIGHTS_PATH"))
+    ap.add_argument("--configs", default=switch("CONFIGS_PATH"))
     ap.add_argument("--plan", default=None, help="the plan dir whose runtime the device capture ran under, if any")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
     ap.add_argument("--pos", type=int, default=0, help="the captured position (FHE_GRAPH_CAPTURE_TOKEN)")
@@ -68,7 +70,7 @@ def main(argv=None):
                     help="a step whose op list differs at this position keeps the capture's statistics (position 1's "
                          "K / V push)")
     a = ap.parse_args(argv)
-    from . import env
+    from perseus.runner import env
     over = {**env.plan_runtime(a.plan, "n32"), "GPT2_PACKING": a.packing,
             **dict(kv.split("=", 1) for kv in a.set)}
     for k, v in {"CHAIN": "n32", **env.ENV, **over}.items():

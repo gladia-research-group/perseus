@@ -2,7 +2,7 @@
 model input, the carry and the caption rows of the prompt's tokens, exact) or with --text the whole pipeline
 (impl_text.SanaTextImpl: the prompt's Gemma-2 embedding rows -> Gemma-2 -> caption -> SANA). On the CPU twin
 (perseus.impl.fakecap: CKKS levels, reactive refreshes, the PCMM linears' exact products; --capture writes the
-planner's graphs) or planned on the device (planned.SanaPlannedPrefill, examples/llama/planned.py's pipeline; the
+planner's graphs) or planned on the device (planned.SanaPlannedPrefill, decoder/planned.py's pipeline; the
 plan carries its configs and PCMM calibration). Every stage is gated against the float64 dumps (ref_float.py); the
 client decrypts the latent and (--image) decodes the image with DC-AE.
 
@@ -38,10 +38,10 @@ def rot_steps(text=False):
     if FD.FOLD:
         s |= FD.rotations()                                           # the hidden fold's sub-blocks
     if text:
-        from perseus.examples.llama.encoder import encoder_rot_steps
+        from perseus.decoder.encoder import encoder_rot_steps
         from . import text as TX
         from .impl_text import text_store
-        from perseus.examples.llama import weights as LW
+        from perseus.decoder import weights as LW
         s |= {m * t for m in range(-255, 256)} | TX.rot_steps() | encoder_rot_steps(LW.llama_dims(text_store().config))
     return {x for x in s if x % L.N}
 
@@ -49,7 +49,7 @@ def rot_steps(text=False):
 def twin(a, W, nl, z, txt):
     """The CPU twin's session and model (SanaImpl, or SanaTextImpl with --text) on the dumps' prompt; with --capture,
     the run's levers and inputs written beside the graphs (make_plan.sh's plan carries them)."""
-    from perseus.examples.gpt2 import env
+    from perseus.runner import env
     from perseus.impl import fakecap
     from . import levers
     over = levers.runtime(a.plan, [f"AUTO_BTS_LEVEL={a.twin_limit}", *a.set])
@@ -189,7 +189,7 @@ def main(argv=None):
     torch.set_grad_enabled(False)
     torch.set_num_threads(4)
     if a.plan and not a.compile_only:
-        from perseus.examples.gpt2.run_decode import gpu_busy
+        from perseus.runner.env import gpu_busy
         busy = gpu_busy(a.device)
         if busy and not (a.force or a.wait_free):
             print(f"GPU {a.device} has other processes: {busy}; refusing (use --force)", file=sys.stderr)

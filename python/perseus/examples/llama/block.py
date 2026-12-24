@@ -5,13 +5,15 @@ the rotary folded into the q / K selection masks; the logit soft-cap on the scor
 [-> post RMSNorm] -> residual. A post norm's gamma rides rms_norm's input product (no level)."""
 from __future__ import annotations
 
-from perseus.impl.activation import gelu
+import numpy as np
+
+from perseus.impl.activation import activation, gelu
 from perseus.impl.attention import mha, mha_gqa
 from perseus.impl.linear import linear, linear_multi
 from perseus.impl.norm import rms_norm
 from perseus.impl.poly import eval_chebyshev, eval_chebyshev_masked
 
-from .weights import mlp_mask
+from perseus.decoder.weights import mlp_mask, mlp_merged
 
 import os
 
@@ -63,6 +65,26 @@ def softcap_map(sc):
     return f
 
 
+def _merged_glu(rt, gu, parts, act):
+    """act(gate) * up of an MLP in slices with one activation (LLAMA_MLP_MERGE): the gates' real lanes in one ciphertext, slice j
+    moved j slots on, the activation once, then each slice's product with its own up, whose mask keeps that slice's lanes (up has
+    the levels to spare, the activation's path takes one more). Returns the slices' products, back in their lanes."""
+    ops, d = rt.ops, rt.dims
+    lanes = [lambda sc, p=p, j=j: np.roll(mlp_mask(d, p.width, p.real, sc), j) for j, p in enumerate(parts)]
+    keys = [("mlp.m", p.tag, j) for j, p in enumerate(parts)]
+    move = lambda x, j: ops.rotate(x, -j) if j else x
+    with rt.step("gate_merge"):
+        g = rt.mult_mask_sum([move(g, j) for j, (g, _u) in enumerate(gu)], keys, [lambda m=m: m(1.0) for m in lanes])
+    with rt.step(act[0]):
+        a = activation(rt, g, act[1])
+    with rt.step("glu"):
+        hs = []
+        for j, ((_g, u), k, m) in enumerate(zip(gu, keys, lanes)):
+            h = ops.mult(a, rt.mult_mask(move(u, j), k, lambda m=m: m(1.0)))
+            hs.append(ops.rotate(h, j) if j else h)
+    return a, hs
+
+
 def llama_block(rt, x, w, kv, cfgs, pos: int, rope, last: bool = False, gqa=None, post=None, softcap=None,
                 act_step: str = "silu", k0=None):
     """``w``: weights.BlockWeights; ``cfgs``: (ln_1, ln_2, softmax, act) configs; ``pos``: the
@@ -101,17 +123,23 @@ def llama_block(rt, x, w, kv, cfgs, pos: int, rope, last: bool = False, gqa=None
             gu = [linear_multi(rt, x, [prt.gate, prt.up]) for prt in w.mlp]
         else:
             gu = [linear_multi(rt, x, [w.gate, w.up])]
-    with rt.step(act_step):
-        # the THOR composite x (p2(p1(x / xmax)) + 1/2) of activation.gelu with the activation's
-        # coefficients; the gate carries 1/xmax (GELU_FOLD), the mask zeroes the padded lanes (a slice's: its own)
-        if w.mlp:
-            acts = [gelu(rt, g, act, mask=(("mlp", prt.tag), lambda sc, prt=prt: mlp_mask(rt.dims, prt.width, prt.real, sc)))
-                    for prt, (g, _u) in zip(w.mlp, gu)]
-        else:
-            acts = [gelu(rt, gu[0][0], act)]
+    merged = bool(w.mlp) and mlp_merged(rt.dims)
+    if merged:
+        a, hs = _merged_glu(rt, gu, w.mlp, (act_step, act))
+        acts = [a]
+    else:
+        with rt.step(act_step):
+            # the THOR composite x (p2(p1(x / xmax)) + 1/2) of activation.gelu with the activation's
+            # coefficients; the gate carries 1/xmax (GELU_FOLD), the mask zeroes the padded lanes (a slice's: its own)
+            if w.mlp:
+                acts = [gelu(rt, g, act, mask=(("mlp", prt.tag), lambda sc, prt=prt: mlp_mask(rt.dims, prt.width, prt.real, sc)))
+                        for prt, (g, _u) in zip(w.mlp, gu)]
+            else:
+                acts = [gelu(rt, gu[0][0], act)]
     _tap(rt, "gate", gu[0][0]); _tap(rt, act_step, acts[0]); _tap(rt, "up", gu[0][1])
-    with rt.step("glu"):
-        hs = [ops.mult(a, u) for a, (_g, u) in zip(acts, gu)]
+    if not merged:
+        with rt.step("glu"):
+            hs = [ops.mult(a, u) for a, (_g, u) in zip(acts, gu)]
     _tap(rt, "glu", hs[0])
     with rt.step("down"):
         pre = _bottom(rt, "down")

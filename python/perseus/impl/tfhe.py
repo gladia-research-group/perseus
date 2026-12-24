@@ -18,8 +18,10 @@ import os
 
 import numpy as np
 
+from perseus.settings import switch, switch_on
+
 # n_br nu: the test vector's points over [-1, 1) (PC_TFHE_NU=2: the extended blind rotation, pc-py tfhe.rs params)
-GRID = 2048 * int(os.environ.get("PC_TFHE_NU", "1") or 1)
+GRID = 2048 * int(switch("PC_TFHE_NU", "1", at_import=True) or 1)
 GAIN = 2.0           # 2^(out_cf - cf): the finish's output is f / GAIN
 MAX_V = 1.25         # the largest |f| (pc-py tfhe.rs MAX_V)
 _N32_CAP = 44        # the deepest input level that reaches the StC-first entry after a pending rescale (pcmm.py)
@@ -91,18 +93,18 @@ def _sign_f(lo, hi):
 # the switch's input noise (the mod switch to 2 n_br and the LWE key switch: rms 5.3e-3 of [-1, 1) on the device,
 # pc-check tfhe --identity; 7.9e-3 before the n 795 / binary-digit / mean-compensated set; half that in a sign LUT's
 # (-2, 2) units)
-_NOISE = float(os.environ.get("PF_TFHE_NOISE", "0") or 0)
+_NOISE = float(switch("PF_TFHE_NOISE", "0", at_import=True) or 0)
 # PF_TFHE_OUT_NOISE: sigma of the switch's output noise, added to every LUT output by the fakes
-_OUT_NOISE = float(os.environ.get("PF_TFHE_OUT_NOISE", "0") or 0)
+_OUT_NOISE = float(switch("PF_TFHE_OUT_NOISE", "0", at_import=True) or 0)
 # PF_TFHE_MLUT=1: tfhe_lut_taylor's two LUTs from one blind rotation (many-LUT; Session.tfhe_lut_multi)
-_MLUT = os.environ.get("PF_TFHE_MLUT", "0") not in ("", "0")
-_RNG = np.random.default_rng(int(os.environ.get("PF_TFHE_NOISE_SEED", "0") or 0))
+_MLUT = switch_on("PF_TFHE_MLUT", at_import=True)
+_RNG = np.random.default_rng(int(switch("PF_TFHE_NOISE_SEED", "0", at_import=True) or 0))
 
 
 def _input_rng(m):
     import hashlib
     h = hashlib.blake2b(np.ascontiguousarray(m).tobytes(), digest_size=8).digest()
-    return np.random.default_rng([int.from_bytes(h, "little"), int(os.environ.get("PF_TFHE_NOISE_SEED", "0") or 0)])
+    return np.random.default_rng([int.from_bytes(h, "little"), int(switch("PF_TFHE_NOISE_SEED", "0") or 0)])
 
 
 def _values(lut, slots, vec, part=None):
@@ -167,8 +169,8 @@ def tfhe_lut(ops, x, lut, slots, part=None):
 # One switch in, dependent bootstraps on LWEs (native encoding: v at phase v q / 4), one finish out. Native LUT inputs
 # are read on [-1, 1), negacyclic beyond; the mirror's noise: PF_TFHE_NAT_NOISE (input), PF_TFHE_NAT_OUT (output).
 PROGS: dict = {}
-_NAT_NOISE = float(os.environ.get("PF_TFHE_NAT_NOISE", "") or _NOISE)
-_NAT_OUT = float(os.environ.get("PF_TFHE_NAT_OUT", "0") or 0)
+_NAT_NOISE = float(switch("PF_TFHE_NAT_NOISE", "", at_import=True) or _NOISE)
+_NAT_OUT = float(switch("PF_TFHE_NAT_OUT", "0", at_import=True) or 0)
 
 
 def _nat(f, m, pts):
@@ -412,7 +414,7 @@ def register_prog(prog):
 def need_native(bufs, rows):
     """Raise PC_TFHE_NATIVE (the session's native LWE buffers, read when a session starts) to at least `bufs` buffers
     of `rows` rows: a program registered before its session (a capture, then the planned run) sizes them."""
-    cur = os.environ.get("PC_TFHE_NATIVE", "")
+    cur = switch("PC_TFHE_NATIVE", "")
     b0, r0 = (int(v) for v in cur.split(",")) if cur else (0, 0)
     if bufs > b0 or rows > r0:
         os.environ["PC_TFHE_NATIVE"] = f"{max(bufs, b0)},{max(rows, r0)}"

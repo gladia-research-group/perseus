@@ -8,6 +8,7 @@ import math
 
 import numpy as np
 
+from perseus.settings import switch
 from . import ccmm as cm
 from . import sinc as sc
 from . import sinc_mha as smh
@@ -91,7 +92,7 @@ def softmax_pages(rt, Spks, cfg, valids, kc, tag, layer=0, prescaled=False):
         if cheb:
             cv = ([np.array([p[4][0][i] for p in per]) for i in range(iters - 1)], np.array([p[4][1] for p in per]))
         R = ss.recip_slots(rt, D, av, bv, iters, ("smhp", layer, r) + tag, cv)
-        if __import__("os").environ.get("PF_MHA_DBG"):
+        if switch("PF_MHA_DBG"):
             rv = np.real(ops.decrypt_slots_complex(R))
             print(f"[mhap_dbg] layer {layer} round {r} R valid max {np.abs(rv[rowv]).max():.4g} invalid max {np.abs(rv[~rowv]).max():.3g}", flush=True)
         if UNPACK_FOLD and r == n_rounds - 1:

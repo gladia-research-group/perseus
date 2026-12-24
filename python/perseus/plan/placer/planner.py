@@ -8,6 +8,7 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 
+from perseus.settings import switch, switch_on
 from .. import btserr
 from .. import contract
 from .ir import ADD_FAMILY, MULT_FAMILY, Graph, parse_lvl_suffix
@@ -315,7 +316,7 @@ def _prune_redundant(placer, sim: SimResult, keep=(), chain_cap: float | None = 
     # PLAN_ENV_EFFECTIVE=1: the envelope the compile check enforces, the effective input (a pending rescale counts)
     # of every refresh, every route, each against its step's and route's cap; a removal may not put any refresh
     # past it that was not already
-    eff_env = os.environ.get("PLAN_ENV_EFFECTIVE") == "1"
+    eff_env = switch("PLAN_ENV_EFFECTIVE") == "1"
     unit = g.level_unit
 
     def past_env_eff(s):
@@ -570,7 +571,7 @@ def _search_raise_drops(g: Graph, sim: SimResult, placer, refresh, cfg: PlanConf
     # PLAN_RAISE_PRESET="v:k,..." and the caller's `raise_preset` (the chain's exit drops, _ExitRaise): those
     # sites start the search at drop k, so the block outputs are pinned at the plan they make (a site whose drop sets
     # the block exit: pinned at the all-zero plan, the earlier sites would lose theirs)
-    preset = {v: int(k) for v, k in (e.split(":") for e in os.environ.get("PLAN_RAISE_PRESET", "").split(",") if e)}
+    preset = {v: int(k) for v, k in (e.split(":") for e in switch("PLAN_RAISE_PRESET", "").split(",") if e)}
     preset.update(raise_preset or {})
     preset = {v: k for v, k in preset.items() if v in placer.placed}
     for v, k in preset.items():
@@ -644,7 +645,7 @@ def _search_raise_drops(g: Graph, sim: SimResult, placer, refresh, cfg: PlanConf
             k_max = min(k_max, int(math.floor((cfg.raise_drop_landing_max - base_abs) / unit + 1e-9)))
         # PLAN_RAISE_ROUTE_MAX="route:drop,...": a route's deepest absolute drop (an alternating user region's chain:
         # EvalMod may end on the region's top pair level, no deeper; compile::user_region_sites)
-        rmax = {int(r): int(x) for r, x in (e.split(":") for e in os.environ.get("PLAN_RAISE_ROUTE_MAX", "").split(",") if e)}
+        rmax = {int(r): int(x) for r, x in (e.split(":") for e in switch("PLAN_RAISE_ROUTE_MAX", "").split(",") if e)}
         saved = refresh.site_out_levels.get(p)
         found = 0
         for k in range(k_max, 0, -1):
@@ -680,7 +681,7 @@ def _search_raise_drops(g: Graph, sim: SimResult, placer, refresh, cfg: PlanConf
     # PLAN_RAISE_DELIB=1 (probe, reported only): after the planned sites, the code's own dense deliberate refreshes
     # (a PCMM finish, a K/V push): the largest drop each could take under the same checks, landing k units below
     # its captured landing
-    if os.environ.get("PLAN_RAISE_DELIB", "0") not in ("", "0"):
+    if switch_on("PLAN_RAISE_DELIB"):
         sh = refresh.shadow
         found_d: dict[str, int] = {}
         for n in g.nodes:
@@ -799,7 +800,7 @@ PCMM_PREDIV_STAMP_LOG2 = 20
 def pcmm_stamps() -> dict[str, int] | None:
     """PLAN_PCMM_STAMPS=<json>: each PCMM linear's stamp, round(log2(w_scale 2^shift)), as the runner declares it
     (PF_PCMM_STAMPS_OUT, `perseus.impl.pcmm.session_specs`); None: unset."""
-    path = os.environ.get("PLAN_PCMM_STAMPS")
+    path = switch("PLAN_PCMM_STAMPS")
     return {k: int(v) for k, v in json.loads(Path(path).read_text()).items()} if path else None
 
 
@@ -865,7 +866,7 @@ def plan_block(graph_file: Path | str, cfg: PlanConfig, *,
     if round_sq.NUM in cfg.forbid_steps:    # the softmax's per-key numerators as their sub-step (round_sq)
         # PLAN_NUM_BAND=1: only the numerators under the refresh band at the smallest CF (band_lo(cf_min) / kappa)
         below = (btserr.band(cfg.cf_min)[0] / max(cfg.mag_safety, 1.0)
-                 if os.environ.get("PLAN_NUM_BAND", "0") not in ("", "0") else None)
+                 if switch_on("PLAN_NUM_BAND") else None)
         n_num = round_sq.tag_numerators(nodes, below)
         if cfg.verbose:
             log.info(f"[plan] {n_num} softmax numerator value(s) kept off refreshes (.num"
@@ -950,7 +951,7 @@ def plan_block(graph_file: Path | str, cfg: PlanConfig, *,
         """PLAN_SEED_LEVEL (plan.seed_level): the level past which an unmapped input seeds with a pending rescale, the
         capture's own dense landing, for a plan made for a shallower EvalMod table (a lower BTS_LEVEL) on a capture
         made for the shipped one; unset: the bootstrap level."""
-        v = os.environ.get("PLAN_SEED_LEVEL", "").strip()
+        v = switch("PLAN_SEED_LEVEL", "").strip()
         return int(v) if v else None
 
     def seed_deg(v: str) -> int:
@@ -1213,7 +1214,7 @@ def plan_block(graph_file: Path | str, cfg: PlanConfig, *,
 
     if cfg.prune:
         # the prune drops refreshes the levels do not need, which is exactly what a forced site may be
-        _strict = os.environ.get("PLAN_CHAIN_STRICT", "0") not in ("", "0")
+        _strict = switch_on("PLAN_CHAIN_STRICT")
         sim, n_pruned = _prune_redundant(placer, sim, tuple(cfg.prune_keep) + tuple(sorted(forced)),
                                          chain_cap=cfg.max_level if _strict else None, unit=int(cfg.level_unit) or 1)
         if hasattr(placer, "meta"):
@@ -1354,7 +1355,7 @@ def plan_block(graph_file: Path | str, cfg: PlanConfig, *,
     _bad_reactive = []
     _bad_nom: dict[str, float] = {}      # nominal input level of each entry in _bad_cut (eff = nominal + pending unit)
     _refresh_obj = getattr(placer, "refresh", None)
-    if os.environ.get("PLAN_DEBUG_SITES") == "1":
+    if switch("PLAN_DEBUG_SITES") == "1":
         for _v in sorted(placer.placed):
             _nom, _deg = sim.input_state(g, _v)
             _r = _refresh_obj.spec(_v).route if _refresh_obj is not None else None
@@ -1367,7 +1368,7 @@ def plan_block(graph_file: Path | str, cfg: PlanConfig, *,
             # deeper input; its ceiling stays the runtime guard's, as before).
             _p = g.producer_of.get(_v)
             _sparse = (_refresh_obj is not None and bool(_refresh_obj.spec(_v).route)
-                       and os.environ.get("PLAN_ENV_EFFECTIVE") != "1")      # PLAN_ENV_EFFECTIVE: every route
+                       and switch("PLAN_ENV_EFFECTIVE") != "1")      # PLAN_ENV_EFFECTIVE: every route
             if _p is not None and not _p.is_deliberate_bts and _p.hint_level is None:
                 # any route: the refresh's own rescales (the raise of a pending one included) run on the chain, so
                 # an input past max_level by its effective level is one the compile refuses ([bts_input_error])
@@ -1409,7 +1410,7 @@ def plan_block(graph_file: Path | str, cfg: PlanConfig, *,
         _msg = (f"{len(_bad_chain)} placed refresh(es) start past the chain (effective level > {cfg.max_level}): "
                 + ", ".join(f"{v}@{l:g}" for v, l in _bad_chain[:6]))
         # PLAN_CHAIN_STRICT=1: refuse the block (a kept-exact pass whose landings moved, e.g. a K/V push raised)
-        if os.environ.get("PLAN_CHAIN_STRICT", "0") not in ("", "0"):
+        if switch_on("PLAN_CHAIN_STRICT"):
             raise PlanInfeasible("P3c(chain): " + _msg)
         log.warning("[plan] P3c(chain): " + _msg + " -- the compile refuses it ([bts_input_error])")
     if _bad_hint and cfg.verbose:
@@ -1423,7 +1424,7 @@ def plan_block(graph_file: Path | str, cfg: PlanConfig, *,
         # pass first and it could not be planned), so these sites are forced, not chosen.
         # PLAN_ENVELOPE_STRICT=1: refuse instead (the block loop then re-plans the block before with a refresh on its
         # exit, the entry this block could not plan from: the tail after a deep last block)
-        if os.environ.get("PLAN_ENVELOPE_STRICT", "0") not in ("", "0"):
+        if switch_on("PLAN_ENVELOPE_STRICT"):
             raise PlanInfeasible(f"P3c: {len(_bad_cut)} refresh(es) start past the measured envelope with no "
                                  "envelope-respecting placement: " + ", ".join(f"{v}@{l:g}" for v, l in _bad_cut[:6]))
         log.warning(
@@ -1539,7 +1540,7 @@ def plan_block(graph_file: Path | str, cfg: PlanConfig, *,
             "bounds a PLACED refresh's input depth, and these are precisely the vars nothing "
             "places.)")
         # PLAN_REACTIVE_STRICT=1: refuse the block, so the chain retries the previous one with an exit refresh
-        if os.environ.get("PLAN_REACTIVE_STRICT", "0") not in ("", "0"):
+        if switch_on("PLAN_REACTIVE_STRICT"):
             raise PlanInfeasible(f"P3c(reactive): {len(_bad_reactive)} var(s) past the envelope with no refresh: "
                                  + ", ".join(f"{v}@{l:g}" for v, l in _bad_reactive[:6]))
     result["summary"]["bts_quality"]["env_cap"] = {
@@ -1709,7 +1710,7 @@ def _next_entry(s: dict, gf: Path, cfg: PlanConfig, strict: bool) -> tuple[int |
 
 def exit_raise_on() -> bool:
     """PLAN_EXIT_RAISE=1 (_ExitRaise)."""
-    return os.environ.get("PLAN_EXIT_RAISE", "0") not in ("", "0")
+    return switch_on("PLAN_EXIT_RAISE")
 
 
 def _exit_site(gf: Path, exit_var: str) -> str:
@@ -1732,7 +1733,7 @@ class _ExitRaise:
 
     def __init__(self, cfg: PlanConfig, table, strict: bool):
         self.cfg, self.table, self.strict = dataclasses.replace(cfg, verbose=False), table, strict
-        self.jobs = int(os.environ.get("PLAN_JOBS", "1") or 1)
+        self.jobs = int(switch("PLAN_JOBS", "1") or 1)
         self.memo: dict[tuple, tuple[dict | None, float]] = {}
         self.sites: dict[Path, str] = {}
 
@@ -1823,15 +1824,15 @@ def plan_graph_dir(graph_dir: Path | str, out_dir: Path | str,
     # PLAN_RESUME=1: a block whose plan file is already in out_dir (written whole, with this capture's stamp) is taken
     # as planned and its exit enters the next block, so a preempted run restarts at the block it was planning; the
     # plans are the chain's (each block's depends on its graph, the config and its entry alone)
-    resume = os.environ.get("PLAN_RESUME", "0") not in ("", "0")
+    resume = switch_on("PLAN_RESUME")
     # PLAN_ENVELOPE_STRICT=1: a block enters at the deepest of the previous block's stage outputs, and the terminal-exit
     # retry refreshes every stage output (a packed stage hands several to the next block, not only its exit var)
-    strict = os.environ.get("PLAN_ENVELOPE_STRICT", "0") not in ("", "0")
+    strict = switch_on("PLAN_ENVELOPE_STRICT")
     entry_level: int | None = cfg.first_entry_level
     entry_deg: int | None = cfg.first_entry_deg
     # PLAN_ENTRY_MAP=<json {position: [level, deg]}>: the first block's inputs each at their own entry (stage_exit_map
     # of the stage before it): a stage's pass-through copies keep their level without dragging the others to it
-    em = os.environ.get("PLAN_ENTRY_MAP")
+    em = switch("PLAN_ENTRY_MAP")
     entry_map = {k: (int(v[0]), int(v[1])) for k, v in json.loads(Path(em).read_text()).items()} if em else None
     blocks = sorted((d for d in graph_dir.glob("block_*") if d.is_dir()),
                     key=_block_index)

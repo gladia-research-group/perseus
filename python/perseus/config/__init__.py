@@ -59,10 +59,10 @@ def _runtime_line(line: str) -> dict[str, str]:
 
 
 def runtime_env(plan=None, chain: str = "n32") -> dict[str, str]:
-    """The plan-bound switches of `plan` as legacy env (`examples.gpt2.env.plan_runtime`, which this replaces):
+    """The plan-bound switches of `plan` as legacy env (`runner.env.plan_runtime`, which this replaces):
     a plan's `runtime=` line over the legacy values of the switches it does not declare; no plan on n32 = the
     eager defaults (RUNTIME_N32); n64 = legacy."""
-    from perseus.examples.gpt2.env import RUNTIME_LEGACY, RUNTIME_N32
+    from perseus.runner.env import RUNTIME_LEGACY, RUNTIME_N32
     if chain != "n32":
         return dict(RUNTIME_LEGACY)
     if not plan:

@@ -12,11 +12,11 @@ from __future__ import annotations
 import bisect
 import logging
 import math
-import os
 import time
 import warnings
 from dataclasses import dataclass, field
 
+from perseus.settings import switch, switch_on
 from .ir import ADD_FAMILY, MULT_FAMILY, is_kv_cache_read, is_literal_input, is_plaintext_name
 from .place import QUALITY_LAMBDA, Placer, PlanInfeasible, refresh_env_cap
 from .sim import SimResult
@@ -34,7 +34,7 @@ _UNIT = float(2 ** 20)
 
 
 def _chain_hard() -> bool:
-    return os.environ.get("PLAN_CHAIN_HARD", "0") not in ("", "0")
+    return switch_on("PLAN_CHAIN_HARD")
 
 
 class ChainRejected(Exception):
@@ -320,7 +320,7 @@ class IlpPlacer(Placer):
         return 0.0 if self.objective == "placed" else self._site_cost(v)
 
     def _env_hard(self) -> bool:
-        ov = os.environ.get("PLAN_HARD_ENV_CAP")          # same override as _capacity
+        ov = switch("PLAN_HARD_ENV_CAP")          # same override as _capacity
         if ov == "1":
             return True
         if ov == "0":

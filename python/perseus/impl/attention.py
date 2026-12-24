@@ -529,6 +529,9 @@ class ComplexKVCache:
         # reference-key centring: every key is pushed minus key 0, held in k_ref (token lane 0) from the first token
         self.centre = centre
         self.k_ref = None
+        # (mask key, slot vector): the public biases of K, V and Q, added to the push's payload after its refresh
+        # (token lanes 0, 1 and 2)
+        self.bias = None
         self.k_count = 0
         self.v_count = 0
 
@@ -591,6 +594,8 @@ def cache_kv_push_packed_complex(rt, kv: ComplexKVCache, P_in, q=None, rope=None
         if not kvl:
             raise ValueError("Q on K's padding heads needs KV_LANES (one refresh for K, V and Q)")
         q = None
+    if kv.bias is not None and (not kvl or isinstance(q, list)):
+        raise ValueError("Q / K / V biases need KV_LANES + QKV_LANES (one refresh for K, V and Q)")
     if kvl:
         # KV_LANES: realify first (both halves fill every token lane), keep K on lane 0 and V on lane 1, and refresh
         # that real payload by the real route; the K mask and the V pair masks below select the two lanes
@@ -609,6 +614,8 @@ def cache_kv_push_packed_complex(rt, kv: ComplexKVCache, P_in, q=None, rope=None
                 X = ops.add(X, ops.rotate(Qc, -2 - i))
         with _kv_bts_scope():
             ops.bootstrap_real(X)
+        if kv.bias is not None:
+            X = rt.add_mask(X, *kv.bias)
         if qpad is not None:
             # Q rode K's padding heads through the linear and this refresh (lane 0): its heads back down; complex_qkt's
             # tok0 mask keeps the real heads' lane 0

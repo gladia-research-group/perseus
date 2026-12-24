@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-import os
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
 
+from perseus.settings import switch
 from perseus import _pc
 
 from .ir import Graph, Node
@@ -236,7 +236,7 @@ def simulate(
     # over budget, which the cut repairs upstream: on n32a4 the compile check refuses such a refresh on every route,
     # and below level 48 only the single prime q2 is left, so a pending rescale there has no level to drop either
     env_cap = None
-    if os.environ.get("PLAN_ENV_EFFECTIVE") == "1":
+    if switch("PLAN_ENV_EFFECTIVE") == "1":
         from .place import refresh_env_cap as env_cap
 
     for n in g.nodes:

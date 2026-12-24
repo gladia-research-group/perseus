@@ -10,6 +10,8 @@ import math
 
 import numpy as np
 
+from perseus import settings
+from perseus.settings import switch, switch_on
 from . import smcheb
 from .attention import _recip_rounds, sink_only
 from .layout import lanes_mask, lanes_periodic, stride_mask
@@ -18,33 +20,33 @@ from .linear import _baby_sum, linear_multi
 from .pcmm import session_specs
 from .poly import eval_chebyshev, eval_chebyshev_masked, im_cleanse, rotsum, rotsum_neg
 import os
-_DBG = bool(os.environ.get("PF_DEBUG"))
+_DBG = bool(switch("PF_DEBUG", at_import=True))
 # PF_ATTN_PAIR=1: two offsets per q.K^T / P.V product on the complex axis
-_ATTN_PAIR = os.environ.get("PF_ATTN_PAIR", "1") not in ("", "0")
+_ATTN_PAIR = switch_on("PF_ATTN_PAIR", "1", at_import=True)
 # PF_SM_JOINT=1: both chunks of a ciphertext share one refresh point after the softmax exp's Chebyshev
-_SM_JOINT = os.environ.get("PF_SM_JOINT", "0") not in ("", "0")
+_SM_JOINT = switch_on("PF_SM_JOINT", at_import=True)
 # PF_LANE_HOIST=B: hoisted K / V lane rotations, B offsets per call (all at once exhausts the pool at t = 64)
-_LANE_HOIST = int(os.environ.get("PF_LANE_HOIST", "0") or 0)
+_LANE_HOIST = int(switch("PF_LANE_HOIST", "0", at_import=True) or 0)
 # PF_ATTN_PACK=l: paired q.K^T / P.V reductions packed 2^l products per ciphertext over windows of d_head / 2^l blocks
-_PACK = int(os.environ.get("PF_ATTN_PACK", "0") or 0)
+_PACK = int(switch("PF_ATTN_PACK", "0", at_import=True) or 0)
 # PF_ATTN_BSGS=1 (with PF_ATTN_PACK): lane offsets b + 2^(l+1) g as baby rotations of K / V and giant ones of Q and of
 # the P.V sums, the giant lane shift riding the packed placing / unpacking rotations (_bsgs_block_offset); bidirectional
 # prompts rotate every chunk cyclically
-_BSGS = os.environ.get("PF_ATTN_BSGS", "0") not in ("", "0")
+_BSGS = switch_on("PF_ATTN_BSGS", at_import=True)
 # PF_SM_HPACK=1: a head group whose real heads fill at most half of it runs one softmax per query chunk pair
 # (2k, 2k + 1), chunk 2k + 1's scores moved onto the group's empty half of chunk 2k's (one chain instead of two; causal:
 # two chunks)
-_SM_HPACK = os.environ.get("PF_SM_HPACK", "0") not in ("", "0")
+_SM_HPACK = switch_on("PF_SM_HPACK", at_import=True)
 # PF_SM_KPACK=1: a causal chunk pair (0, 1) whose scores sit in the first half of every key-offset window (d_head past
 # the pair's offsets: Gemma-2's 256 offset blocks for 128 tokens) runs one softmax: chunk 1's scores (exact zeros off
 # their valid slots) moved half a window up onto chunk 0's empty blocks, the denominator summed per half window (one
 # select mask: a level), chunk 1's probabilities moved back for its P.V
-_SM_KPACK = os.environ.get("PF_SM_KPACK", "0") not in ("", "0")
+_SM_KPACK = switch_on("PF_SM_KPACK", at_import=True)
 # PF_KV_SHARE=1: GQA query sets walk each K / V pair together (one complex K / V combination per pair, not per set)
-_KV_SHARE = os.environ.get("PF_KV_SHARE", "0") not in ("", "0")
+_KV_SHARE = switch_on("PF_KV_SHARE", at_import=True)
 # PF_PRE_PERIODIC=1: a prefix score alone in its score ciphertext stays tH-periodic (sparse refreshes, no block select);
 # the prefix key / value plaintexts are encoded once per level
-_PRE_PERIODIC = os.environ.get("PF_PRE_PERIODIC", "0") not in ("", "0")
+_PRE_PERIODIC = switch_on("PF_PRE_PERIODIC", at_import=True)
 # PF_ATTN_WROT=bits (with PF_ATTN_BSGS): the packed reductions' window ladders (a sum over the nw windows per product)
 # traded for one rotation per window. A window mask after the sum over the windows is the shifted mask before it
 # (M_a rot_w(y) = rot_w(M_(a+w) y)). 1: q.K^T with the masks on the K side, K~_w = sum_a M_(a+w) kc_a built once per
@@ -55,7 +57,7 @@ _PRE_PERIODIC = os.environ.get("PF_PRE_PERIODIC", "0") not in ("", "0")
 # shared by the giant steps (one var, so its product preludes can be issued once: PC_MULT_SUM_HOIST). 16 (with 1):
 # q.K^T's window rotations on the operands, rot_w(q K~_w) = rot_w(q) rot_w(K~_w): K~_w rotated once per key chunk and
 # q once per giant step, so a giant step's nw products are one sum of products (one relinearization under MULT_SUM)
-_WROT = int(os.environ.get("PF_ATTN_WROT", "0") or 0)
+_WROT = int(switch("PF_ATTN_WROT", "0", at_import=True) or 0)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -374,20 +376,20 @@ def lane_rotate(rt, x, e: int, site: str):
     return ops.add(hi, lo)
 
 
-_EVICT = os.environ.get("PF_EVICT_MASKS", "1") not in ("", "0")
+_EVICT = switch_on("PF_EVICT_MASKS", "1", at_import=True)
 _EVICT_SITES = ("",)        # every mask: each block re-encodes at its own levels
 
 
-_POOL_TRIM = os.environ.get("PF_POOL_TRIM", "1") not in ("", "0")
+_POOL_TRIM = switch_on("PF_POOL_TRIM", "1", at_import=True)
 # PF_POOL_TRIM_BELOW_GB=x: trim the pools (a device-wide sync) only when free device memory is below x GB
-_POOL_TRIM_BELOW_GB = float(os.environ.get("PF_POOL_TRIM_BELOW_GB", "1e9"))
+_POOL_TRIM_BELOW_GB = float(switch("PF_POOL_TRIM_BELOW_GB", "1e9", at_import=True))
 # PF_POOL_TRIM_EVERY=k: the trim (a device-wide sync) on every k-th block end only
-_POOL_TRIM_EVERY = int(os.environ.get("PF_POOL_TRIM_EVERY", "1"))
+_POOL_TRIM_EVERY = int(switch("PF_POOL_TRIM_EVERY", "1", at_import=True))
 _trim_count = [0]
-_EVICT_BELOW_GB = float(os.environ.get("PF_EVICT_BELOW_GB", "12"))     # evict/trim only below this
+_EVICT_BELOW_GB = float(switch("PF_EVICT_BELOW_GB", "12", at_import=True))     # evict/trim only below this
 # PF_EVICT_UNUSED=1: evict only the masks the block did not use (all of them below PF_EVICT_ALL_BELOW_GB)
-_EVICT_UNUSED = os.environ.get("PF_EVICT_UNUSED", "1") not in ("", "0")
-_EVICT_ALL_BELOW_GB = float(os.environ.get("PF_EVICT_ALL_BELOW_GB", "4"))
+_EVICT_UNUSED = switch_on("PF_EVICT_UNUSED", "1", at_import=True)
+_EVICT_ALL_BELOW_GB = float(switch("PF_EVICT_ALL_BELOW_GB", "4", at_import=True))
 
 
 def evict_block_masks(rt):
@@ -1660,7 +1662,7 @@ class LockstepOps:
         """Two units under the refresh envelope (PF_LOCKSTEP_TOP, BTS_MAX_INPUT_LEVEL, or the session limit)."""
         import os
         o = self._o
-        top = int(os.environ.get("PF_LOCKSTEP_TOP") or os.environ.get("BTS_MAX_INPUT_LEVEL") or o.level_limit())
+        top = int(switch("PF_LOCKSTEP_TOP") or switch("BTS_MAX_INPUT_LEVEL") or o.level_limit())
         return top - 2 * o.unit
 
     def _guard(self, x):
@@ -1804,21 +1806,21 @@ def norm_all(rt, Xs, cfg, ch: Chunks, rms: bool = False, max_period: int = 512):
 # PF_JOINT_FORCE=1: the joint GELU / softmax refresh is a deliberate bootstrap instead of a hint. PF_PREFILL_JOINT_FORCE
 # (when set) is this module's own: a host model whose PF_JOINT_FORCE means its own joint forms (SANA's nl.py: off)
 # runs the general prefill (its text encoder) with it on
-_JOINT_FORCE = os.environ.get("PF_PREFILL_JOINT_FORCE", os.environ.get("PF_JOINT_FORCE", "0")) not in ("", "0")
+_JOINT_FORCE = switch_on("PF_PREFILL_JOINT_FORCE", os.environ.get("PF_JOINT_FORCE", "0"), at_import=True)
 
 # PF_SILU_SINGLE=1 (with `us`): sigma(xmax t) - 1/2 as one odd Chebyshev series of degree 63 / 95 / 127, the smallest
 # within PF_SILU_SINGLE_TOL x the composite's error (both as evaluated, trimmed; floor 1e-7) on t in [-1, 1]:
 # no refresh in the GLU
-_SILU_SINGLE = os.environ.get("PF_SILU_SINGLE", "0") not in ("", "0")
-_SILU_SINGLE_TOL = float(os.environ.get("PF_SILU_SINGLE_TOL", "2"))
-_SILU_SINGLE_EPS = float(os.environ.get("PF_SILU_SINGLE_EPS", "1e-8"))       # the series' coefficient trim
-_SILU_SINGLE_DEGS = [int(v) for v in os.environ.get("PF_SILU_SINGLE_DEGS", "63,95,127").split(",")]
-_SILU_SINGLE_ABS = float(os.environ.get("PF_SILU_SINGLE_ABS", "0"))   # else the last degree if within this abs error
+_SILU_SINGLE = switch_on("PF_SILU_SINGLE", at_import=True)
+_SILU_SINGLE_TOL = float(switch("PF_SILU_SINGLE_TOL", "2", at_import=True))
+_SILU_SINGLE_EPS = float(switch("PF_SILU_SINGLE_EPS", "1e-8", at_import=True))       # the series' coefficient trim
+_SILU_SINGLE_DEGS = [int(v) for v in switch("PF_SILU_SINGLE_DEGS", "63,95,127", at_import=True).split(",")]
+_SILU_SINGLE_ABS = float(switch("PF_SILU_SINGLE_ABS", "0", at_import=True))   # else the last degree if within this abs error
 # PF_SILU_SINGLE_ERR=<abs>: instead, the smallest degree whose |x| |series - f| stays within <abs> (composite-free)
-_SILU_SINGLE_ERR = float(os.environ.get("PF_SILU_SINGLE_ERR", "0"))
+_SILU_SINGLE_ERR = float(switch("PF_SILU_SINGLE_ERR", "0", at_import=True))
 # PF_GLU_LEAN=1 (forced joint, single series): x u from the split halves as they are (no second cleanse; its 2 rides
 # the series' coefficients)
-_GLU_LEAN = os.environ.get("PF_GLU_LEAN", "0") not in ("", "0")
+_GLU_LEAN = switch_on("PF_GLU_LEAN", at_import=True)
 _silu_single_cache = {}
 
 
@@ -1964,6 +1966,7 @@ def compile_blocks(work_dir, plan_dir, cfg, schedule, jobs, workers=None, log=pr
         if os.path.exists(path):
             log(f"[planned] {lab}: compiled program cached ({os.path.basename(path)})")
             return path
+        settings.check()
         progs = _pc.Program.compile(gdir, plan_dir, config=cfg, blocks=[lab], live_out={lab: live},
                                     input_metas={lab: metas}, schedule=schedule)
         progs[lab].save(path + ".tmp")
@@ -2066,6 +2069,7 @@ class PlannedPrefill:
             if b <= self.n_layers and (b == 0 or not getattr(self, "entry_compiled", False)):
                 metas[lab] = {n: self.in_metas[b][names.index(n)] for n in ins}
             live[lab] = list(r.out_names)
+        settings.check()
         self.progs = _pc.Program.compile(self.work_dir, self.plan_dir, config=self.cfg, blocks=self.labels,
                                          live_out=live, input_metas=metas, schedule=self.schedule)
         # registers: every block's outputs (the stage order), kept to the end (the per-block check reads them)
@@ -2121,7 +2125,16 @@ class PlannedPrefill:
 
     def open_session(self, kw):
         from perseus import _pc
+        self.session_args = kw
         return _pc.Session(self.cfg, self.keys, **kw)
+
+    def key_manifest(self) -> str:
+        """The key request of the opened session (`Session.key_manifest` on its own arguments): what `perseus run`
+        checks the security of."""
+        from perseus import _pc
+        if self.session_args.get("tfhe"):
+            raise NotImplementedError("Session.key_manifest does not list the TFHE keys")
+        return _pc.Session.key_manifest(self.cfg, self.keys, **self.session_args)
 
     def setup(self, rows):
         """`prepare` (CPU) + the planned Session: routes, keys (+ the PCMM keys, then the secret is dropped), slab,
@@ -2164,7 +2177,7 @@ class PlannedPrefill:
         from .blocked import blocked_slots
 
         def pack(r):
-            if os.environ.get("PF_LAYOUT", "") == "blocked":
+            if switch("PF_LAYOUT", "") == "blocked":
                 return [v for row in blocked_slots(r, self.ch, self.model.blocks) for v in row]
             return prompt_slots(r, self.ch, self.model.rt.dims)
         if not hasattr(self, "_rows_ok"):
@@ -2182,8 +2195,7 @@ class PlannedPrefill:
         issue; `vals`: block 0's input slot vectors (default: the recorded prompt's; `input_values` for another);
         `x0`: block 0's inputs already encrypted (a client's) instead. Returns the last stage's output registers."""
         if x0 is None:
-            vals = self.in_vals if vals is None else vals
-            x0 = [self.fhe.encrypt(v, lv, dg) for v, (lv, dg) in zip(vals, self.in_metas[0])]
+            x0 = self.encrypt_inputs(self.in_vals if vals is None else vals)
         info = []
         for b in range(self.n_stages):
             p = self.progs[self.labels[b]]
@@ -2196,6 +2208,13 @@ class PlannedPrefill:
             if on_block is not None:
                 on_block(b, info[-1])
         return [reg for _j, reg in self.reg[self.n_stages - 1]]
+
+    def encrypt_inputs(self, vals):
+        """Block 0's input slot vectors encrypted by `Fhe.encrypt_many` (the same ciphertexts as one `encrypt` after
+        another, the encodings in parallel beside the error draws); PC_ENC_MANY=0: one `encrypt` after another."""
+        if switch("PC_ENC_MANY", "1") != "0" and hasattr(self.fhe, "encrypt_many"):
+            return self.fhe.encrypt_many(list(vals), [(int(lv), int(dg)) for lv, dg in self.in_metas[0]])
+        return [self.fhe.encrypt(v, lv, dg) for v, (lv, dg) in zip(vals, self.in_metas[0])]
 
     def verify_graphs(self, vals=None):
         """Graph replay against eager issue on one set of ciphertexts (the runners' PF_GRAPH_VERIFY=1, after a forward
@@ -2253,7 +2272,7 @@ class PlannedPrefill:
         vals = self.decrypt([reg for _j, reg in self.reg[b]])
         shim = types.SimpleNamespace(ops=types.SimpleNamespace(decrypt_slots_complex=lambda v: v),
                                      dims=self.model.rt.dims)
-        if os.environ.get("PF_LAYOUT", "") == "blocked":
+        if switch("PF_LAYOUT", "") == "blocked":
             from .blocked import decrypt_blocked
             B = self.model.blocks
             return decrypt_blocked(shim, [vals[g * B.Kh:(g + 1) * B.Kh] for g in range(len(vals) // B.Kh)], self.ch, B,

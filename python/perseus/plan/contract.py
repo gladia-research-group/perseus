@@ -12,6 +12,8 @@ import json
 import os
 from pathlib import Path
 
+from perseus.settings import switch
+
 CONTRACT_KEY = "config"
 #: the pre-Config stamp (still read: every shipped plan carries it)
 LEGACY_KEY = "capture_env"
@@ -74,7 +76,7 @@ def capture_contract(inf=None):
 
     Unset vars are stamped as null: set<->unset transitions change the op
     sequence exactly like value changes do (an unset fold flag IS a value)."""
-    c = {"env": {k: os.environ.get(k) for k in LOAD_BEARING_ENV}}
+    c = {"env": {k: switch(k) for k in LOAD_BEARING_ENV}}
     if inf is not None:
         c["session"] = {"level_limit": inf.fhe.level_limit(),
                         "slots": inf.slots, "logN": inf.logN}

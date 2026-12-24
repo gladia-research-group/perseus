@@ -1634,6 +1634,63 @@ impl PyFhe {
         self.encrypt_meta(py, &v, meta)
     }
 
+    /// `encrypt` of several slot vectors (`metas[j] = (level, deg)`), the same ciphertexts as `encrypt` one after
+    /// another: the errors drawn from the session's stream in that order (one vector per ciphertext), beside the
+    /// encodings, which run in parallel; the rows of m + e in parallel; the uploads, NTTs and kernels in order (one
+    /// nonce each). A session without the secret (public-key encryption) encrypts them one at a time.
+    fn encrypt_many(&mut self, py: Python<'_>, values: Vec<Bound<'_, PyAny>>, metas: Vec<(u32, u8)>) -> PyResult<Vec<PyCt>> {
+        use rayon::prelude::*;
+        if values.len() != metas.len() {
+            return Err(PyValueError::new_err(format!("encrypt_many: {} vectors, {} metas", values.len(), metas.len())));
+        }
+        let vs: Vec<Vec<Complex>> = values.iter().map(|x| self.values(py, x)).collect::<PyResult<_>>()?;
+        if let Some(v) = vs.iter().find(|v| v.len() > self.dev.slots()) {
+            return Err(PyValueError::new_err(format!("{} values exceed {} slots", v.len(), self.dev.slots())));
+        }
+        let ms: Vec<CtMeta> = metas.iter().map(|&(l, g)| self.fresh_meta(l, g)).collect::<PyResult<_>>()?;
+        if self.dev.st.borrow().secret.is_none() {
+            return vs.iter().zip(&ms).map(|(v, &m)| self.encrypt_meta(py, v, m)).collect();
+        }
+        let mut outs: Vec<PyCt> = ms.iter().map(|&m| self.new_ct(m)).collect::<PyResult<_>>()?;
+        let mut oms: Vec<&mut Ct<'static, W>> = outs.iter_mut().map(|o| o.ct_mut()).collect::<PyResult<_>>()?;
+        let d = &*self.dev;
+        let payload = d.payload();
+        let mut st = d.st.borrow_mut();
+        let State { enc, ex, secret, prng, pts, .. } = &mut *st;
+        let sec = secret.as_ref().ok_or_else(|| PyRuntimeError::new_err("encrypt_many: no secret"))?;
+        nogil(py, || -> pc_gpu::Result<()> {
+            let n = d.ctx.lay.n;
+            let primes = d.ctx.chain.primes();
+            let tops: Vec<usize> = ms.iter().map(|m| d.ctx.top_of(m.level)).collect::<pc_gpu::Result<_>>()?;
+            let host = pts.enc.host();
+            let g = enc.gauss();
+            let (rows, errs) = rayon::join(
+                || {
+                    vs.par_iter()
+                        .zip(&ms)
+                        .zip(&tops)
+                        .map(|((v, m), &t)| host.encode_slots(v, m.slots as usize, t, payload, m.nf))
+                        .collect::<pc_core::error::Result<Vec<_>>>()
+                },
+                || vs.iter().map(|_| g.sample_vec(prng, n)).collect::<Vec<_>>(),
+            );
+            let rows = rows?;
+            let h: Vec<Vec<W>> = rows
+                .par_iter()
+                .zip(&errs)
+                .zip(&tops)
+                .map(|((r, e), &t)| pc_gpu::encrypt::Encryptor::<W>::noisy_rows_of(&primes, n, t + 1, Some(r), e))
+                .collect();
+            for ((x, &m), om) in h.into_iter().zip(&ms).zip(oms.iter_mut()) {
+                enc.encrypt_sk_rows(&d.ctx, &ex.compute, &sec.secret, std::slice::from_ref(&x), m, om)?;
+            }
+            Ok(())
+        })
+        .map_err(gerr)?;
+        drop(oms);
+        Ok(outs)
+    }
+
     /// One token's features `x` (<= dim) at slots i*t (t = slots / hidDim), at the bootstrap output level.
     fn encode_token_input(&mut self, py: Python<'_>, x: &Bound<'_, PyAny>) -> PyResult<PyCt> {
         let v = self.values(py, x)?;

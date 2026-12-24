@@ -76,7 +76,8 @@ def fit_softmax(rows, row_q, T, cfg):
     flat = rows[valid]
     a_obs = safe_quantile(flat, cfg.range_q_lo)
     b_obs = safe_quantile(flat, cfg.range_q_hi)
-    pad = cfg.range_margin * (b_obs - a_obs)
+    # a layer without query or key weights (six of Granite-3.3-8B's): every score 0, the softmax a plain mean
+    pad = cfg.range_margin * (b_obs - a_obs) if b_obs - a_obs > 1e-3 else 0.5
     a, b = a_obs - pad, b_obs + pad
     M, mid = b - a, 0.5 * (a + b)
 

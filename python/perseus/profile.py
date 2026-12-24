@@ -11,11 +11,13 @@ InferenceOptions:
 import dataclasses
 import os
 
+from perseus.settings import switch
+
 
 def _device_free_gb():
     """Free memory of the visible GPU, or None when no GPU is visible or the extension is
     not built (the clamp is then skipped, never guessed)."""
-    if os.environ.get("CUDA_VISIBLE_DEVICES", "0") in ("", "-1"):
+    if switch("CUDA_VISIBLE_DEVICES", "0") in ("", "-1"):
         return None
     try:
         from . import _pc as _core
