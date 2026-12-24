@@ -24,8 +24,12 @@
 % Llama-3.1-8B decode on the degree-47 EvalMod windows (llama31_8b_decode_ctx512_w*, 2026-11-23, GPU 3 alone,
 % scripts/repro/llama_decode.sh PP=500, 2 rounds: medians 6.117 / 6.110 s, 12/12 top-1; its 16-token memory run
 % PC_PT_CACHE=0 peaks at 54497 MiB used, both rounds)
-\newcommand{\llamapf}{53.6}\newcommand{\llamadec}{5.16}\newcommand{\gptpf}{6.04}\newcommand{\gptdec}{1.41}
+\newcommand{\llamapf}{53.6}\newcommand{\llamadec}{4.91}\newcommand{\gptpf}{6.04}\newcommand{\gptdec}{1.41}
 \newcommand{\vitimg}{17.7}\newcommand{\bertin}{7.36}
+% Llama-3-8B decode with the encrypted argmax (llama_decode.sh --argmax, PP=500, 2026-12-22): 4.907 s, 9/9 top-1.
+% ResNet-18 on ImageNet (resnet18.sh, 2026-12-22): 0.997 s median of 64 images, encryption and decryption included;
+% 714/1000 top-1 encrypted, the float64 model's 722 (98.9 %); peak used 90839 MiB.
+\newcommand{\resnetbigimg}{0.997}\newcommand{\resnetbigmem}{88.7}
 % ResNet-20 on CIFAR-10, the default plan resnet20_folded (scripts/repro/resnet20.sh, 2026-11-18, GPU 3 alone: 2 runs of
 % 64 test images, CUDA graphs, medians 0.320 and 0.322 s, 64/64 argmax agreement with the float64 model; peak used 35.5
 % GiB by nvidia-smi, free 59.58 GB after setup; top-1 on the first 1,000 test images 925, the float64 model's 925)
@@ -89,7 +93,10 @@
 % 5.155 / 5.160 s, two GPUs 4.070 / 4.083 / 4.078 s (1.26x over 5.1575), 9/9 top-1 each, median KL 1.7e-6 to 2.5e-6;
 % Gemma one GPU 5.236 s, two GPUs with 1 GB of spare slots 4.436 / 4.420 s and with 2 GB 4.414 / 4.437 s, so its rows
 % stay; the Llama 16-token memory run PC_PT_CACHE=0 peaks at 50047 MiB used (nvidia-smi every 0.5 s), 15/16 top-1.
-\newcommand{\tgllamadectwo}{4.08}\newcommand{\tgllamadecx}{1.26}
+% With the encrypted argmax (llama_decode.sh --argmax, 2026-12-24, Slurm job 7255): two GPUs 4.120 s (1.19x over 4.907),
+% 9/9 top-1. ResNet-18 on two GPUs (job 6958): 0.865 s, 64/64 argmax agreement with the one-GPU reference.
+\newcommand{\tgllamadectwo}{4.12}\newcommand{\tgllamadecx}{1.19}
+\newcommand{\tgresnetbigtwo}{0.865}\newcommand{\tgresnetbigx}{1.15}
 \newcommand{\tggemmadectwo}{4.42}\newcommand{\tggemmadecx}{1.18}
 \newcommand{\oursrow}{\rowcolor{ours}}
 \newcommand{\oc}{\cellcolor{ours}}
@@ -119,6 +126,7 @@ GPT-2 small & prefill, 128-token prompt & \gptpfmem\ GiB & \tggptone\ s & \textb
 GPT-2 small & decode, one token (512-token context) & \gptdecmem\ GiB\nt{\dagger} & \gptdec\ s & -- & -- \\
 ViT-B/16 & one $224\times224$ image & \vitmem\ GiB & \tgvitone\ s & \textbf{\tgvittwo\ s} & \tgvitx$\times$ \\
 BERT-base & 128-token input & \bertmem\ GiB & \tgbertone\ s & \textbf{\tgberttwo\ s} & \tgbertx$\times$ \\
+ResNet-18 & one $224\times224$ ImageNet image & \resnetbigmem\ GiB & \resnetbigimg\ s & \textbf{\tgresnetbigtwo\ s} & \tgresnetbigx$\times$ \\
 ResNet-20 & one $32\times32$ CIFAR-10 image & \resnetmem\ GiB & \tgresnetone\ s & \tgresnettwo\ s & \tgresnetx$\times$ \\
 Whisper base.en & encoder, one 10-s audio window & \whisperencmem\ GiB & \tgwhisperone\ s & \textbf{\tgwhispertwo\ s} & \tgwhisperx$\times$ \\
 Whisper base.en & decode, one token of the transcript & \whisperdecmem\ GiB & \whisperdec\ s & -- & -- \\
@@ -126,9 +134,10 @@ SANA-Sprint 0.6B & one $768\times768$ image from a text prompt & \sanamem\ GiB &
 \bottomrule
 \end{tabularx}
 \tcap{End to end on one and on two NVIDIA RTX PRO 6000 (96 GB, PCIe Gen5, no NVLink), 128-bit security. GPT-2 small
-and Whisper decode on one GPU. Peak memory is for one GPU, $^\dagger$when decoding 16 tokens, the optional position cache off.
+and Whisper decode on one GPU. Decode times include the encrypted argmax, except Gemma-2-2B's. Peak memory is for one GPU, $^\dagger$when decoding 16 tokens, the optional position cache off.
 Llama-3-8B and Gemma-2-2B stream their weights from host memory one block at a time, while GPT-2 small keeps its weights
-on the GPU. SANA-Sprint runs two steps with its Gemma-2-2B text encoder, both encrypted.}
+on the GPU. SANA-Sprint runs two steps with its Gemma-2-2B text encoder, both encrypted. ResNet-18 keeps
+98.9\% of its float model's top-1 on 1,000 images.}
 \end{tbl}
 
 % Unlike the paper (two Llama tables, prefill and decode), the README shows one, in the GPT-2 table's layout.

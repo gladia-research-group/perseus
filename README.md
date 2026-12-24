@@ -1,6 +1,6 @@
 > [!NOTE]
 > **News.** Perseus now supports multi-GPU inference! A 128-token Llama-3-8B prefill runs fully encrypted in 29.0 s
-> on two GPUs, 1.80× faster than on one, and decoding a token takes 4.08 s, 1.26× faster ([Two GPUs](#two-gpus)).
+> on two GPUs, 1.80× faster than on one, and decoding a token takes 4.12 s, 1.19× faster ([Two GPUs](#two-gpus)).
 >
 > Perseus now supports flow matching! Gemma-2-2B and SANA-Sprint 0.6B turn a text prompt into a
 > 768 × 768 image fully encrypted, in 267 s on one GPU, with the `perseus-t2i` command
@@ -33,6 +33,7 @@
   <a href="#runtime">Runtime</a> ·
   <a href="#reproduce">Reproduce</a> ·
   <a href="#0-install">Install</a> ·
+  <a href="#your-own-model">Your own model</a> ·
   <a href="#python-api">Python API</a> ·
   <a href="#citation">Citation</a>
 </p>
@@ -44,17 +45,17 @@ replays (its kernels descend from [FIDESlib32bits](https://github.com/gladia-res
 our 32-bit GPU port of [FIDESlib](https://github.com/CAPS-UMU/FIDESlib)).
 
 <p align="center">
-  <a href="assets/paper-tables-overview-light.png#gh-light-mode-only"><img src="assets/paper-tables-overview-light.png#gh-light-mode-only" alt="Perseus, encrypted, end to end on one and on two RTX PRO 6000 over PCIe with 128-bit security, and the peak GPU memory of each run on one GPU (Llama-3-8B and Gemma-2-2B stream their weights from host memory, GPT-2 small keeps its weights on the GPU). Llama-3-8B prefill of a 128-token prompt 52.3 s on one GPU and 29.0 s on two (1.80×, 85.1 GiB), decode of one token at a 512-token context 5.16 s on one GPU and 4.08 s on two (1.26×, 48.9 GiB when decoding 16 tokens). Gemma-2-2B prefill 29.5 s and 18.1 s (1.63×, 80.5 GiB), decode 5.23 s and 4.42 s per token at a 512-token context (1.18×, 57.1 GiB when decoding 16 tokens). GPT-2 small prefill 5.89 s and 3.86 s (1.53×, 59.3 GiB), decode 1.41 s per token at a 512-token context on one GPU (60.8 GiB when decoding 16 tokens). ViT-B/16 17.4 s and 10.9 s per image (1.60×, 68.1 GiB). BERT-base 7.22 s and 4.58 s for 128 tokens (1.58×, 57.9 GiB). ResNet-20 0.322 s and 0.323 s per CIFAR-10 image (1.00×, 35.5 GiB). Whisper base.en encoder over one 10-s audio window 19.2 s and 13.6 s (1.41×, 70.0 GiB), decode 1.37 s per token of the transcript on one GPU (56.9 GiB). SANA-Sprint 0.6B, with its Gemma-2-2B text encoder, 266 s and 185 s for one 768 × 768 image from a text prompt (1.44×, 76.7 GiB)." width="707"></a>
-  <a href="assets/paper-tables-overview-dark.png#gh-dark-mode-only"><img src="assets/paper-tables-overview-dark.png#gh-dark-mode-only" alt="Perseus, encrypted, end to end on one and on two RTX PRO 6000 over PCIe with 128-bit security, and the peak GPU memory of each run on one GPU (Llama-3-8B and Gemma-2-2B stream their weights from host memory, GPT-2 small keeps its weights on the GPU). Llama-3-8B prefill of a 128-token prompt 52.3 s on one GPU and 29.0 s on two (1.80×, 85.1 GiB), decode of one token at a 512-token context 5.16 s on one GPU and 4.08 s on two (1.26×, 48.9 GiB when decoding 16 tokens). Gemma-2-2B prefill 29.5 s and 18.1 s (1.63×, 80.5 GiB), decode 5.23 s and 4.42 s per token at a 512-token context (1.18×, 57.1 GiB when decoding 16 tokens). GPT-2 small prefill 5.89 s and 3.86 s (1.53×, 59.3 GiB), decode 1.41 s per token at a 512-token context on one GPU (60.8 GiB when decoding 16 tokens). ViT-B/16 17.4 s and 10.9 s per image (1.60×, 68.1 GiB). BERT-base 7.22 s and 4.58 s for 128 tokens (1.58×, 57.9 GiB). ResNet-20 0.322 s and 0.323 s per CIFAR-10 image (1.00×, 35.5 GiB). Whisper base.en encoder over one 10-s audio window 19.2 s and 13.6 s (1.41×, 70.0 GiB), decode 1.37 s per token of the transcript on one GPU (56.9 GiB). SANA-Sprint 0.6B, with its Gemma-2-2B text encoder, 266 s and 185 s for one 768 × 768 image from a text prompt (1.44×, 76.7 GiB)." width="707"></a>
+  <a href="assets/paper-tables-overview-light.png#gh-light-mode-only"><img src="assets/paper-tables-overview-light.png#gh-light-mode-only" alt="Perseus, encrypted, end to end on one and on two RTX PRO 6000 over PCIe with 128-bit security, and the peak GPU memory of each run on one GPU (Llama-3-8B and Gemma-2-2B stream their weights from host memory, GPT-2 small keeps its weights on the GPU). Llama-3-8B prefill of a 128-token prompt 52.3 s on one GPU and 29.0 s on two (1.80×, 85.1 GiB), decode of one token at a 512-token context 4.91 s on one GPU and 4.12 s on two (1.19×, 48.9 GiB when decoding 16 tokens). Gemma-2-2B prefill 29.5 s and 18.1 s (1.63×, 80.5 GiB), decode 5.23 s and 4.42 s per token at a 512-token context (1.18×, 57.1 GiB when decoding 16 tokens). GPT-2 small prefill 5.89 s and 3.86 s (1.53×, 59.3 GiB), decode 1.41 s per token at a 512-token context on one GPU (60.8 GiB when decoding 16 tokens). ViT-B/16 17.4 s and 10.9 s per image (1.60×, 68.1 GiB). BERT-base 7.22 s and 4.58 s for 128 tokens (1.58×, 57.9 GiB). ResNet-18 0.997 s and 0.865 s per ImageNet image (1.15×, 88.7 GiB). ResNet-20 0.322 s and 0.323 s per CIFAR-10 image (1.00×, 35.5 GiB). Whisper base.en encoder over one 10-s audio window 19.2 s and 13.6 s (1.41×, 70.0 GiB), decode 1.37 s per token of the transcript on one GPU (56.9 GiB). SANA-Sprint 0.6B, with its Gemma-2-2B text encoder, 266 s and 185 s for one 768 × 768 image from a text prompt (1.44×, 76.7 GiB)." width="707"></a>
+  <a href="assets/paper-tables-overview-dark.png#gh-dark-mode-only"><img src="assets/paper-tables-overview-dark.png#gh-dark-mode-only" alt="Perseus, encrypted, end to end on one and on two RTX PRO 6000 over PCIe with 128-bit security, and the peak GPU memory of each run on one GPU (Llama-3-8B and Gemma-2-2B stream their weights from host memory, GPT-2 small keeps its weights on the GPU). Llama-3-8B prefill of a 128-token prompt 52.3 s on one GPU and 29.0 s on two (1.80×, 85.1 GiB), decode of one token at a 512-token context 4.91 s on one GPU and 4.12 s on two (1.19×, 48.9 GiB when decoding 16 tokens). Gemma-2-2B prefill 29.5 s and 18.1 s (1.63×, 80.5 GiB), decode 5.23 s and 4.42 s per token at a 512-token context (1.18×, 57.1 GiB when decoding 16 tokens). GPT-2 small prefill 5.89 s and 3.86 s (1.53×, 59.3 GiB), decode 1.41 s per token at a 512-token context on one GPU (60.8 GiB when decoding 16 tokens). ViT-B/16 17.4 s and 10.9 s per image (1.60×, 68.1 GiB). BERT-base 7.22 s and 4.58 s for 128 tokens (1.58×, 57.9 GiB). ResNet-18 0.997 s and 0.865 s per ImageNet image (1.15×, 88.7 GiB). ResNet-20 0.322 s and 0.323 s per CIFAR-10 image (1.00×, 35.5 GiB). Whisper base.en encoder over one 10-s audio window 19.2 s and 13.6 s (1.41×, 70.0 GiB), decode 1.37 s per token of the transcript on one GPU (56.9 GiB). SANA-Sprint 0.6B, with its Gemma-2-2B text encoder, 266 s and 185 s for one 768 × 768 image from a text prompt (1.44×, 76.7 GiB)." width="707"></a>
 </p>
 
 ## What's inside
 
-- **Python models, compiled.** GPT-2, Llama-3, BERT, ViT, ResNet-20 on CIFAR-10 and SANA-Sprint (with its
-  Gemma-2 text encoder) are Python programs on `perseus.impl` (`python/perseus/examples/`), with readable
-  packings, nonlinearities and layers. Each block is recorded once on a CPU twin, compiled with its plan into
-  a program, and replayed by the runtime with no Python on the critical path, from one device arena sized at
-  setup.
+- **Python models, compiled.** GPT-2, Llama-3, BERT, ViT, ResNet-18 on ImageNet, ResNet-20 on CIFAR-10 and
+  SANA-Sprint (with its Gemma-2 text encoder) are Python programs on `perseus.impl`
+  (`python/perseus/examples/`), with readable packings, nonlinearities and layers. Each block is recorded once
+  on a CPU twin, compiled with its plan into a program, and replayed by the runtime with no Python on the
+  critical path, from one device arena sized at setup.
 - **In-kernel key regeneration.** Half of every key-switching key is regenerated on the GPU from a
   ChaCha12 seed instead of being stored.
 - **Complex Cachemir packing.** Two real vectors per ciphertext, in the complex slots of CKKS.
@@ -65,7 +66,7 @@ our 32-bit GPU port of [FIDESlib](https://github.com/CAPS-UMU/FIDESlib)).
   decisions where a polynomial needs high degree (ReLU's sign, argmax, thresholds). A bootstrap takes 1.77 ms
   (40k/s batched) at TFHE-rs's 2-bit failure target (p_fail 2^-139), 3.8× TFHE-rs on the same GPU.
 - **Two GPUs.** A prefill splits across two GPUs on one PCIe bus, 1.80× faster for Llama-3-8B, and a decode
-  step, still one token at a time, 1.26× faster.
+  step, still one token at a time, 1.19× faster.
 - **Security.** Every key estimated against the standard lattice attacks and the 2026 ring attacks
   (ePrint 2026/279, 2026/366): all at or above 128 bits; scripts and raw results in [`security/`](security/).
 
@@ -75,8 +76,8 @@ One NVIDIA RTX PRO 6000, 128-bit security. Prior results on their own hardware, 
 ours where the code is released.
 
 <p align="center">
-  <a href="assets/paper-tables-llama-light.png#gh-light-mode-only"><img src="assets/paper-tables-llama-light.png#gh-light-mode-only" alt="Encrypted Llama-3-8B. Prefill of a 128-token prompt, seconds. MOAI 3592.0 on H200, NEXUS 829.0 on 4 A100, Euston 484.0, STIP 406.6 (composed timings, amortized over a batch); Odin 366.4 on H100; Cerium 347.5 (replicated on RTX PRO 6000); Sylph 116.0 (composed); Perseus 53.6 on RTX PRO 6000, open source. Decode of one token, seconds per token at a context size. AR-HE 1569.0 at 32, ROSETTA 311.0 at 512, Cachemir 97.0 at 512, Sylph 31.0 at 128 (all composed timings); Perseus 5.16 at 512 on RTX PRO 6000, open source." width="707"></a>
-  <a href="assets/paper-tables-llama-dark.png#gh-dark-mode-only"><img src="assets/paper-tables-llama-dark.png#gh-dark-mode-only" alt="Encrypted Llama-3-8B. Prefill of a 128-token prompt, seconds. MOAI 3592.0 on H200, NEXUS 829.0 on 4 A100, Euston 484.0, STIP 406.6 (composed timings, amortized over a batch); Odin 366.4 on H100; Cerium 347.5 (replicated on RTX PRO 6000); Sylph 116.0 (composed); Perseus 53.6 on RTX PRO 6000, open source. Decode of one token, seconds per token at a context size. AR-HE 1569.0 at 32, ROSETTA 311.0 at 512, Cachemir 97.0 at 512, Sylph 31.0 at 128 (all composed timings); Perseus 5.16 at 512 on RTX PRO 6000, open source." width="707"></a>
+  <a href="assets/paper-tables-llama-light.png#gh-light-mode-only"><img src="assets/paper-tables-llama-light.png#gh-light-mode-only" alt="Encrypted Llama-3-8B. Prefill of a 128-token prompt, seconds. MOAI 3592.0 on H200, NEXUS 829.0 on 4 A100, Euston 484.0, STIP 406.6 (composed timings, amortized over a batch); Odin 366.4 on H100; Cerium 347.5 (replicated on RTX PRO 6000); Sylph 116.0 (composed); Perseus 53.6 on RTX PRO 6000, open source. Decode of one token, seconds per token at a context size. AR-HE 1569.0 at 32, ROSETTA 311.0 at 512, Cachemir 97.0 at 512, Sylph 31.0 at 128 (all composed timings); Perseus 4.91 at 512 on RTX PRO 6000, open source." width="707"></a>
+  <a href="assets/paper-tables-llama-dark.png#gh-dark-mode-only"><img src="assets/paper-tables-llama-dark.png#gh-dark-mode-only" alt="Encrypted Llama-3-8B. Prefill of a 128-token prompt, seconds. MOAI 3592.0 on H200, NEXUS 829.0 on 4 A100, Euston 484.0, STIP 406.6 (composed timings, amortized over a batch); Odin 366.4 on H100; Cerium 347.5 (replicated on RTX PRO 6000); Sylph 116.0 (composed); Perseus 53.6 on RTX PRO 6000, open source. Decode of one token, seconds per token at a context size. AR-HE 1569.0 at 32, ROSETTA 311.0 at 512, Cachemir 97.0 at 512, Sylph 31.0 at 128 (all composed timings); Perseus 4.91 at 512 on RTX PRO 6000, open source." width="707"></a>
   <br>
   <a href="assets/paper-tables-gemma-light.png#gh-light-mode-only"><img src="assets/paper-tables-gemma-light.png#gh-light-mode-only" alt="Encrypted Gemma-2-2B. Perseus prefill of a 128-token prompt 29.7 s, decode of one token 5.23 s at a 512-token context, on RTX PRO 6000, open source." width="707"></a>
   <a href="assets/paper-tables-gemma-dark.png#gh-dark-mode-only"><img src="assets/paper-tables-gemma-dark.png#gh-dark-mode-only" alt="Encrypted Gemma-2-2B. Perseus prefill of a 128-token prompt 29.7 s, decode of one token 5.23 s at a 512-token context, on RTX PRO 6000, open source." width="707"></a>
@@ -124,7 +125,7 @@ table's times are with the placements kept.
 
 ```bash
 GPU=0 REMOTE=1 bash scripts/repro/llama_prefill128.sh   # Llama-3-8B, 128-token prefill on two GPUs
-GPU=0 REMOTE=1 PP=500 bash scripts/repro/llama_decode.sh  # Llama-3-8B, decode at a 512-token context on two GPUs
+GPU=0 REMOTE=1 PP=500 bash scripts/repro/llama_decode.sh --argmax  # Llama-3-8B, decode at a 512-token context on two GPUs
 ```
 
 ## Runtime
@@ -150,11 +151,12 @@ float64 model (`NODE`/`MEMS` bind it to the GPU's NUMA node); each runs the mode
 
 ```bash
 GPU=0 NODE=1 MEMS=1,2 bash scripts/repro/llama_prefill128.sh   # Llama-3-8B, 128-token prefill
-GPU=0 bash scripts/repro/llama_decode.sh                        # Llama-3-8B, decode up to a 512-token context
+GPU=0 bash scripts/repro/llama_decode.sh --argmax               # Llama-3-8B, decode up to a 512-token context
 GPU=0 bash scripts/repro/gpt2_decode_ctx.sh                     # GPT-2, decode up to a 512-token context
 GPU=0 bash scripts/repro/gpt2_prefill128.sh                     # GPT-2, 128-token prefill to the first token
 GPU=0 bash scripts/repro/bert_base.sh                           # BERT-base, 128 tokens (SST-2)
 GPU=0 bash scripts/repro/vit_base.sh                            # ViT-B/16, four EuroSAT images
+GPU=0 bash scripts/repro/resnet18.sh                            # ResNet-18, 64 ImageNet images
 GPU=0 bash scripts/repro/resnet20.sh                            # ResNet-20, 64 CIFAR-10 images
 ```
 
@@ -194,6 +196,22 @@ GPU.
 - `tools/` the repo gate (`ci.sh`) and the route-table tool.
 - `assets/` the logos and the paper's result tables (`paper-tables.tex`, `results-table.tex`, rendered by
   `render.sh`).
+
+## Your own model
+
+```bash
+perseus verify Qwen/Qwen2.5-0.5B       # what Perseus has for a Hugging Face model, and what is missing
+perseus run Qwen/Qwen2.5-0.5B          # run it encrypted and print the receipt
+perseus implement Qwen/Qwen3-0.6B      # fit, check and plan what is missing (experimental)
+```
+
+The receipt gives the bits of the weakest key, the agreement with the plaintext model on fresh inputs, the seconds,
+the GPU memory and the command that reproduces it. The commands cover decoders of the Llama kind and BERT; the other
+models run from [`scripts/repro/`](scripts/repro/).
+
+When a model needs new code, `implement` hands it to an agent on your own Claude or ChatGPT subscription or API key.
+To add a model to Perseus, open a pull request with the
+[new-model template](.github/PULL_REQUEST_TEMPLATE/new_model.md).
 
 ## Python API
 
@@ -240,7 +258,7 @@ step needs and its weights; `python/perseus/impl/__init__.py` describes the modu
 ## Pipeline
 
 The complete sequence for GPT-2 on the 32-bit parameters, from the weights to an encrypted run.
-Llama-3 follows the same steps with `python/perseus/examples/llama/make_plan.sh`. The BERT and ViT
+Llama-3 follows the same steps with `python/perseus/decoder/make_plan.sh`. The BERT and ViT
 plans ship ready to run. Every file a step produces is already in the repository, so any step can
 be skipped.
 
