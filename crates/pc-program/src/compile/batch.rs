@@ -10,9 +10,9 @@
 //! replay runs them as one complex refresh (pc-gpu `BtsRoute::run_pair`), each member keeping its own CF. `Schedule::Siblings` pulls them together from further
 //! apart than other siblings (`pull_pairs`).
 //! Streamed-weight sums over one set of term ciphertexts (`PC_COEFF_GROUP`, the baby steps a BSGS linear's giant
-//! steps share) batch last, up to `coeff_group()` members: the replay runs them chunk by chunk across the members
+//! steps share) batch last, up to `pc_shadow::coeff_group()` members: the replay runs them chunk by chunk across the members
 //! (pc-gpu `CoeffRowsDevice::sum_group`), a chunk's term ciphertexts read from memory once.
-use crate::program::{BatchReport, Kind, KindCount, Op, Pairing, Program, VarId};
+use crate::program::{dense_cap, dense_cf, plain_dense, BatchReport, Kind, KindCount, Op, Pairing, Program, VarId};
 use pc_shadow::Route;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -34,12 +34,6 @@ fn cap(p: &Program, op: &Op, k_max: usize, pair: Option<Pairing>) -> usize {
     } else {
         k_max
     }
-}
-
-/// PC_COEFF_GROUP: the most streamed-weight sums over one term set batched together (default 8; 0 / 1 = off).
-pub fn coeff_group() -> usize {
-    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *V.get_or_init(|| std::env::var("PC_COEFF_GROUP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(8))
 }
 
 /// The batching key of a single op: None = never batched; `pass` = None accepts every class.
@@ -64,6 +58,10 @@ fn key(p: &Program, op: &Op, pass: Option<usize>, cf_free: bool, pair: Option<Pa
                 // a pair member keeps its own CF (its pre- and post-factor); prescale and offset are not replayed
                 r.cf = None;
                 format!("pair|{r:?}")
+            } else if dense_cf() && plain_dense(&r) {
+                // each member keeps its own CF (`BtsRoute::run_members`); prescale and offset are not replayed
+                r.cf = None;
+                format!("dense|{r:?}")
             } else {
                 if cf_free {
                     // the correction factor as a per-member constant of the batched EvalMod
@@ -170,11 +168,17 @@ pub enum Schedule {
 /// With a remote refresh device (PC_REMOTE_DEVICE), `pull` also gathers the siblings of dense shipped-order refreshes
 /// (not StC-first): one device runs those one ciphertext at a time, but a remote device splits their batches
 /// (`dense_batch`), so independent chains' refreshes meeting in one batch run half on each device. `PC_PULL_DENSE`:
-/// on by default (faster or equal on every model measured), `0` / `off` = off.
+/// on by default (faster or equal on every model measured), `0` / `off` = off, `one` = on without a remote device too
+/// (with PC_DENSE_BATCH=1, which runs such a batch as one: the Llama prefill's 8 softmax refreshes per block).
 pub fn pull_dense() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| {
-        std::env::var("PC_REMOTE_DEVICE").is_ok_and(|v| !v.trim().is_empty()) && !matches!(std::env::var("PC_PULL_DENSE").as_deref().map(str::trim), Ok("0") | Ok("off"))
+        // `one`: on one device too (off by default: worth it only where a batch is cheaper per ciphertext)
+        match std::env::var("PC_PULL_DENSE").as_deref().map(str::trim) {
+            Ok("one") => true,
+            Ok("0") | Ok("off") => false,
+            _ => std::env::var("PC_REMOTE_DEVICE").is_ok_and(|v| !v.trim().is_empty()),
+        }
     })
 }
 
@@ -219,10 +223,16 @@ pub fn batch(p: &mut Program, k_max: u32, schedule: Schedule, cf_free: bool, pai
             Schedule::Lockstep => lockstep(p, k, cf_free, pair),
         }
     }
-    if coeff_group() > 1 {
-        one_pass(p, 4, coeff_group(), cf_free, pair);
+    if pc_shadow::coeff_group() > 1 {
+        coeff_groups(p, pc_shadow::coeff_group());
     }
     p.batch_report = report(p, k_max, pair.filter(|_| k > 1));
+}
+
+/// Streamed-weight sums over the same term ciphertexts in the same order (the giant steps of one product) batched, up to
+/// `k` a batch: the replay runs them together (pc-gpu `CoeffRowsDevice::sum_group`).
+pub fn coeff_groups(p: &mut Program, k: usize) {
+    one_pass(p, 4, k, false, None);
 }
 
 /// `Schedule::Siblings`' grouping pass (see there).
@@ -273,6 +283,8 @@ fn pull(p: &mut Program, k: usize, rr_k: usize, cf_free: bool, pair: Option<Pair
         let mut members = vec![i];
         let k_max = match ops[i].as_ref().map(|o| &o.kind) {
             Some(Kind::MultRescale { .. }) => rr_k.min(k),
+            // a dense refresh gathers no more siblings than its launch takes (fewer chain states alive)
+            Some(Kind::Bootstrap(s)) if plain_dense(&p.bts_sites[*s as usize].route) => k.min(PULL_K).min(dense_cap()),
             _ => k.min(PULL_K),
         };
         if let Some(k) = &keys[i] {
@@ -319,6 +331,87 @@ fn pull(p: &mut Program, k: usize, rr_k: usize, cf_free: bool, pair: Option<Pair
         }
     }
     p.ops = out;
+}
+
+/// `PC_PULL_KS=1` (default 0 = off): `pull_ks` after the batching.
+pub fn pull_ks_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| matches!(std::env::var("PC_PULL_KS").as_deref().map(str::trim), Ok("1") | Ok("on")))
+}
+
+/// How far ahead `pull_ks` looks, and the ops one sibling may bring forward.
+const KS_WINDOW: usize = 128;
+const KS_OPS: usize = 64;
+
+/// Conjugations and products left alone by the batching, joined with independent siblings of the same key further on: the
+/// sibling and the ops it waits for come forward to the first one. Left as they are: conjugations inside a rotation
+/// accumulation, and siblings that would move a refresh or change the order of the streamed-weight sums. The values are the
+/// same, only the order and the slots change. Returns the key switches joined.
+pub fn pull_ks(p: &mut Program, k_max: usize) -> usize {
+    let k_max = k_max.min(PULL_K);
+    let n = p.ops.len();
+    let mut acc = vec![false; n];
+    for ((a, b), ..) in p.rot_acc_chains() {
+        acc[a..b].fill(true);
+    }
+    let keys: Vec<Option<String>> = p
+        .ops
+        .iter()
+        .enumerate()
+        .map(|(i, o)| match o.kind {
+            Kind::Conjugate if !acc[i] => key(p, o, None, false, None),
+            Kind::Mult | Kind::Square | Kind::MultRescale { .. } => key(p, o, None, false, None),
+            _ => None,
+        })
+        .collect();
+    let mut prod: HashMap<VarId, usize> = HashMap::new();
+    for (i, op) in p.ops.iter().enumerate() {
+        for v in op.all_outs() {
+            prod.insert(v, i);
+        }
+    }
+    let preds: Vec<Vec<usize>> = p.ops.iter().map(|o| o.all_ins().iter().filter_map(|v| prod.get(v).copied()).collect()).collect();
+    let refresh: Vec<bool> = p.ops.iter().map(|o| o.members().iter().any(|m| matches!(m.kind, Kind::Bootstrap(_) | Kind::Finish { .. }))).collect();
+    let sum: Vec<bool> = p.ops.iter().map(|o| o.members().iter().any(|m| matches!(m.kind, Kind::CoeffSum { .. }))).collect();
+    let mut ops: Vec<Option<Op>> = std::mem::take(&mut p.ops).into_iter().map(Some).collect();
+    let (mut done, mut out, mut joined) = (vec![false; n], Vec::with_capacity(n), 0);
+    for i in 0..n {
+        if done[i] {
+            continue;
+        }
+        done[i] = true;
+        let mut members = vec![i];
+        for j in i + 1..n.min(i + 1 + KS_WINDOW) {
+            if members.len() >= k_max {
+                break;
+            }
+            if keys[i].is_none() || done[j] || keys[j] != keys[i] {
+                continue;
+            }
+            let Some((mut anc, _)) = unissued_ancestors(&preds, &members, j, &done, &ops, KS_OPS) else { continue };
+            anc.sort_unstable();
+            let last_sum = anc.iter().rev().find(|&&a| sum[a]).copied().unwrap_or(0);
+            if anc.iter().any(|&a| refresh[a]) || (i..last_sum).any(|a| sum[a] && !done[a] && anc.binary_search(&a).is_err()) {
+                continue;
+            }
+            for a in anc {
+                done[a] = true;
+                out.extend(ops[a].take());
+            }
+            done[j] = true;
+            members.push(j);
+        }
+        let mut m: Vec<Op> = members.iter().filter_map(|&j| ops[j].take()).collect();
+        if m.len() == 1 {
+            out.append(&mut m);
+        } else {
+            joined += m.len();
+            let origin = m[0].origin.clone();
+            out.push(Op { kind: Kind::Batched(m), ins: vec![], outs: vec![], pre: vec![], origin, inplace: false });
+        }
+    }
+    p.ops = out;
+    joined
 }
 
 /// `Schedule::Siblings`' refresh pairs, before `pull`: the refreshes `pr` takes are matched, then each pair is issued

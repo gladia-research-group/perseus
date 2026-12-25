@@ -3,6 +3,7 @@
 // (EwArgs, PtDotArgs).
 #pragma once
 #include "arith.cuh"
+#include "tune.cuh"
 
 namespace pc {
 namespace elem {
@@ -10,10 +11,12 @@ constexpr int BX = 256;
 
 template <class W>
 __global__ void ew_add(EwArgs A) {
+    const DepScope dep;
     const int row = rs_row(A.rs, blockIdx.y);
     const int c = blockIdx.z / A.nparts, part = blockIdx.z % A.nparts;
     const W p = (W)A.pr[row].p;
     const int i = (blockIdx.x * BX + threadIdx.x) * 4;
+    dep.wait();
     const V4<W> x = load4<W>(at<W>(A.a, c, part, row) + i), y = load4<W>(at<W>(A.b, c, part, row) + i);
     W r[4];
 #pragma unroll
@@ -23,11 +26,13 @@ __global__ void ew_add(EwArgs A) {
 
 template <class W>
 __global__ void ew_scale(EwArgs A) {
+    const DepScope dep;
     const int row = rs_row(A.rs, blockIdx.y);
     const int c = blockIdx.z / A.nparts, part = blockIdx.z % A.nparts;
     const W p = (W)A.pr[row].p;
     const int i = (blockIdx.x * BX + threadIdx.x) * 4;
     W* o = at<W>(A.out, c, part, row) + i;
+    dep.wait();
     if (A.zero_p && (int)blockIdx.y >= A.rs.nq) {
         store4<W>(o, 0, 0, 0, 0);
         return;
@@ -39,11 +44,13 @@ __global__ void ew_scale(EwArgs A) {
 
 template <class W>
 __global__ void ew_sub_mul(EwArgs A) {
+    const DepScope dep;
     const int row = rs_row(A.rs, blockIdx.y);
     const int c = blockIdx.z / A.nparts, part = blockIdx.z % A.nparts;
     const W p = (W)A.pr[row].p;
     const int i = (blockIdx.x * BX + threadIdx.x) * 4;
     const W s = ((const W*)A.sc)[row], ss = ((const W*)A.scs)[row];
+    dep.wait();
     const V4<W> x = load4<W>(at<W>(A.a, c, part, row) + i), y = load4<W>(at<W>(A.b, c, part, row) + i);
     W r[4];
 #pragma unroll
@@ -53,18 +60,40 @@ __global__ void ew_sub_mul(EwArgs A) {
 
 template <class W>
 __global__ void ew_copy(EwArgs A) {
+    const DepScope dep;
     const int row = rs_row(A.rs, blockIdx.y);
     const int c = blockIdx.z / A.nparts, part = blockIdx.z % A.nparts;
     const int i = (blockIdx.x * BX + threadIdx.x) * 4;
+    dep.wait();
     const V4<W> x = load4<W>(at<W>(A.a, c, part, row) + i);
     store4<W>(at<W>(A.out, c, part, row) + i, x.v[0], x.v[1], x.v[2], x.v[3]);
 }
 
+// ew_copy with sub = 2 (tests): out holds, per part and row, 4 words of u32: slots whose words of a and b differ (added on), the
+// lowest and one past the highest of them (min and max: the caller's first values are ~0 and 0), and 0
+template <class W>
+__global__ void ew_diff(EwArgs A) {
+    const int row = rs_row(A.rs, blockIdx.y), c = blockIdx.z / A.nparts, part = blockIdx.z % A.nparts;
+    const int i = (blockIdx.x * BX + threadIdx.x) * 4;
+    const V4<W> x = load4<W>(at<W>(A.a, c, part, row) + i), y = load4<W>(at<W>(A.b, c, part, row) + i);
+    uint32_t* const o = (uint32_t*)A.out.base + 4 * ((size_t)blockIdx.z * gridDim.y + blockIdx.y);
+#pragma unroll
+    for (int w = 0; w < 4; ++w)
+        if (x.v[w] != y.v[w]) {
+            atomicAdd(o, 1u);
+            atomicMin(o + 1, (uint32_t)(i + w));
+            atomicMax(o + 2, (uint32_t)(i + w + 1));
+        }
+}
+
+
 template <class W>
 __global__ void ew_many(EwManyArgs A) {
+    const DepScope dep;
     const int j = blockIdx.z;
     const W p = (W)A.pr[blockIdx.y].p;
     const size_t i = (size_t)blockIdx.y * N + (blockIdx.x * BX + threadIdx.x) * 4;
+    dep.wait();
     const V4<W> x = load4<W>((const W*)A.a[j] + i);
     W r[4] = {x.v[0], x.v[1], x.v[2], x.v[3]};
     if (A.b[j]) {
@@ -121,27 +150,36 @@ inline dim3 ew_grid(const EwArgs* a) { return dim3(N / (4 * BX), a->rs.nq + a->r
 
 template <class W>
 int add_l(const EwArgs* a, cudaStream_t s) {
+    const DepLaunch dep(tune().dep & 4);
     ew_add<W><<<ew_grid(a), BX, 0, s>>>(*a);
     return (int)cudaGetLastError();
 }
 template <class W>
 int scale_l(const EwArgs* a, cudaStream_t s) {
+    const DepLaunch dep(tune().dep & 4);
     ew_scale<W><<<ew_grid(a), BX, 0, s>>>(*a);
     return (int)cudaGetLastError();
 }
 template <class W>
 int sub_mul_l(const EwArgs* a, cudaStream_t s) {
+    const DepLaunch dep(tune().dep & 4);
     ew_sub_mul<W><<<ew_grid(a), BX, 0, s>>>(*a);
     return (int)cudaGetLastError();
 }
 template <class W>
 int copy_l(const EwArgs* a, cudaStream_t s) {
+    if (a->sub == 2) {
+        ew_diff<W><<<ew_grid(a), BX, 0, s>>>(*a);
+        return (int)cudaGetLastError();
+    }
+    const DepLaunch dep(tune().dep & 4);
     ew_copy<W><<<ew_grid(a), BX, 0, s>>>(*a);
     return (int)cudaGetLastError();
 }
 template <class W>
 int many_l(const EwManyArgs* a, cudaStream_t s) {
     if (a->n < 1 || a->n > PC_EWM_MAX) return -1;
+    const DepLaunch dep(tune().dep & 4);
     ew_many<W><<<dim3(N / (4 * BX), a->nrows, a->n), BX, 0, s>>>(*a);
     return (int)cudaGetLastError();
 }

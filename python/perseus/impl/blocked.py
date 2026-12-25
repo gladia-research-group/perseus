@@ -353,17 +353,23 @@ def norm_blocked(rt, Xs, cfg, ch: Chunks, B: Blocks, rms: bool = False, max_peri
         V = None
         eps = np.zeros(N)
         mid = (dr if rms else 1.0) * 0.5 * (cfg.cheb_lo + cfg.cheb_hi) if cfg.cheb_coeffs else 1.0
+        # PF_NORM_FOLD=1: V arrives as the seed's own variable on [-1, 1], one level less (a Newton step reads V itself)
+        fold = getattr(ops, "pf_norm_fold", False) and cfg.cheb_nr_iters <= 0 and bool(cfg.cheb_coeffs)
+        slope = 2.0 / ((dr if rms else 1.0) * (cfg.cheb_hi - cfg.cheb_lo)) if fold else 1.0
         for k, (_g, _h, cs, _x, st) in enumerate(grp):
-            sc = 1.0 if rms or zl else 1.0 / dr
+            sc = slope * (1.0 if rms or zl else 1.0 / dr)
             m = rt.mult_mask(st, ("bl.nreg", R, k, sc), lambda R=R, k=k, sc=sc: _region(N, t, R, k, sc))
             V = m if V is None else ops.add(V, m)
             e = [(dr if rms else 1.0) * cfg.epsilon * c_ * c_ for c_ in cs]
             eps += np.where((np.arange(N) // t) % R == k, lanes_periodic(N, t, e, mid), 0.0)
         for k in range(len(grp), R):
             eps += _region(N, t, R, k, mid)
-        V = rt.add_mask(V, ("bl.neps", rms, R, tuple(x[2] for x in grp), cfg.epsilon), lambda eps=eps: eps)
+        if fold:
+            eps = slope * (eps - mid)
+        V = rt.add_mask(V, ("bl.neps", rms, R, tuple(x[2] for x in grp), cfg.epsilon) + ((slope, mid) if fold else ()),
+                        lambda eps=eps: eps)
         V = ops.tag_reduce(V, R * t)
-        lo, hi = (dr * cfg.cheb_lo, dr * cfg.cheb_hi) if rms else (cfg.cheb_lo, cfg.cheb_hi)
+        lo, hi = (-1.0, 1.0) if fold else (dr * cfg.cheb_lo, dr * cfg.cheb_hi) if rms else (cfg.cheb_lo, cfg.cheb_hi)
         if not (cfg.cheb_coeffs and ops.ln_cheb):
             raise ValueError("norm_blocked: needs the Chebyshev inverse-sqrt seed (LN_CHEB=1, cheb_* config)")
         init = eval_chebyshev(ops, V, cfg.cheb_coeffs, lo, hi)
@@ -441,8 +447,9 @@ def attention_blocked(rt, Q, K, V, cfg, ch: Chunks, B: Blocks, rope=None, prefix
             outs.append([None] * len(Q))
             continue
         pre = prefixes[k] if prefixes is not None else None
+        gcfg = cfg.heads(k * B.hg, k * B.hg + B.group_dims(k).H_real) if cfg.shift_vec else cfg
         outs.append(prefill_attention(sub_rt(rt, B, k), [q[k] for q in Q], [x[k] for x in K], [x[k] for x in V],
-                                      cfg, ch, rope=rope, prefix=pre, score_map=score_map))
+                                      gcfg, ch, rope=rope, prefix=pre, score_map=score_map))
     ops = rt.ops
     res = []
     for g in range(len(Q)):

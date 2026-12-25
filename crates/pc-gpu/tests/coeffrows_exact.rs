@@ -96,7 +96,7 @@ fn sums(dev: &Device, cases: &[Case], paths: &[(i32, i32)], refs: &[usize], keep
             ct: [std::ptr::null(); COEFF_MAXT],
             outs: [std::ptr::null_mut(); COEFF_MAXM],
             m: 0,
-            pad2: 0,
+            lazy: 0,
         };
         for i in 0..c.terms {
             let t = ((first + i) * 7 + 3) % COEFF_MAXT;

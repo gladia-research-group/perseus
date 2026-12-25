@@ -373,7 +373,7 @@ pub fn acc_round<W: DevWord, M: DevStrategy<W>>(
     x: &mut Ct<'_, W>,
     steps: &[i64],
 ) -> Result<()> {
-    use crate::ks::{self, DotIo, DotRows};
+    use crate::ks::{self, DotIo};
     let (k, m) = (x.k(), steps.len());
     let in_place = g.reads_in_place(kc.source);
     let staged = !in_place && (kc.source != KskSource::Cached || g.needs_stage() || !g.has_a());
@@ -391,9 +391,9 @@ pub fn acc_round<W: DevWord, M: DevStrategy<W>>(
     let sum = g.dot_sums::<W>(k, in_place);
     let c0_mode = if sum { 1 | pc_kernels::KS_SUM } else { 1 };
     let io = DotIo { c1: va.part::<W>(1).base, c0: va.base, ct_stride: va.ct_stride, out: ext0.base, part_stride: lay.poly_words() as u64, out_ct_stride: cw, out_rot_stride: k as u64 * cw, c0_mode };
-    ks::dot(ctx, &ex.compute, kc.plans, &ex.ks, g, 0, m, k, top, DotRows::All, io, in_place)?;
+    let join = ks::dot_for_moddown(ctx, ex, kc.plans, g, m, k, top, io, in_place)?;
     let n = if sum { 1 } else { m };
-    ks::moddown_sum_to(ctx, &ex.compute, kc.plans, &mut ex.ks.ext, n, k, &mut ex.ks.conv, View::of(&x.buf, 0), ks::MdOut::Add, k, top)?;
+    ks::moddown_sum_to_j(ctx, &ex.compute, kc.plans, &mut ex.ks.ext, n, k, &mut ex.ks.conv, View::of(&x.buf, 0), ks::MdOut::Add, k, top, join)?;
     x.meta = sh.rotate_sum(&x.meta, steps).out;
     Ok(())
 }
@@ -410,7 +410,7 @@ pub fn acc_round_sparse<W: DevWord, M: DevStrategy<W>>(
     x: &mut Ct<'_, W>,
     steps: &[i64],
 ) -> Result<()> {
-    use crate::ks::{self, DotIo, DotRows};
+    use crate::ks::{self, DotIo};
     let (k, m) = (x.k(), steps.len() + 1);
     let in_place = g.reads_in_place(kc.source);
     let staged = !in_place && (kc.source != KskSource::Cached || g.needs_stage() || !g.has_a());
@@ -427,9 +427,9 @@ pub fn acc_round_sparse<W: DevWord, M: DevStrategy<W>>(
     let sum = g.dot_sums::<W>(k, in_place);
     let c0_mode = if sum { 1 | pc_kernels::KS_SUM } else { 1 };
     let io = DotIo { c1: va.part::<W>(1).base, c0: va.base, ct_stride: va.ct_stride, out: ext0.base, part_stride: lay.poly_words() as u64, out_ct_stride: cw, out_rot_stride: k as u64 * cw, c0_mode };
-    ks::dot(ctx, &ex.compute, kc.plans, &ex.ks, g, 0, m, k, top, DotRows::All, io, in_place)?;
+    let join = ks::dot_for_moddown(ctx, ex, kc.plans, g, m, k, top, io, in_place)?;
     let n = if sum { 1 } else { m };
-    ks::moddown_sum_to(ctx, &ex.compute, kc.plans, &mut ex.ks.ext, n, k, &mut ex.ks.conv, View::of(&x.buf, 0), ks::MdOut::Set, k, top)?;
+    ks::moddown_sum_to_j(ctx, &ex.compute, kc.plans, &mut ex.ks.ext, n, k, &mut ex.ks.conv, View::of(&x.buf, 0), ks::MdOut::Set, k, top, join)?;
     x.meta = sh.rotate_sum(&x.meta, steps).out;
     Ok(())
 }

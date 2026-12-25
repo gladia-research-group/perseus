@@ -4,7 +4,7 @@ use super::cost::cost;
 use super::held::{held_room, held_share, NO_HOME};
 use super::search::{owner_place, place, search};
 use super::sim::{holder, runs_on, simulate, Groups};
-use super::{bts_mode, dma, dup_id, dup_of, hinted, own_lazy, place_mode, search_on, splitk, unit_split, ReplicaSched, XCopy, MAX_DEVS, MIN_GAIN_MS};
+use super::{batch_whole, bts_mode, dma, dup_id, dup_of, hinted, own_lazy, place_mode, prefill_cost, search_on, splitk, unit_split, ReplicaSched, XCopy, MAX_DEVS, MIN_GAIN_MS};
 use crate::bind::{Bound, StepOp, UnitKind, NONE};
 use crate::schedule::rw;
 use pc_gpu::bts::RouteKind;
@@ -167,6 +167,12 @@ fn shares<W: DevWord>(b: &Bound<'_, W>, lo: usize, own: &[(u32, u8)], devs: usiz
         _ => 0,
     };
     if devs == 2 {
+        // PC_FINISH_ODD=far: a finish's shares as its outputs are dealt
+        if let (true, false, StepOp::Finish { f }) = (pc_gpu::matmul::pcmm::finish_odd_far() || prefill_cost(), own.is_empty(), &b.steps[lo].op) {
+            let n = b.finishes.get(*f as usize).map_or(1, |fs| fs.outs.len().max(1)) as f64;
+            let there = (own.len() as f64 / n).min(1.0);
+            return vec![1.0 - there, there];
+        }
         let there = if unit_split() && k >= 2 { (k / 2) as f64 / k as f64 } else { 0.5 };
         return vec![1.0 - there, there];
     }
@@ -198,7 +204,7 @@ fn movable<W: DevWord>(b: &Bound<'_, W>, i: usize, holds: &dyn Fn(RouteKind) -> 
     let unit = b.unit_of.get(i).filter(|&&u| u != NONE).map(|&u| &b.units[u as usize]);
     if let Some(u) = unit {
         match &u.kind {
-            UnitKind::Refresh { .. } => return false,
+            UnitKind::Refresh { kind, .. } => return batch_whole() && holds(*kind),
             // a refresh pair whole on the replica (PC_REPLICA_BTS: the remote device's compute stream runs it)
             UnitKind::Pair { kind, .. } => return bts_mode() & 2 != 0 && holds(*kind),
             UnitKind::MultPtAdd { pt, .. } if !pt_ok(*pt) => return false,
@@ -251,7 +257,7 @@ pub fn plan<W: DevWord>(b: &Bound<'_, W>, x: &PlanInputs<'_>) -> ReplicaSched {
     let grw: Vec<(Vec<u32>, Vec<u32>)> = gs.iter().map(|&g| group_rw(b, g, ns)).collect();
     let gc: Vec<f64> = gs.iter().map(|&(lo, hi)| (lo..hi).map(|j| cost(b, j)).sum()).collect();
     let unit_at = |lo: usize| b.unit_of.get(lo).filter(|&&u| u != NONE).map(|&u| &b.units[u as usize]);
-    let splits = |lo: usize| matches!(b.steps[lo].op, StepOp::Finish { .. }) || unit_at(lo).is_some_and(|u| matches!(u.kind, UnitKind::Refresh { .. }));
+    let splits = |lo: usize| matches!(b.steps[lo].op, StepOp::Finish { .. }) || !batch_whole() && unit_at(lo).is_some_and(|u| matches!(u.kind, UnitKind::Refresh { .. }));
     // ownership: the slots a lane-0 group (a finish, a split refresh batch) leaves on a helper
     let gown: Vec<Vec<(u32, u8)>> = gs.iter().enumerate().map(|(k, &(lo, _))| if splits(lo) { owned(lo).into_iter().filter(|o| grw[k].1.contains(&o.0)).collect() } else { vec![] }).collect();
     let share: Vec<Vec<f64>> = gs.iter().zip(&gown).map(|(&(lo, _), o)| if splits(lo) { shares(b, lo, o, devs) } else { vec![] }).collect();
@@ -648,11 +654,14 @@ pub fn plan<W: DevWord>(b: &Bound<'_, W>, x: &PlanInputs<'_>) -> ReplicaSched {
         let d = d0;
         let f = if is_fin {
             // a share on each device after its inputs
-            let at = arrive(0, &valid, &ready);
+            let (at, t0) = (arrive(0, &valid, &ready), t[0]);
             let mut end = 0.0f64;
             for (e, h) in shares(b, i, &own, devs).into_iter().enumerate().filter(|&(e, h)| e == 0 || h > 0.0) {
-                t[e] = t[e].max(at) + c * h;
+                t[e] = t[e].max(if e > 0 && prefill_cost() { t0.max(at) } else { at }) + c * h;
                 end = end.max(t[e]);
+            }
+            if prefill_cost() {
+                t[0] = end;
             }
             end
         } else {

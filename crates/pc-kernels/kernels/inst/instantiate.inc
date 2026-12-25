@@ -21,10 +21,15 @@ namespace {
 #include "../keygen.cuh"
 #include "../bts.cuh"
 #include "../spru.cuh"
-#include "../pcmm.cuh"
+#include "../pcmmfast.cuh"
 #include "../tfhe.cuh"
-#include "../ccmm.cuh"
+#include "../ccmmfast.cuh"
 #include "../coeffrows.cuh"
+#include "../coeffmany.cuh"
+#include "../kspairs.cuh"
+#include "../ntt_conv.cuh"
+#include "../ks_mid.cuh"
+#include "../fpred.cuh"
 
 using W = PC_W;
 using MM = pc::PC_MM<W>;
@@ -44,11 +49,11 @@ extern "C" const KernelTable* PC_TABLE() {
         &pc::elem::sub_mul_l<W>,
         &pc::elem::copy_l<W>,
         &pc::elem::pt_dot_l<W, MM>,
-        &pc::ks::dot_l<W, MM>,
-        &pc::ks::regen_l<W, MM>,
+        &pc::fpred::dot<W, MM>,
+        &pc::fpred::regen<W, MM>,
         &pc::ks::expand_l<W, MM>,
-        &pc::cts::launch<W, MM>,
-        &pc::em::tensor_l<W, MM>,
+        &pc::fpred::stage<W, MM>,
+        &pc::fpred::tensor<W, MM>,
         &pc::em::md_epilogue_l<W>,
         &pc::em::wsum_l<W>,
         &pc::em::add_const_l<W>,
@@ -65,10 +70,10 @@ extern "C" const KernelTable* PC_TABLE() {
         &pc::spru::extract<W>,
         &pc::spru::fft_pass,
         &pc::spru::scatter<W>,
-        &pc::cts::launch_regen<W, MM>,
-        &pc::ks::key_l<W, MM>,
-        &pc::pcmm::launch<W>,
-        &pc::ccmm::launch<W>,
+        &pc::fpred::stage_regen<W, MM>,
+        &pc::fpred::key<W, MM>,
+        &pc::pcmmf::launch_any<W>,
+        &pc::ccmmf::launch_any<W>,
         &pc::em::wsum_k_l<W>,
         &pc::em::combine_to_l<W>,
         &pc::em::md_epilogue_to_l<W>,
@@ -81,13 +86,17 @@ extern "C" const KernelTable* PC_TABLE() {
         &pc::em::wsum_multi_l<W>,
         &pc::bconv::launch_wide<W, MM>,
         &pc::tfhe::launch,
-        &pc::em::tensor_sum_l<W, MM>,
+        &pc::fpred::tensor_sum<W, MM>,
         &pc::em::tensor_multi_l<W, MM>,
         &pc::em::tensor_seeded_l<W, MM>,
         &pc::elem::many_l<W>,
         &pc::em::submul_many_l<W, MM>,
         &pc::ks::pack_split_l<W>,
         &pc::ks::pack_dot_l<W, MM>,
+        &pc::coeffmany::launch<W, MM>,
+        &pc::kspairs::launch<W, MM>,
+        &pc::convntt::launch<W, MM>,
+        &pc::ksmid::launch<W, MM>,
     };
     return &T;
 }

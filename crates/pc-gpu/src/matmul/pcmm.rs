@@ -107,6 +107,27 @@ pub fn chunk_rows(rows_out: usize, cols: usize, nw: usize, budget: usize) -> usi
     (rc / 256 * 256).max(256).min(rows_out)
 }
 
+/// Digits of x mod q0 q1 <= 2^56 in the joint form (PC_TUNE_PCMM_JOINT).
+const JOINT: usize = 7;
+/// Rows per GEMM chunk of the joint form: as many as the accumulators of `chunk_rows` hold with its JOINT - 1 + nw planes of
+/// `cols` (at least as many rows).
+fn chunk_rows_joint(rows_out: usize, cols: usize, nw: usize, budget: usize) -> usize {
+    let g = 2 * (3 + nw) * chunk_rows(rows_out, cols, nw, budget);
+    (g / (JOINT - 1 + nw) / 256 * 256).min(rows_out)
+}
+/// The joint form's GEMMs of one chunk, in order: (first digit, digits, weight plane, accumulate). Digit t of plane u adds to
+/// exponent t + u; the last plane's top digits come first so that they and plane 0 write every exponent before a sum reads it.
+fn joint_gemms(nw: usize) -> Vec<(usize, usize, usize, bool)> {
+    let mut v = vec![(0, JOINT, 0, false)];
+    if nw > 1 {
+        let u = nw - 1;
+        v.push((JOINT - u, u, u, false));
+        v.push((0, JOINT - u, u, true));
+        v.extend((1..u).map(|u| (0, JOINT, u, true)));
+    }
+    v
+}
+
 /// Element counts of the engine's work buffers for a set of shapes.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Sizes {
@@ -172,14 +193,15 @@ impl<'a> DevPcmmKeys<'a> {
     pub fn bytes(t: usize) -> Result<usize> {
         let r = Shape::new(t)?.r();
         let u = |n: usize| Arena::bytes_for::<u32>(n);
-        Ok(2 * u(B * N) + 2 * u(B * N1) + 2 * u(L * B * 2 * N) + u(r * L * B * 2 * N1))
+        let tables = if super::fast_pcmm() { 2 } else { 1 };
+        Ok(2 * u(tables * B * N) + 2 * u(tables * B * N1) + 2 * u(L * B * 2 * N) + u(r * L * B * 2 * N1))
     }
 
     /// Upload `k` (NTT forms computed on the host; setup, synchronous on `s`).
     pub fn upload(arena: &'a Arena, s: &Stream<Compute>, k: &PcmmKeys) -> Result<Self> {
         let t16 = k.tables(N)?;
         let t12 = k.tables(N1)?;
-        let cat = |tabs: &[NttTab; B], inv: bool| -> Vec<u32> { tabs.iter().flat_map(|t| if inv { t.ipsi.clone() } else { t.psi.clone() }).collect() };
+        let cat = |tabs: &[NttTab; B], inv: bool| super::table_words(tabs, inv, super::fast_pcmm());
         let primes = [k.primes[0] as u32, k.primes[1] as u32, k.primes[2] as u32];
         Ok(DevPcmmKeys {
             t: k.shape.t,
@@ -199,13 +221,15 @@ impl<'a> DevPcmmKeys<'a> {
         })
     }
 
-    fn tw(&self, n: usize, inverse: bool) -> (*const c_void, [u32; 3]) {
-        match (n == N, inverse) {
-            (true, false) => (self.tw16.vptr(), [0; 3]),
-            (true, true) => (self.itw16.vptr(), self.ninv16),
-            (false, false) => (self.tw12.vptr(), [0; 3]),
-            (false, true) => (self.itw12.vptr(), self.ninv12),
-        }
+    /// (twiddles, their companions or null, n^-1) of the transforms at degree n.
+    fn tw(&self, n: usize, inverse: bool) -> (*const c_void, *const c_void, [u32; 3]) {
+        let (t, ninv) = match (n == N, inverse) {
+            (true, false) => (&self.tw16, [0; 3]),
+            (true, true) => (&self.itw16, self.ninv16),
+            (false, false) => (&self.tw12, [0; 3]),
+            (false, true) => (&self.itw12, self.ninv12),
+        };
+        (t.vptr(), super::companions(t.dptr(), B * n, super::fast_pcmm()), ninv)
     }
 }
 
@@ -396,6 +420,8 @@ pub struct Pcmm<'a, 'lt, W: DevWord> {
     chain_mu: [u64; 4],
     inv_c: [u32; 8],
     lift: [u32; 2],
+    /// the digit GEMMs run on x mod q0 q1 (`joint_gemms`)
+    joint: bool,
 }
 
 impl<'a, 'lt, W: DevWord> Pcmm<'a, 'lt, W> {
@@ -471,22 +497,30 @@ impl<'a, 'lt, W: DevWord> Pcmm<'a, 'lt, W> {
         }
         let q23 = q[2..nsplit].iter().fold(1u128, |a, &x| a * x as u128);
         let lift = [(q23 % q[0] as u128) as u32, (q23 % q[1] as u128) as u32];
+        let joint = super::pcmm_joint() && q[0] as u128 * q[1] as u128 <= 1 << 56;
         let mut plans = GemmPlans::default();
         for s_ in &cfg.shapes {
             let lay = s_.lay()?;
             let (ri, ro) = (s_.rows_in()?, s_.rows_out()?);
             for cols in [N1, lay.np()] {
-                let rc = chunk_rows(ro, cols, s_.nw, cfg.g_budget);
+                let rc = if joint { chunk_rows_joint } else { chunk_rows }(ro, cols, s_.nw, cfg.g_budget);
                 let mut ns = vec![rc];
                 if ro % rc != 0 {
                     ns.push(ro % rc);
                 }
                 for n in ns {
+                    if joint {
+                        for (_, d, _, _) in joint_gemms(s_.nw) {
+                            let ldc = (JOINT - 1 + s_.nw) * cols;
+                            plans.ensure_into(lt_, (d * cols) as u64, n as u64, ri as u64, ldc as u64, cols as u64, cfg.max_algos, cfg.gemm_workspace)?;
+                        }
+                        continue;
+                    }
                     plans.ensure(lt_, 2 * cols as u64, n as u64, ri as u64, cfg.max_algos, cfg.gemm_workspace)?;
                 }
             }
         }
-        let mut me = Pcmm { cfg, keys: dk, plans, work, rows8, pow2, nsplit, chain4, chain_mu, inv_c, lift };
+        let mut me = Pcmm { cfg, keys: dk, plans, work, rows8, pow2, nsplit, chain4, chain_mu, inv_c, lift, joint };
         if me.cfg.autotune {
             me.autotune(dev, s)?;
         }
@@ -533,7 +567,34 @@ impl<'a, 'lt, W: DevWord> Pcmm<'a, 'lt, W> {
         let polys = outs * nl;
         let d = scratch;
         let acc = scratch.wrapping_add(L * B * polys * n);
-        let (q0, q1, pp) = (k.primes[0] as u64, k.primes[1] as u64, k.primes[2] as u64);
+        let (q0, q1) = (k.primes[0] as u64, k.primes[1] as u64);
+        let g = if n == N1 && k.primes.iter().all(|&p| p >= 1 << 26) { super::pcmm_ks().min(nl) } else { 0 };
+        if g > 0 {
+            // the partial sums take the digits' place (ceil(nl / g) outs <= polys)
+            let mut a = Self::kargs(k, op::KS_FWD, n);
+            a.i0 = outs as i32;
+            a.i1 = nl as i32;
+            a.i2 = g as i32;
+            a.y = x as *const c_void;
+            a.z = key as *const c_void;
+            a.x = d as *mut c_void;
+            a.tw = k.tw(n, false).0;
+            a.c[0] = invmod(q1 % q0, q0) as u32;
+            a.c[1] = invmod(q0 % q1, q1) as u32;
+            Self::launch(ctx, s, a)?;
+            let (itw, itws, ninv) = k.tw(n, true);
+            let mut a = Self::kargs(k, op::KS_INV, n);
+            a.count = (2 * B * outs) as i32;
+            a.i0 = outs as i32;
+            a.i1 = nl.div_ceil(g) as i32;
+            a.y = d as *const c_void;
+            a.x = acc as *mut c_void;
+            a.tw = itw;
+            a.z = itws;
+            a.c[..3].copy_from_slice(&ninv);
+            Self::launch(ctx, s, a)?;
+            return Self::mod_down(ctx, s, k, acc, res, n, outs);
+        }
         let mut a = Self::kargs(k, op::KS_DIGITS, n);
         a.count = polys as i32;
         a.y = x as *const c_void;
@@ -541,12 +602,13 @@ impl<'a, 'lt, W: DevWord> Pcmm<'a, 'lt, W> {
         a.c[0] = invmod(q1 % q0, q0) as u32;
         a.c[1] = invmod(q0 % q1, q1) as u32;
         Self::launch(ctx, s, a)?;
-        let (tw, _) = k.tw(n, false);
+        let (tw, tws, _) = k.tw(n, false);
         let mut a = Self::kargs(k, op::NTT, n);
         a.count = (L * B * polys) as i32;
         a.i0 = polys as i32;
         a.x = d as *mut c_void;
         a.tw = tw;
+        a.z = tws;
         Self::launch(ctx, s, a)?;
         let mut a = Self::kargs(k, op::KS_MAC, n);
         a.i0 = outs as i32;
@@ -555,14 +617,21 @@ impl<'a, 'lt, W: DevWord> Pcmm<'a, 'lt, W> {
         a.z = key as *const c_void;
         a.x = acc as *mut c_void;
         Self::launch(ctx, s, a)?;
-        let (itw, ninv) = k.tw(n, true);
+        let (itw, itws, ninv) = k.tw(n, true);
         let mut a = Self::kargs(k, op::INTT, n);
         a.count = (2 * B * outs) as i32;
         a.i0 = outs as i32;
         a.x = acc as *mut c_void;
         a.tw = itw;
+        a.z = itws;
         a.c[..3].copy_from_slice(&ninv);
         Self::launch(ctx, s, a)?;
+        Self::mod_down(ctx, s, k, acc, res, n, outs)
+    }
+
+    /// res [ab][2][outs][n] = acc [ab][3][outs][n] / P.
+    fn mod_down<M: DevStrategy<W>>(ctx: &Context<'_, W, M>, s: &Stream<Compute>, k: &DevPcmmKeys<'_>, acc: *const u32, res: *mut u32, n: usize, outs: usize) -> Result<()> {
+        let (q0, q1, pp) = (k.primes[0] as u64, k.primes[1] as u64, k.primes[2] as u64);
         let mut a = Self::kargs(k, op::MOD_DOWN, n);
         a.i0 = outs as i32;
         a.y = acc as *const c_void;
@@ -575,6 +644,9 @@ impl<'a, 'lt, W: DevWord> Pcmm<'a, 'lt, W> {
     /// Y [2][rows_out][cols] = W X mod q_i, X [2][rows_in][cols], W the digit planes.
     #[allow(clippy::too_many_arguments)]
     fn mod_gemm<M: DevStrategy<W>>(&mut self, ctx: &Context<'_, W, M>, s: &Stream<Compute>, k: &DevPcmmKeys<'_>, wd: *const i8, nw: usize, x: *const u32, y: *mut u32, rows_in: usize, rows_out: usize, cols: usize) -> Result<()> {
+        if self.joint {
+            return self.mod_gemm_joint(ctx, s, k, wd, nw, x, y, rows_in, rows_out, cols);
+        }
         let e_n = 3 + nw;
         let c2 = 2 * cols;
         let cin = rows_in * c2;
@@ -612,6 +684,52 @@ impl<'a, 'lt, W: DevWord> Pcmm<'a, 'lt, W> {
                 }
             }
             let mut a = Self::kargs(k, op::RECOMBINE, 0);
+            a.i0 = rcur as i32;
+            a.i1 = r0 as i32;
+            a.i2 = rows_out as i32;
+            a.i3 = cols as i32;
+            a.i4 = e_n as i32;
+            a.y = g as *const c_void;
+            a.x = y as *mut c_void;
+            Self::launch(ctx, s, a)?;
+            r0 += rcur;
+        }
+        Ok(())
+    }
+
+    /// `mod_gemm` on the seven digits of x mod q0 q1: W is one integer matrix for both primes, so W x mod q0 q1 gives both
+    /// residues. The digits lie one behind the other in A and the exponents side by side in C: one GEMM per weight plane
+    /// covers all seven digits (`joint_gemms`).
+    #[allow(clippy::too_many_arguments)]
+    fn mod_gemm_joint<M: DevStrategy<W>>(&mut self, ctx: &Context<'_, W, M>, s: &Stream<Compute>, k: &DevPcmmKeys<'_>, wd: *const i8, nw: usize, x: *const u32, y: *mut u32, rows_in: usize, rows_out: usize, cols: usize) -> Result<()> {
+        let e_n = JOINT - 1 + nw;
+        let (cin, cw) = (rows_in * cols, rows_out * rows_in);
+        let rc = chunk_rows_joint(rows_out, cols, nw, self.cfg.g_budget);
+        let w = &mut self.work;
+        if JOINT * cin > w.xd.len() || e_n * rc * cols > w.g.len() {
+            return Err(shape("pcmm gemm", format!("digits {} of {}, accumulators {} of {} (PcmmCfg::shapes)", JOINT * cin, w.xd.len(), e_n * rc * cols, w.g.len())));
+        }
+        let mut a = Self::kargs(k, op::DIGITS7, 0);
+        a.i0 = rows_in as i32;
+        a.i1 = cols as i32;
+        a.c[0] = invmod(k.primes[0] as u64 % k.primes[1] as u64, k.primes[1] as u64) as u32;
+        a.y = x as *const c_void;
+        a.x = w.xd.vptr_mut();
+        Self::launch(ctx, s, a)?;
+        let xd = w.xd.dptr() as *const i8;
+        let g = w.g.dptr_mut();
+        let mut r0 = 0;
+        while r0 < rows_out {
+            let rcur = rc.min(rows_out - r0);
+            for (t, d, u, acc) in joint_gemms(nw) {
+                let plan = self.plans.get_into((d * cols) as u64, rcur as u64, rows_in as u64, (e_n * cols) as u64)?;
+                // SAFETY: A = digits t..t + d (cin bytes each), B = weight plane u rows r0.. (rcur rows of rows_in), C =
+                // the exponents t + u.. of rcur rows of e_n cols int32, all inside buffers checked above / by the caller
+                unsafe {
+                    plan.run(s, xd.wrapping_add(t * cin), wd.wrapping_add(u * cw + r0 * rows_in), g.wrapping_add((t + u) * cols), acc, &mut w.gws)?;
+                }
+            }
+            let mut a = Self::kargs(k, op::RECOMBINE7, 0);
             a.i0 = rcur as i32;
             a.i1 = r0 as i32;
             a.i2 = rows_out as i32;
@@ -1221,7 +1339,20 @@ pub fn finish_groups_parts(drops: &[u32], batch: usize, batch_drops: bool, devic
 /// the rest on the other device), each half chunked into groups of `batch`, every group of this device before every
 /// group of the other. Returns the groups and how many of them (the last ones) go to the other device. Halving every
 /// class balances the two devices by cost whatever the classes' per-output costs (a class's outputs refresh alike).
+///
+/// `PC_FINISH_ODD=far` (default off until timed): an odd class's extra output goes to the device with the fewest
+/// outputs so far, the other one on a tie, instead of always here.
 pub fn finish_groups_split(drops: &[u32], batch: usize, batch_drops: bool) -> Result<(Vec<Vec<usize>>, usize)> {
+    split_groups(drops, batch, batch_drops, finish_odd_far())
+}
+
+/// `PC_FINISH_ODD=far` (see `finish_groups_split`).
+pub fn finish_odd_far() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PC_FINISH_ODD").is_ok_and(|v| v.trim() == "far"))
+}
+
+fn split_groups(drops: &[u32], batch: usize, batch_drops: bool, odd_far: bool) -> Result<(Vec<Vec<usize>>, usize)> {
     let whole = finish_groups(drops, batch, batch_drops)?;
     let b = batch.max(1);
     // the classes `finish_groups` batches together (one class when the drops are uniform or batching is per drop)
@@ -1229,7 +1360,7 @@ pub fn finish_groups_split(drops: &[u32], batch: usize, batch_drops: bool) -> Re
     if !(uniform || (b > 1 && batch_drops)) {
         // one output per group: the last half of the groups
         let n = whole.len();
-        return Ok((whole, n / 2));
+        return Ok((whole, if odd_far && n > 1 { n.div_ceil(2) } else { n / 2 }));
     }
     let mut classes: Vec<Vec<usize>> = Vec::new();
     let mut seen: Vec<u32> = Vec::new();
@@ -1244,8 +1375,13 @@ pub fn finish_groups_split(drops: &[u32], batch: usize, batch_drops: bool) -> Re
         }
     }
     let (mut here, mut far) = (Vec::new(), Vec::new());
+    let (mut n_here, mut n_there) = (0, 0);
     for ms in &classes {
-        let h = ms.len() - ms.len() / 2;
+        // a lone output stays here: a finish with nothing here is not a split one
+        let extra_far = odd_far && drops.len() > 1 && n_there <= n_here;
+        let h = if extra_far { ms.len() / 2 } else { ms.len() - ms.len() / 2 };
+        n_here += h;
+        n_there += ms.len() - h;
         here.extend(ms[..h].chunks(b).map(|c| c.to_vec()));
         far.extend(ms[h..].chunks(b).map(|c| c.to_vec()));
     }
@@ -1812,6 +1948,29 @@ mod tests {
         assert!(finish_groups(&[0; 3], 5, false).is_err());
     }
 
+    /// PC_FINISH_ODD=far: the extra outputs even the devices out, nothing changes for even classes, this device always
+    /// keeps an output.
+    #[test]
+    fn groups_split_odd_far() {
+        assert_eq!(split_groups(&[0; 5], 4, true, true).unwrap(), (vec![vec![0, 1], vec![2, 3, 4]], 1));
+        assert_eq!(split_groups(&[0; 1], 4, true, true).unwrap(), (vec![vec![0]], 0));
+        assert_eq!(split_groups(&[0, 1, 2], 1, false, true).unwrap().1, 2);
+        for even in [vec![0u32; 12], vec![0, 0, 1, 1, 1, 1]] {
+            assert_eq!(split_groups(&even, 4, true, true).unwrap(), split_groups(&even, 4, true, false).unwrap());
+        }
+        for d in [vec![0u32, 1], vec![0, 1, 2], vec![0, 0, 0, 1, 1, 2], vec![0, 1, 2, 1, 0, 0, 2], vec![3; 7]] {
+            for b in 1..=4 {
+                let (g, n) = split_groups(&d, b, true, true).unwrap();
+                let far: usize = g[g.len() - n..].iter().map(Vec::len).sum();
+                assert!(far < d.len() && (2 * far).abs_diff(d.len()) <= 1, "{d:?} {b}: {far}");
+                let mut all: Vec<usize> = g.iter().flatten().copied().collect();
+                all.sort_unstable();
+                assert_eq!(all, (0..d.len()).collect::<Vec<_>>());
+                assert!(g.iter().all(|x| x.len() <= b && x.iter().all(|&m| d[m] == d[x[0]])));
+            }
+        }
+    }
+
     /// The balanced split: each drop class halved (first ceil half here), each half batched, here's groups first.
     #[test]
     fn groups_split() {
@@ -1863,5 +2022,21 @@ mod tests {
         assert!(PcmmShape { t: 8, n_in: 11, n_out: 1, nw: 3 }.check().is_err()); // 45056 > 43690
         assert_eq!(chunk_rows(3072, N1, 2, 1 << 30), 3072);
         assert_eq!(chunk_rows(12288, N1, 3, 1 << 30), 5376);
+        assert_eq!(chunk_rows_joint(12288, N1, 3, 1 << 30), 7168);
+        for nw in 1..=MAX_PLANES {
+            for (ro, cols) in [(256, 128), (512, N1), (3072, N1), (28672, N1), (28672, 16)] {
+                let rc = chunk_rows_joint(ro, cols, nw, 1 << 30);
+                assert!(rc >= chunk_rows(ro, cols, nw, 1 << 30) && rc * (6 + nw) <= 2 * (3 + nw) * chunk_rows(ro, cols, nw, 1 << 30));
+            }
+            // every (digit, plane) once, each exponent written before it is added to
+            let (mut pairs, mut written) = (std::collections::BTreeSet::new(), [false; 10]);
+            for (t0, d, u, acc) in joint_gemms(nw) {
+                for t in t0..t0 + d {
+                    assert!(pairs.insert((t, u)) && written[t + u] == acc);
+                }
+                written[t0 + u..t0 + u + d].fill(true);
+            }
+            assert_eq!(pairs.len(), JOINT * nw);
+        }
     }
 }

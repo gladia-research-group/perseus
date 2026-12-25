@@ -41,7 +41,7 @@ mod plan;
 mod search;
 pub mod sim;
 
-pub(crate) use cost::cost;
+pub(crate) use cost::{cost, finish_ms, prefill_cost, refresh_ms};
 pub use held::{held_auto, held_room, held_share, set_auto_share, WeightHomes};
 pub use plan::{plan, PlanInputs};
 
@@ -290,6 +290,14 @@ pub fn bts_mode() -> u8 {
         Ok("pair") => 2,
         _ => 3,
     })
+}
+
+/// PC_REPLICA_BATCH=1 (default off; with PC_REPLICA_BTS): a batch of dense refreshes stays whole and is placed like a
+/// single refresh, on any device, instead of being split over all of them. Such batches may mix correction factors
+/// (`dense_cf`).
+pub fn batch_whole() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PC_REPLICA_BATCH").is_ok_and(|v| v.trim() == "1") && bts())
 }
 
 /// PC_REPLICA_PT (with the replica lane): the plaintexts element-wise steps read mirrored on the remote device, so steps

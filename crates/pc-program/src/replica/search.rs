@@ -423,7 +423,8 @@ pub(super) fn search<W: DevWord>(b: &Bound<'_, W>, g: &Groups<'_>, mv: &[bool], 
     // plan every run), until a round finds nothing better
     let first = found.iter().map(|f| f.0).fold(f64::INFINITY, f64::min);
     let all: Vec<&(f64, Vec<usize>)> = lists[1].iter().chain(&lists[2]).collect();
-    for round in 0..if all.is_empty() { 0 } else { KICK_ROUNDS } {
+    let rounds = std::env::var("PC_REPLICA_ROUNDS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(KICK_ROUNDS);
+    for round in 0..if all.is_empty() { 0 } else { rounds } {
         let Some((cur, from)) = found.iter().min_by(|a, b| a.0.total_cmp(&b.0)).cloned() else { break };
         let kicked: Vec<(f64, Vec<u8>)> = (0..KICKS)
             .into_par_iter()
@@ -449,7 +450,9 @@ pub(super) fn search<W: DevWord>(b: &Bound<'_, W>, g: &Groups<'_>, mv: &[bool], 
     }
     let walked = found.iter().map(|f| f.0).fold(f64::INFINITY, f64::min);
     if let Some((v, on)) = found.iter().min_by(|a, b| a.0.total_cmp(&b.0)).cloned() {
-        found.push(walk(g, mv, on, v));
+        if rounds > 0 {
+            found.push(walk(g, mv, on, v));
+        }
     }
     if log {
         eprintln!("[replica] {}: starts {:.1?}", b.label, starts.iter().map(|s| simulate(g, s)).collect::<Vec<_>>());
@@ -465,7 +468,8 @@ pub(super) fn search<W: DevWord>(b: &Bound<'_, W>, g: &Groups<'_>, mv: &[bool], 
     best
 }
 
-/// Restarts per round, and rounds of them.
+/// Restarts per round, and rounds of them (PC_REPLICA_ROUNDS; 0: no walk either, 1 % off on the Llama prefill in a
+/// tenth of the time).
 const KICKS: usize = 48;
 const KICK_ROUNDS: usize = 12;
 

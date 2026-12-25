@@ -38,8 +38,14 @@ mod dump_g0;
 mod bts_sparse;
 #[path = "../bts_classic.rs"]
 mod bts_classic;
+#[path = "../ks_lanes.rs"]
+mod ks_lanes;
 #[path = "../ops_levels.rs"]
 mod ops_levels;
+#[path = "../stress.rs"]
+mod stress;
+#[path = "../grid_group.rs"]
+mod grid_group;
 #[path = "../replay_g0.rs"]
 mod replay_g0;
 #[path = "../check_bts.rs"]
@@ -684,6 +690,14 @@ fn main() -> ExitCode {
     // the user ops at every level of the user region (src/ops_levels.rs)
     if args.first().map(|s| s.as_str()) == Some("ops") {
         return ops_levels::cmd(&args[1..]);
+    }
+    // a hoisted rotation grid, plain and grouped (src/grid_group.rs)
+    if args.first().map(|s| s.as_str()) == Some("grid") {
+        return grid_group::cmd(&args[1..]);
+    }
+    // independent key switches in 1 to 4 lanes (src/ks_lanes.rs)
+    if args.first().map(|s| s.as_str()) == Some("lanes") {
+        return ks_lanes::cmd(&args[1..]);
     }
     // a compiled block program replayed on the g0 oracle (src/replay_g0.rs)
     if args.first().map(|s| s.as_str()) == Some("replay") {

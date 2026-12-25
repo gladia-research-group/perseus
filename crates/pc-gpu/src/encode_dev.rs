@@ -18,9 +18,14 @@ use pc_core::modmul::mulmod;
 use pc_cuda::{launch_result, Arena, Compute, DBuf, Device, Event, Lane, PinnedBuf, Stream};
 use pc_kernels::{pack_row_words, CoeffArgs, EncodeArgs, COEFF_MAXL, COEFF_MAXM, COEFF_MAXT, COEFF_PAD_NTT, COEFF_PAD_PACKED, COEFF_PAD_STORE, PACK_BITS};
 use std::collections::{HashMap, HashSet};
+use pc_kernels::{CoeffManyArgs, COEFF_DOT, COEFF_HALF, COEFF_MAXR, COEFF_PIPE, COEFF_STORE, COEFF_SUM};
 use pc_shadow::meta::top_limb;
-use pc_shadow::{CtMeta, PtMeta, Shadow};
+use pc_shadow::{coeff_many, CtMeta, PtMeta, Shadow};
 use std::ffi::c_void;
+
+/// How far apart the recorded scales of a weight sum's terms may lie, relative: the rounding of a few double products and
+/// quotients. The scales of two chain levels, or of a value with a missed rescale, differ by far more.
+const SUM_SCALE_TOL: f64 = 1e-12;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EncoderKind {
@@ -344,6 +349,223 @@ pub struct CoeffRowsDevice<'a, W: DevWord> {
     check: Option<u64>,
     /// exec.coeff_ntt_gb: stored NTT rows (`attach_ntt`, `fill_ntt`).
     ntt: Option<NttRows<'a, W>>,
+    /// PC_COEFF_MANY: the sums run through `coeff_many`; (terms, rows) per launch,
+    /// PC_COEFF_MANY_CHUNK and PC_COEFF_MANY_ROWS (16, 64).
+    pub many: Option<(usize, usize)>,
+    /// PC_COEFF_MANY_PIPE=1 (with `many`): two scratches used in turn, so that a launch's column pass may run beside the row pass
+    /// of the launch before it (args.cuh PC_COEFF_PIPE). The scratch the next launch takes.
+    pipe: Option<usize>,
+    /// Expanded rows kept across tokens (PC_COEFF_MANY_STORE; None: every sum expands its rows).
+    pub store: Option<RowStore<'a, W>>,
+    /// PC_COEFF_CHECK=1: every sum of `sum_many` recomputed by one `coeff_sum` launch per chunk, an error unless its words
+    /// agree (synchronous, eager replay only). Sums checked, those of stored rows.
+    check_many: Option<(u64, u64)>,
+}
+
+fn env_num(k: &str, d: usize) -> usize {
+    std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(d)
+}
+
+/// The PC_COEFF_* switches there are; any other name in the environment is refused, an old one with its new name.
+const SWITCHES: [&str; 20] = [
+    "ONEPASS", "SPLIT", "LIMBS", "ORDER", "CHECK", "GROUP", "GROUP_CHUNK", "MULTI", "NTT_GB", "NTT_PACK", "NTT_ORDER", "NTT_REUSE",
+    "MANY", "MANY_CHUNK", "MANY_ROWS", "MANY_PIPE", "MANY_STORE", "MANY_STORE_LIMBS", "MANY_STORE_HALF", "MANY_STORE_ELASTIC",
+];
+
+fn known_switches(names: impl Iterator<Item = String>) -> Result<()> {
+    for n in names {
+        let Some(k) = n.strip_prefix("PC_COEFF_").filter(|k| !SWITCHES.contains(k)) else { continue };
+        let many = format!("MANY_{k}");
+        let hint = if SWITCHES.contains(&many.as_str()) { format!(": its name is PC_COEFF_{many}") } else { format!(" (PC_COEFF_ and one of {})", SWITCHES.join(", ")) };
+        return Err(shape("weight sums", format!("no switch {n}{hint}")));
+    }
+    Ok(())
+}
+
+/// PC_COEFF_MANY_PIPE with PC_COEFF_MANY.
+fn coeff_pipe() -> bool {
+    coeff_many() && env_num("PC_COEFF_MANY_PIPE", 0) > 0
+}
+
+/// PC_COEFF_MANY_STORE: device bytes for expanded weight rows out of `free` (what the rest of the session leaves). `auto`: all
+/// but 6 GB, nothing below 2 GB; a number: that many GB, at most what is free but 1 GB; unset or 0: none. Only with PC_COEFF_MANY.
+pub fn store_bytes(free: usize) -> usize {
+    let v = std::env::var("PC_COEFF_MANY_STORE").unwrap_or_default();
+    store_share(v.trim(), free, coeff_many())
+}
+
+fn store_share(v: &str, free: usize, grouped: bool) -> usize {
+    const GB: usize = 1 << 30;
+    let b = match v {
+        _ if !grouped => 0,
+        "auto" => free.saturating_sub(6 * GB),
+        v => v.parse::<f64>().map_or(0, |g| (g.max(0.0) * GB as f64) as usize).min(free.saturating_sub(GB)),
+    };
+    if v == "auto" && b < 2 * GB { 0 } else { b & !((1 << 20) - 1) }
+}
+
+/// A weight row wherever it is read: its linear's host floats and its place there (`HostRows::key`).
+pub type RowKey = (usize, u32);
+
+/// Weight rows in the NTT domain at one limb count and scale (`COEFF_STORE`), written the first time a sum reads them and
+/// kept while there is room: a sum reads all its rows here or none.
+pub struct RowStore<'a, W: DevWord> {
+    pool: DBuf<'a, Compute, W>,
+    words: usize,
+    /// Words of the stored rows; with `elastic` some lie outside the pool, and `bump` counts the pool's own.
+    used: usize,
+    bump: usize,
+    /// Sums of more limbs are not stored (PC_COEFF_MANY_STORE_LIMBS, default 6: the most time saved per byte).
+    max_limbs: usize,
+    /// Device address and whether only half of the row is there (`mirrored`).
+    at: std::collections::HashMap<(RowKey, usize, u64), (usize, bool)>,
+    /// PC_COEFF_MANY_STORE_ELASTIC=1.
+    elastic: Option<Elastic>,
+    /// PC_COEFF_MANY_STORE_HALF=1: sums whose rows are all mirrored are stored at half the size, whatever their limbs, and before
+    /// any other: those wait until a sum comes back, when every sum of a token has been seen.
+    half: Option<Halves>,
+}
+
+/// PC_COEFF_MANY_STORE_ELASTIC=1: a stored row's floats are given up and their memory (`HeldRows`' pool) takes more stored rows.
+/// A row wanted as floats again (a sum of it at another level) is uploaded again, stored rows making way if need be.
+#[derive(Default)]
+struct Elastic {
+    /// Given-up memory: first byte -> bytes, neighbours joined.
+    free: std::collections::BTreeMap<usize, usize>,
+    /// The stored rows and their bytes, in the order they came.
+    order: Vec<((RowKey, usize, u64), usize)>,
+    /// Stored rows had to make way for floats once: no new ones.
+    closed: bool,
+}
+
+impl Elastic {
+    fn give(&mut self, mut at: usize, mut bytes: usize) {
+        if let Some((&a, &b)) = self.free.range(..at).next_back() {
+            if a + b == at {
+                self.free.remove(&a);
+                (at, bytes) = (a, b + bytes);
+            }
+        }
+        if let Some(b) = self.free.remove(&(at + bytes)) {
+            bytes += b;
+        }
+        self.free.insert(at, bytes);
+    }
+    /// `bytes` from the smallest piece that has them.
+    fn cut(&mut self, bytes: usize) -> Option<usize> {
+        let (&a, &b) = self.free.iter().filter(|x| *x.1 >= bytes).min_by_key(|x| *x.1)?;
+        self.free.remove(&a);
+        if b > bytes {
+            self.free.insert(a + bytes, b - bytes);
+        }
+        Some(a)
+    }
+    fn room(&self) -> usize {
+        self.free.values().sum()
+    }
+}
+
+/// What `RowStore` knows of the rows seen so far: which are mirrored, and whether a sum has come back.
+#[derive(Default)]
+struct Halves {
+    mirrored: std::collections::HashMap<RowKey, bool>,
+    seen: std::collections::HashSet<(RowKey, usize, u64)>,
+    again: bool,
+}
+
+/// Whether the polynomial of a coefficient row is its own image under X -> 1 / X: a[N - i] = -a[i], a[N / 2] = 0 (real slot
+/// values; a float32 rounding away from it now and then). Rounding to integers is odd, so its residues are too, and word
+/// N - 1 - i of their transform is word i.
+pub fn mirrored(a: &[f32]) -> bool {
+    let n = a.len();
+    a[n / 2] == 0.0 && (1..n / 2).all(|i| a[i] == -a[n - i])
+}
+
+impl<'a, W: DevWord> RowStore<'a, W> {
+    pub fn new(arena: &'a Arena, bytes: usize) -> Result<Self> {
+        let words = bytes / std::mem::size_of::<W>();
+        Ok(RowStore { pool: arena.alloc("coeff.store", words)?, words, used: 0, bump: 0, max_limbs: env_num("PC_COEFF_MANY_STORE_LIMBS", 6), at: Default::default(), half: (env_num("PC_COEFF_MANY_STORE_HALF", 0) > 0).then(Halves::default), elastic: (env_num("PC_COEFF_MANY_STORE_ELASTIC", 0) > 0 && env_num("PC_COEFF_CHECK", 0) == 0).then(Elastic::default) })
+    }
+    /// Memory for one row's floats (`bytes`) out of what was given up; stored rows but those of `busy` make way, last come first.
+    fn float_slot(&mut self, bytes: usize, busy: &[Vec<RowKey>]) -> Option<usize> {
+        let e = self.elastic.as_mut()?;
+        loop {
+            if let Some(a) = e.cut(bytes) {
+                return Some(a);
+            }
+            let i = e.order.iter().rposition(|((r, ..), _)| !busy.iter().any(|k| k.contains(r)))?;
+            let (k, b) = e.order.remove(i);
+            let (a, _) = self.at.remove(&k)?;
+            self.used -= b / std::mem::size_of::<W>();
+            e.give(a, b);
+            e.closed = true;
+        }
+    }
+    /// Rows stored, bytes used.
+    pub fn stats(&self) -> (usize, usize) {
+        (self.at.len(), self.used * std::mem::size_of::<W>())
+    }
+    /// Whether every row of a sum is mirrored, and whether the sum may be stored now (`half`). `row`: a row's host floats.
+    fn admit<'f>(&mut self, keys: &[RowKey], l: usize, scale: f64, row: impl Fn(&RowKey) -> &'f [f32]) -> (bool, bool) {
+        let fits = l <= self.max_limbs;
+        let Some(h) = self.half.as_mut() else { return (false, fits) };
+        if let Some(k) = keys.first() {
+            h.again |= !h.seen.insert((*k, l, scale.to_bits()));
+        }
+        let all = keys.iter().all(|k| *h.mirrored.entry(*k).or_insert_with(|| mirrored(row(k))));
+        (all, all || (fits && h.again))
+    }
+    /// The addresses (first byte, half a row) of the rows `keys` at (`l`, `scale`) and which of them are new (to be written);
+    /// None: not stored, no room.
+    #[allow(clippy::type_complexity)]
+    fn place<'f>(&mut self, keys: &[RowKey], l: usize, scale: f64, n: usize, row: impl Fn(&RowKey) -> &'f [f32]) -> Option<(Vec<(usize, bool)>, Vec<usize>)> {
+        let (half, may) = self.admit(keys, l, scale, row);
+        if !may {
+            return None;
+        }
+        let size = if half { l * n / 2 } else { l * n };
+        let k = |r: &RowKey| (*r, l, scale.to_bits());
+        let mut fresh: Vec<usize> = vec![];
+        for (i, r) in keys.iter().enumerate() {
+            if !self.at.contains_key(&k(r)) && !keys[..i].contains(r) {
+                fresh.push(i);
+            }
+        }
+        let (base, w) = (self.pool.dptr() as usize, std::mem::size_of::<W>());
+        if let Some(e) = self.elastic.as_mut().filter(|_| !fresh.is_empty()) {
+            if e.closed || (self.words - self.bump + e.room() / w) < fresh.len() * size {
+                return None;
+            }
+            let mut got = Vec::with_capacity(fresh.len());
+            for _ in &fresh {
+                let a = if self.bump + size <= self.words {
+                    self.bump += size;
+                    base + (self.bump - size) * w
+                } else if let Some(a) = e.cut(size * w) {
+                    a
+                } else {
+                    // too scattered: put back what was taken
+                    got.into_iter().for_each(|a| e.give(a, size * w));
+                    return None;
+                };
+                got.push(a);
+            }
+            for (&i, a) in fresh.iter().zip(got) {
+                self.at.insert(k(&keys[i]), (a, half));
+                e.order.push((k(&keys[i]), size * w));
+                self.used += size;
+            }
+        } else {
+            if !fresh.is_empty() && self.used + fresh.len() * size > self.words {
+                return None;
+            }
+            for &i in &fresh {
+                self.at.insert(k(&keys[i]), (base + self.used * w, half));
+                self.used += size;
+            }
+        }
+        Some((keys.iter().map(|r| self.at[&k(r)]).collect(), fresh))
+    }
 }
 
 /// Where a block's streamed weights are on the host: its tag, and per linear its first row, its rows, its pinned floats.
@@ -369,7 +591,11 @@ pub struct HeldRows<'a> {
     pool: DBuf<'a, Compute, f32>,
     n: usize,
     rows: usize,
-    at: std::collections::HashMap<(usize, u32), u32>,
+    /// Rows of the pool taken so far, uploads.
+    next: usize,
+    uploads: usize,
+    /// Device address of a row's floats.
+    at: std::collections::HashMap<RowKey, usize>,
 }
 
 impl<'a> HeldRows<'a> {
@@ -377,36 +603,56 @@ impl<'a> HeldRows<'a> {
         Arena::bytes_for::<f32>(rows.max(1) * n)
     }
     pub fn new(arena: &'a Arena, n: usize, rows: usize) -> Result<Self> {
-        Ok(HeldRows { pool: arena.alloc("stream.held", rows.max(1) * n)?, n, rows, at: Default::default() })
+        Ok(HeldRows { pool: arena.alloc("stream.held", rows.max(1) * n)?, n, rows, next: 0, uploads: 0, at: Default::default() })
     }
-    /// The rows held so far.
+    /// The rows held now.
     pub fn held(&self) -> usize {
         self.at.len()
+    }
+    /// The rows uploaded so far (each once, but with PC_COEFF_MANY_STORE_ELASTIC).
+    pub fn uploads(&self) -> usize {
+        self.uploads
+    }
+    /// The next unused row of the pool.
+    fn fresh_slot(&mut self) -> Option<usize> {
+        let i = self.next;
+        (i < self.rows).then(|| {
+            self.next += 1;
+            // SAFETY: row i of `rows`
+            unsafe { self.pool.dptr().add(i * self.n) as usize }
+        })
+    }
+    /// Row `key` uploaded to `at` on `s`, before whatever `s` runs next.
+    ///
+    /// # Safety
+    /// `at`: N floats of this session's arena that no later work of `s` reads for something else; `key`: the session's pinned weights.
+    unsafe fn put(&mut self, s: &Stream<Compute>, key: RowKey, at: usize) -> Result<()> {
+        let mut d = DBuf::<Compute, f32>::from_raw(at as *mut f32, self.n);
+        d.upload_pinned_range_async(s, 0, &*(key.0 as *const PinnedBuf<f32>), key.1 as usize * self.n, self.n)?;
+        self.at.insert(key, at);
+        self.uploads += 1;
+        Ok(())
     }
     /// The device addresses of rows `rows` of `src`; those not held yet uploaded on `s`, before whatever `s` runs next.
     pub fn get(&mut self, s: &Stream<Compute>, src: &HostRows, rows: &[u32]) -> Result<Vec<*const f32>> {
         let mut out = Vec::with_capacity(rows.len());
         for &r in rows {
             let key = src.key(r).ok_or_else(|| shape("held weight rows", format!("block {} has no row {r}", src.tag)))?;
-            if let Some(&i) = self.at.get(&key) {
-                out.push(unsafe { self.pool.dptr().add(i as usize * self.n) });
+            if let Some(&a) = self.at.get(&key) {
+                out.push(a as *const f32);
                 continue;
             }
-            let i = self.at.len();
-            if i == self.rows {
-                return Err(shape("held weight rows", format!("block {} row {r}: all {i} device rows taken (PC_STREAM_HELD)", src.tag)));
-            }
-            // SAFETY: the session's pinned weights, alive and unwritten while it runs
-            unsafe { self.pool.upload_pinned_range_async(s, i * self.n, &*(key.0 as *const PinnedBuf<f32>), key.1 as usize * self.n, self.n)? };
-            self.at.insert(key, i as u32);
-            out.push(unsafe { self.pool.dptr().add(i * self.n) });
+            let a = self.fresh_slot().ok_or_else(|| shape("held weight rows", format!("block {} row {r}: all {} device rows taken (PC_STREAM_HELD)", src.tag, self.rows)))?;
+            // SAFETY: a row of the pool nothing used yet; the session's pinned weights, alive and unwritten while it runs
+            unsafe { self.put(s, key, a)? };
+            out.push(a as *const f32);
         }
         Ok(out)
     }
 }
 
 /// A stored row's key: (float row address, scale bits, limbs).
-type RowKey = (usize, u64, usize);
+type NttKey = (usize, u64, usize);
 
 /// The stored NTT rows of a `CoeffRowsDevice` (MemPlan section "encode.coeff_ntt", exec.coeff_ntt_gb): a float row's
 /// expansion at a scale and limb count (the words the products take: CoeffArgs::pad COEFF_PAD_STORE), kept so a launch
@@ -423,7 +669,7 @@ struct NttRows<'a, W: DevWord> {
     words: usize,
     used: usize,
     /// key -> the stored row's device address
-    map: HashMap<RowKey, usize>,
+    map: HashMap<NttKey, usize>,
     /// reuse the stored rows' float rows; those given over (address, bytes), and the rows stored there
     reuse: bool,
     dead: Vec<(usize, usize)>,
@@ -434,8 +680,8 @@ struct NttRows<'a, W: DevWord> {
     packed: bool,
     limb_words: usize,
     /// the launches collected since the last fill (their rows; each launch once, first use order)
-    seen: Vec<Vec<RowKey>>,
-    seen_set: HashSet<Vec<RowKey>>,
+    seen: Vec<Vec<NttKey>>,
+    seen_set: HashSet<Vec<NttKey>>,
     from_end: bool,
     /// launches served from the stored rows, and the others while some are stored
     hits: u64,
@@ -472,22 +718,26 @@ fn coeff_flags() -> i32 {
 }
 
 impl<'a, W: DevWord> CoeffRowsDevice<'a, W> {
-    /// Device bytes (MemPlan section "encode.coeff"): the scratch of one chunk at `max_rows` limbs + the counter.
+    fn scratches() -> usize {
+        1 + coeff_pipe() as usize
+    }
+    /// Device bytes (MemPlan section "encode.coeff"): the scratch of one chunk (two with PC_COEFF_MANY_PIPE) at `max_rows` limbs + the counter.
     pub fn bytes(lay: &Layout, max_rows: usize) -> usize {
-        Arena::bytes_for::<W>(COEFF_MAXT * max_rows.max(1) * lay.n + rounded_words::<W>(lay)) + Arena::bytes_for::<u64>(1)
+        Arena::bytes_for::<W>(Self::scratches() * COEFF_MAXT * max_rows.max(1) * lay.n + rounded_words::<W>(lay)) + Arena::bytes_for::<u64>(1)
     }
 
     pub fn new(arena: &'a Arena, s: &Stream<Compute>, lay: Layout, max_rows: usize) -> Result<Self> {
         if max_rows == 0 || max_rows > COEFF_MAXL.min(lay.nq) {
             return Err(shape("CoeffRowsDevice", format!("max_rows {max_rows} (1..={})", COEFF_MAXL.min(lay.nq))));
         }
+        known_switches(std::env::vars().map(|(k, _)| k))?;
         let mut overflow = arena.alloc("encode.coeff.overflow", 1)?;
         overflow.zero(s)?;
-        let words = COEFF_MAXT * max_rows * lay.n + rounded_words::<W>(&lay);
+        let words = Self::scratches() * COEFF_MAXT * max_rows * lay.n + rounded_words::<W>(&lay);
         let check = matches!(std::env::var("PC_COEFF_CHECK").as_deref().map(str::trim), Ok("1") | Ok("on")).then_some(0);
         let env = |k: &str, d: usize| std::env::var(k).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(d);
         let (group_chunk, multi) = (env("PC_COEFF_GROUP_CHUNK", 16), env("PC_COEFF_MULTI", 1).clamp(1, COEFF_MAXM));
-        Ok(CoeffRowsDevice { scratch: arena.alloc("encode.coeff", words)?, max_rows, overflow, chunk: COEFF_MAXT, flags: coeff_flags(), group_chunk, multi, check, ntt: None, held: None })
+        Ok(CoeffRowsDevice { scratch: arena.alloc("encode.coeff", words)?, max_rows, overflow, chunk: COEFF_MAXT, flags: coeff_flags(), group_chunk, multi, check, ntt: None, held: None, pipe: coeff_pipe().then_some(0), many: (coeff_many()).then(|| (env_num("PC_COEFF_MANY_CHUNK", 16), env_num("PC_COEFF_MANY_ROWS", COEFF_MAXR))), store: None, check_many: (env_num("PC_COEFF_CHECK", 0) > 0).then_some((0, 0)) })
     }
 
     /// Device bytes of `gb` GB of stored NTT rows (MemPlan section "encode.coeff_ntt"): whole rows of `max_rows` limbs.
@@ -574,7 +824,7 @@ impl<'a, W: DevWord> CoeffRowsDevice<'a, W> {
             }
         }
         if c.used < c.words || c.reuse {
-            let ks: Vec<RowKey> = (0..n).map(|q| (a.rows[q] as usize, sb, l)).collect();
+            let ks: Vec<NttKey> = (0..n).map(|q| (a.rows[q] as usize, sb, l)).collect();
             if c.seen_set.insert(ks.clone()) {
                 c.seen.push(ks);
             }
@@ -598,17 +848,17 @@ impl<'a, W: DevWord> CoeffRowsDevice<'a, W> {
         let w = std::mem::size_of::<W>();
         let base = c.buf.vptr_mut() as usize;
         // a launch's rows not stored yet, and the bytes they need
-        let todo = |c: &NttRows<'a, W>, ks: &[RowKey]| -> Vec<RowKey> {
-            let mut v: Vec<RowKey> = ks.iter().copied().filter(|k| !c.map.contains_key(k)).collect();
+        let todo = |c: &NttRows<'a, W>, ks: &[NttKey]| -> Vec<NttKey> {
+            let mut v: Vec<NttKey> = ks.iter().copied().filter(|k| !c.map.contains_key(k)).collect();
             v.sort_unstable();
             v.dedup();
             v
         };
         // round 0: whole launches into the section
-        let mut round: Vec<(RowKey, usize)> = vec![];
-        let mut planned: HashSet<RowKey> = HashSet::new();
+        let mut round: Vec<(NttKey, usize)> = vec![];
+        let mut planned: HashSet<NttKey> = HashSet::new();
         for ks in &launches {
-            let t: Vec<RowKey> = todo(c, ks).into_iter().filter(|k| !planned.contains(k)).collect();
+            let t: Vec<NttKey> = todo(c, ks).into_iter().filter(|k| !planned.contains(k)).collect();
             let need: usize = t.iter().map(|k| k.2 * lw).sum();
             if t.is_empty() || c.used + need > c.words {
                 continue;
@@ -648,10 +898,10 @@ impl<'a, W: DevWord> CoeffRowsDevice<'a, W> {
             }
             c.dead.extend(runs.iter().copied());
             // the next round: the launches not stored, whole, first fit into the runs
-            let mut next: Vec<(RowKey, usize)> = vec![];
-            let mut planned: HashSet<RowKey> = HashSet::new();
+            let mut next: Vec<(NttKey, usize)> = vec![];
+            let mut planned: HashSet<NttKey> = HashSet::new();
             for ks in &launches {
-                let t: Vec<RowKey> = todo(c, ks).into_iter().filter(|k| !planned.contains(k)).collect();
+                let t: Vec<NttKey> = todo(c, ks).into_iter().filter(|k| !planned.contains(k)).collect();
                 if t.is_empty() {
                     continue;
                 }
@@ -684,9 +934,9 @@ impl<'a, W: DevWord> CoeffRowsDevice<'a, W> {
     }
 
     /// One COEFF_PAD_STORE launch per COEFF_MAXT of `rows` (key, destination address) of a scale and limb count.
-    fn store_rows<M: DevStrategy<W>>(&mut self, ctx: &Context<'_, W, M>, s: &Stream<Compute>, rows: &[(RowKey, usize)]) -> Result<()> {
+    fn store_rows<M: DevStrategy<W>>(&mut self, ctx: &Context<'_, W, M>, s: &Stream<Compute>, rows: &[(NttKey, usize)]) -> Result<()> {
         let packed = if self.ntt.as_ref().is_some_and(|c| c.packed) { COEFF_PAD_PACKED } else { 0 };
-        let mut groups: Vec<((u64, usize), Vec<(RowKey, usize)>)> = vec![];
+        let mut groups: Vec<((u64, usize), Vec<(NttKey, usize)>)> = vec![];
         for &(k, at) in rows {
             match groups.iter_mut().find(|g| g.0 == (k.1, k.2)) {
                 Some(g) => g.1.push((k, at)),
@@ -715,7 +965,7 @@ impl<'a, W: DevWord> CoeffRowsDevice<'a, W> {
                     ct: [std::ptr::null(); COEFF_MAXT],
                     outs: [std::ptr::null_mut(); COEFF_MAXM],
                     m: 0,
-                    pad2: 0,
+                    lazy: 0,
                 };
                 for (q, &(k, at)) in ch.iter().enumerate() {
                     a.rows[q] = k.0 as *const f32;
@@ -731,6 +981,33 @@ impl<'a, W: DevWord> CoeffRowsDevice<'a, W> {
         self.max_rows
     }
 
+    /// PC_COEFF_MANY_STORE_ELASTIC=1 with kept rows and a store: `sum_group` takes the rows by name alone.
+    pub fn elastic(&self) -> bool {
+        self.held.is_some() && self.store.as_ref().is_some_and(|s| s.elastic.is_some())
+    }
+
+    /// `HeldRows::get` for `elastic`: a row given up before is uploaded again where the store has room, or makes some (never
+    /// the rows of `busy`, the sums being issued).
+    pub fn floats(&mut self, s: &Stream<Compute>, keys: &[RowKey], busy: &[Vec<RowKey>]) -> Result<Vec<*const f32>> {
+        let none = || shape("held weight rows", "PC_COEFF_MANY_STORE_ELASTIC: no kept rows, or no room for a row's floats");
+        let (h, st) = (self.held.as_mut().ok_or_else(none)?, self.store.as_mut().ok_or_else(none)?);
+        let mut out = Vec::with_capacity(keys.len());
+        for &key in keys {
+            let a = match h.at.get(&key) {
+                Some(&a) => a,
+                None => {
+                    let a = h.fresh_slot().or_else(|| st.float_slot(h.n * std::mem::size_of::<f32>(), busy)).ok_or_else(none)?;
+                    // SAFETY: unused, given up, or a stored row's that is not in the sums being issued: `s` has passed its
+                    // earlier readers when it runs the upload
+                    unsafe { h.put(s, key, a)? };
+                    a
+                }
+            };
+            out.push(a as *const f32);
+        }
+        Ok(out)
+    }
+
     /// The output metadata of the sum over `ins` and the expansion scale (the plaintext's), as the loop records it.
     pub fn sum_meta(sh: &Shadow, ins: &[CtMeta]) -> Result<(CtMeta, f64)> {
         let m0 = *ins.first().ok_or_else(|| shape("coeff_sum", "no terms"))?;
@@ -741,8 +1018,11 @@ impl<'a, W: DevWord> CoeffRowsDevice<'a, W> {
         let pm = PtMeta { level, deg: 1, nf: scale, tag: Default::default() };
         let mut acc: Option<CtMeta> = None;
         for (i, m) in ins.iter().enumerate() {
-            if (m.level, m.deg) != (m0.level, 1) || m.nf != m0.nf {
-                return Err(shape("coeff_sum", format!("term {i} at level {} deg {} nf 2^{:.3}; term 0 at level {} deg {} nf 2^{:.3} (one level, degree 1)", m.level, m.deg, m.nf.log2(), m0.level, m0.deg, m0.nf.log2())));
+            // one scale up to the rounding of its double: a value brought to a level by itself (PC_RS_GROUP's
+            // `Kind::LevelTo`) records that level's scale, one an add brought there its other operand's. The words do not
+            // depend on it: the rows are expanded at the level's scale.
+            if (m.level, m.deg) != (m0.level, 1) || !((m.nf - m0.nf).abs() <= SUM_SCALE_TOL * m0.nf.abs()) {
+                return Err(shape("coeff_sum", format!("term {i} at level {} deg {} nf 2^{:.3}; term 0 at level {} deg {} nf 2^{:.3}, ratio - 1 = {:.2e} (one level, degree 1, one scale)", m.level, m.deg, m.nf.log2(), m0.level, m0.deg, m0.nf.log2(), m.nf / m0.nf - 1.0)));
             }
             let r = sh.mult_pt(m, &pm)?;
             if !r.pre.is_empty() {
@@ -767,6 +1047,9 @@ impl<'a, W: DevWord> CoeffRowsDevice<'a, W> {
     pub fn sum<M: DevStrategy<W>>(&mut self, ctx: &Context<'_, W, M>, s: &Stream<Compute>, sh: &Shadow, out: &mut Ct<'_, W>, cts: &[&Ct<'_, W>], rows: &[*const f32]) -> Result<()> {
         if cts.len() != rows.len() || cts.is_empty() {
             return Err(shape("coeff_sum", format!("{} ciphertexts, {} rows", cts.len(), rows.len())));
+        }
+        if self.many.is_some() {
+            return self.sum_group(ctx, s, sh, &mut [out], cts, &[rows.to_vec()], &[]);
         }
         let metas: Vec<CtMeta> = cts.iter().map(|c| c.meta).collect();
         let (meta, scale) = Self::sum_meta(sh, &metas)?;
@@ -838,7 +1121,7 @@ impl<'a, W: DevWord> CoeffRowsDevice<'a, W> {
             ct: [std::ptr::null(); COEFF_MAXT],
             outs: [std::ptr::null_mut(); COEFF_MAXM],
             m: 0,
-            pad2: 0,
+            lazy: ctx.ntt.lazy,
         };
         for (i, (c, r)) in cc.iter().zip(rc).enumerate() {
             a.ct[i] = c.buf.r().base as *const c_void;
@@ -857,9 +1140,12 @@ impl<'a, W: DevWord> CoeffRowsDevice<'a, W> {
     /// `outs[k] = sum_r cts[r] * pt_kr` for every k (`rows[k]`: member k's rows, term order of `cts`): the sums of a
     /// group over one term set, run chunk by chunk (`group_chunk` terms) across the members, so a chunk's term
     /// ciphertexts and expanded rows are read from memory once. The same words as one `sum` per member. No output
-    /// may be a term or another output. Asynchronous on `s` (but PC_COEFF_CHECK).
+    /// may be a term or another output. Asynchronous on `s` (but PC_COEFF_CHECK). `keys`: the rows' names, read by `sum_many`.
     #[allow(clippy::too_many_arguments)]
-    pub fn sum_group<M: DevStrategy<W>>(&mut self, ctx: &Context<'_, W, M>, s: &Stream<Compute>, sh: &Shadow, outs: &mut [&mut Ct<'_, W>], cts: &[&Ct<'_, W>], rows: &[Vec<*const f32>]) -> Result<()> {
+    pub fn sum_group<M: DevStrategy<W>>(&mut self, ctx: &Context<'_, W, M>, s: &Stream<Compute>, sh: &Shadow, outs: &mut [&mut Ct<'_, W>], cts: &[&Ct<'_, W>], rows: &[Vec<*const f32>], keys: &[Vec<RowKey>]) -> Result<()> {
+        if self.many.is_some() {
+            return self.sum_many(ctx, s, sh, outs, cts, rows, keys);
+        }
         if outs.is_empty() || outs.len() != rows.len() || cts.is_empty() || rows.iter().any(|r| r.len() != cts.len()) {
             return Err(shape("coeff_sum_group", format!("{} outputs, {} row lists, {} ciphertexts", outs.len(), rows.len(), cts.len())));
         }
@@ -931,9 +1217,183 @@ impl<'a, W: DevWord> CoeffRowsDevice<'a, W> {
         Ok(())
     }
 
+    /// `outs[k] = sum_r cts[r] * pt_kr` for every k (`rows[k]`: sum k's rows in the order of `cts`), the words of one `sum`
+    /// each: `coeff_many` launches over chunks of the terms, several sums side by side, so a chunk's ciphertexts come from
+    /// memory once per launch. `keys` (one list per sum, or none at all): the rows' names in the store of expanded rows;
+    /// the sums it holds, or has room for, skip the expansion. `elastic`: `rows` may be empty (their floats are fetched by
+    /// name where a sum needs them). No output may be a term or another output.
+    #[allow(clippy::too_many_arguments)]
+    fn sum_many<M: DevStrategy<W>>(&mut self, ctx: &Context<'_, W, M>, s: &Stream<Compute>, sh: &Shadow, outs: &mut [&mut Ct<'_, W>], cts: &[&Ct<'_, W>], rows: &[Vec<*const f32>], keys: &[Vec<RowKey>]) -> Result<()> {
+        let (m, nt) = (outs.len(), cts.len());
+        let by_name = rows.is_empty() && keys.len() == m && self.elastic();
+        if m == 0 || nt == 0 || !by_name && rows.len() != m || rows.iter().any(|r| r.len() != nt) || (!keys.is_empty() && (keys.len() != m || keys.iter().any(|k| k.len() != nt))) {
+            return Err(shape("coeff_sum group", format!("{m} outputs, {nt} ciphertexts, {} row lists, {} key lists", rows.len(), keys.len())));
+        }
+        let metas: Vec<CtMeta> = cts.iter().map(|c| c.meta).collect();
+        let (meta, scale) = Self::sum_meta(sh, &metas)?;
+        let (l, n) = (top_limb(ctx.shape, metas[0].level)? as usize + 1, ctx.lay.n);
+        if l > self.max_rows {
+            return Err(shape("coeff_sum group", format!("{l} limbs, the scratch holds {} (CoeffRowsDevice::max_rows)", self.max_rows)));
+        }
+        let ct: Vec<*const c_void> = cts.iter().map(|c| c.buf.r().base as *const c_void).collect();
+        let ob: Vec<*mut c_void> = outs.iter_mut().map(|o| o.buf.w().base).collect();
+        if ob.iter().enumerate().any(|(k, o)| ct.contains(&(*o as *const c_void)) || ob[..k].contains(o)) || rows.iter().flatten().any(|r| r.is_null()) {
+            return Err(shape("coeff_sum group", "an output is a term or another output, or a row pointer is null"));
+        }
+        let base = CoeffManyArgs {
+            scratch: self.scratch.vptr_mut(),
+            fw: ctx.ntt.fw.vptr(),
+            fws: ctx.ntt.fws.vptr(),
+            pr: ctx.pr(),
+            overflow: self.overflow.dptr_mut(),
+            part_stride: ctx.lay.poly_words() as u64,
+            scale,
+            n: 0,
+            m: 1,
+            l: l as i32,
+            accumulate: 0,
+            lazy: ctx.ntt.lazy,
+            op: COEFF_SUM,
+            rows: [std::ptr::null(); COEFF_MAXR],
+            ct: [std::ptr::null(); COEFF_MAXT],
+            outs: [std::ptr::null_mut(); COEFF_MAXR],
+        };
+        let launch = |a: &CoeffManyArgs| -> Result<()> {
+            // SAFETY: the callers below pass at most COEFF_MAXR rows, `room` of them through the scratch; the ciphertexts
+            // are full-layout single ones (rows 0..l of both parts), float rows N floats, stored rows l N words
+            Ok(launch_result("coeff_many", unsafe { (ctx.table.coeff_many)(a, s.raw()) })?)
+        };
+        // rows the scratch holds at l limbs (COEFF_MAXT at least)
+        let room = (COEFF_MAXT * self.max_rows / l).min(COEFF_MAXR);
+        let (mut plain, mut dots): (Vec<usize>, Vec<(usize, Vec<*const c_void>)>) = (vec![], vec![]);
+        let mut given: Vec<usize> = vec![];
+        for k in 0..m {
+            let at = match (self.store.as_mut(), keys.get(k)) {
+                // SAFETY: a key names the session's pinned weights (`HostRows::key`), alive and unwritten while it runs
+                (Some(st), Some(key)) if ctx.ntt.lazy > 0 => st.place(key, l, scale, n, |r| unsafe { &(&*(r.0 as *const PinnedBuf<f32>)).as_slice()[r.1 as usize * n..][..n] }),
+                _ => None,
+            };
+            let Some((at, fresh)) = at else {
+                plain.push(k);
+                continue;
+            };
+            // (`place` gave each row l N words, l N / 2 to half a row, its address tagged)
+            let addr = |(o, half): (usize, bool)| (o | if half { COEFF_HALF } else { 0 }) as *mut c_void;
+            let src: Vec<*const f32> = if by_name {
+                let new: Vec<RowKey> = fresh.iter().map(|&r| keys[k][r]).collect();
+                if !fresh.is_empty() {
+                    given.push(k);
+                }
+                self.floats(s, &new, keys)?
+            } else {
+                fresh.iter().map(|&r| rows[k][r]).collect()
+            };
+            for (f, src) in fresh.chunks(room).zip(src.chunks(room)) {
+                let mut a = base;
+                a.op = COEFF_STORE;
+                a.n = f.len() as i32;
+                for (i, &r) in f.iter().enumerate() {
+                    a.rows[i] = src[i] as *const c_void;
+                    a.outs[i] = addr(at[r]);
+                }
+                launch(&a)?;
+            }
+            dots.push((k, at.iter().map(|&o| addr(o) as *const c_void).collect()));
+        }
+        let plain: Vec<(usize, Vec<*const c_void>)> = plain
+            .into_iter()
+            .map(|k| Ok((k, if by_name { self.floats(s, &keys[k], keys)? } else { rows[k].clone() }.into_iter().map(|r| r as *const c_void).collect())))
+            .collect::<Result<_>>()?;
+        let (chunk, per) = self.many.unwrap_or((COEFF_MAXT, COEFF_MAXT));
+        let (scratch, half) = (self.scratch.dptr_mut(), COEFF_MAXT * self.max_rows * n);
+        let pipe = &mut self.pipe;
+        let mut run = |op: i32, sums: &[(usize, Vec<*const c_void>)], most: usize| -> Result<()> {
+            let ch = chunk.clamp(1, COEFF_MAXT.min(most));
+            for t0 in (0..nt).step_by(ch) {
+                let t1 = (t0 + ch).min(nt);
+                for g in sums.chunks((most / (t1 - t0)).max(1)) {
+                    let mut a = base;
+                    (a.op, a.n, a.m, a.accumulate) = (op, (t1 - t0) as i32, g.len() as i32, (t0 > 0) as i32);
+                    if let (COEFF_SUM, Some(i)) = (op, pipe.as_mut()) {
+                        a.op = COEFF_PIPE;
+                        // SAFETY: `scratches` halves of `half` words
+                        a.scratch = unsafe { scratch.add(*i * half) } as *mut c_void;
+                        *i ^= 1;
+                    }
+                    a.ct[..t1 - t0].copy_from_slice(&ct[t0..t1]);
+                    for (j, (k, r)) in g.iter().enumerate() {
+                        a.outs[j] = ob[*k];
+                        a.rows[j * (t1 - t0)..(j + 1) * (t1 - t0)].copy_from_slice(&r[t0..t1]);
+                    }
+                    launch(&a)?;
+                }
+            }
+            Ok(())
+        };
+        run(COEFF_SUM, &plain, per.clamp(1, room))?;
+        run(COEFF_DOT, &dots, COEFF_MAXR)?;
+        // the floats of the rows stored just now, once nothing issued here reads them: what is written there next comes
+        // behind these launches on `s`
+        if let (Some(h), Some(e)) = (self.held.as_mut(), self.store.as_mut().and_then(|st| st.elastic.as_mut())) {
+            for r in given.iter().flat_map(|&k| &keys[k]).filter(|r| !plain.iter().any(|(k, _)| keys[*k].contains(r))) {
+                if let Some(a) = h.at.remove(r) {
+                    e.give(a, n * std::mem::size_of::<f32>());
+                }
+            }
+        }
+        for o in outs.iter_mut() {
+            o.meta = meta;
+        }
+        if let Some((mut sums, mut stored)) = self.check_many {
+            let rl: Vec<usize> = (0..l).collect();
+            let (many, check, flags) = (self.many.take(), self.check.take(), std::mem::replace(&mut self.flags, 3));
+            for (k, o) in outs.iter_mut().enumerate() {
+                let got = [o.buf.download_rows(s, 0, 0, &rl)?, o.buf.download_rows(s, 0, 1, &rl)?];
+                self.sum(ctx, s, sh, o, cts, &rows[k])?;
+                let bad: usize = (0..2).map(|p| o.buf.download_rows(s, 0, p, &rl).map(|w| w.iter().zip(&got[p]).filter(|(x, y)| x != y).count())).sum::<std::result::Result<usize, _>>()?;
+                if bad > 0 {
+                    return Err(shape("coeff_sum group", format!("PC_COEFF_CHECK: sum {k} of {m} ({nt} terms, {l} limbs, stored rows: {}): {bad} words differ from coeff_sum's", dots.iter().any(|d| d.0 == k))));
+                }
+            }
+            (self.many, self.check, self.flags) = (many, check, flags);
+            sums += m as u64;
+            stored += dots.len() as u64;
+            self.check_many = Some((sums, stored));
+            eprintln!("[coeff_check] {m} sums of {nt} terms at {l} limbs, {} of stored rows: the words of coeff_sum ({sums} sums checked, {stored} of stored rows)", dots.len());
+        }
+        Ok(())
+    }
+
     /// Coefficients clamped since setup (nonzero = a row past the int64 range at its scale: a wrong result).
     /// Synchronous on `s`.
     pub fn overflows(&self, s: &Stream<Compute>) -> Result<u64> {
         Ok(self.overflow.download(s)?.first().copied().unwrap_or(0))
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::{known_switches, store_share};
+
+    #[test]
+    fn an_old_or_unknown_switch_is_refused() {
+        let of = |k: &str| known_switches([k.to_string()].into_iter());
+        assert!(of("PC_COEFF_GROUP").is_ok() && of("PC_COEFF_MANY_CHUNK").is_ok() && of("PC_TUNE_COEFF_LZ").is_ok());
+        assert!(of("PC_COEFF_CHUNK").unwrap_err().to_string().contains("its name is PC_COEFF_MANY_CHUNK"));
+        assert!(of("PC_COEFF_STORE_HALF").unwrap_err().to_string().contains("PC_COEFF_MANY_STORE_HALF"));
+        assert!(of("PC_COEFF_X").is_err());
+    }
+
+    const GB: usize = 1 << 30;
+
+    #[test]
+    fn only_spare_memory_is_taken() {
+        assert_eq!(store_share("auto", 45 * GB, true), 39 * GB);
+        // too little left (the RTX PRO 6000 beside a Llama session), off, or no grouped sums: nothing
+        for (v, free, grouped) in [("auto", 7 * GB, true), ("auto", 0, true), ("", 45 * GB, true), ("0", 45 * GB, true), ("x", 45 * GB, true), ("auto", 45 * GB, false)] {
+            assert_eq!(store_share(v, free, grouped), 0, "{v} {free} {grouped}");
+        }
+        assert_eq!(store_share("4", 45 * GB, true), 4 * GB);
+        assert_eq!(store_share("40", 11 * GB, true), 10 * GB);
     }
 }

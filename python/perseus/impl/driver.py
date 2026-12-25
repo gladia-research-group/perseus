@@ -1708,6 +1708,8 @@ class StreamedPlannedRun:
             sets = [{(id(self.records[t][b].pts[nm]), lv_) for b in self.records[t]
                      for nm, lv_, _d, f in self.classes[self.class_of[t]]["progs"][b].pt_refs if f != "stream"}
                     for t in sorted(self.records)]
+            if self._stages_ahead():    # a token's values and the next one's side by side
+                sets = [a | b for a, b in zip(sets, sets[1:] + sets[-1:])]
             if self.pt_cache:
                 sets = [set().union(*sets)]
             pt_levels = stage_levels(sets, n_q)
@@ -1779,7 +1781,7 @@ class StreamedPlannedRun:
         self.fhe.device_sync()
         self.kv_init_s = time.time() - ti
         self._resident = {}          # (id(values), level) -> (values, store name)
-        self._pt_serial = 0
+        self._pt_serial, self._ahead, self._begun = 0, None, None
         if self.pt_cache:
             tp, n_pre = time.time(), 0
             for t in sorted(self.records):
@@ -1817,43 +1819,107 @@ class StreamedPlannedRun:
         return out
 
     # ── per token ──
-    def _patch(self, t, c, recs):
-        """Token t's dynamic arguments and plaintexts on class c's programs (eager: slots by value)."""
+    def _patch_stage(self, t, c, b, r, need, items):
+        """`_patch` of stage b (`r`: its record): its dynamic arguments and the store names its plaintexts are read by.
+        `need` collects the values the token reads, `items` those that are not in the store yet."""
+        # the token's stream was checked against the class's reference when the classes were made (prepare)
+        s0, k0 = (dict(x) for x in c["diffs"][t][b]) if t in c["diffs"] else diff_block(self.records[c["ref"]][b], r)[:2]
+        for pk in [b] + [lab for lab, vb in self.variants.items() if vb == b and lab in c["progs"]]:
+            p, s, k = c["progs"][pk], dict(s0), dict(k0)
+            for nm, (kind, v0) in c["ref_dyn"][pk].items():
+                if kind == "s":
+                    p.set_scalar(nm, s.pop(nm, v0))
+                else:
+                    p.set_rotation(nm, k.pop(nm, v0))
+            if s or k:
+                raise RuntimeError(f"token {t} block {b}: steps the class's tokens kept constant change: "
+                                   f"{sorted(s) + sorted(k)}")
+            pairs = []
+            for i, nm, lv in c["pt_idx"][pk]:
+                v = r.pts[nm]
+                key = (id(v), lv)
+                if key not in need:
+                    have = self._resident.get(key)
+                    if have is None:
+                        self._pt_serial += 1
+                        have = (v, f"v{self._pt_serial}")
+                        items.append((have[1], lv, v))
+                    need[key] = have
+                pairs.append((i, need[key][1]))
+            p.retarget_pts(pairs)
+
+    def _patch(self, t, c, recs, ahead=False):
+        """Token t's dynamic arguments and plaintexts on class c's programs (eager: slots by value). `ahead`: while the
+        device still runs the token before, whose plaintexts must stay: None when t stages or evicts one."""
         need, items = {}, []
         for b, r in recs.items():
-            # the token's stream was checked against the class's reference when the classes were made (prepare)
-            s0, k0 = (dict(x) for x in c["diffs"][t][b]) if t in c["diffs"] else diff_block(self.records[c["ref"]][b], r)[:2]
-            for pk in [b] + [lab for lab, vb in self.variants.items() if vb == b and lab in c["progs"]]:
-                p, s, k = c["progs"][pk], dict(s0), dict(k0)
-                for nm, (kind, v0) in c["ref_dyn"][pk].items():
-                    if kind == "s":
-                        p.set_scalar(nm, s.pop(nm, v0))
-                    else:
-                        p.set_rotation(nm, k.pop(nm, v0))
-                if s or k:
-                    raise RuntimeError(f"token {t} block {b}: steps the class's tokens kept constant change: "
-                                       f"{sorted(s) + sorted(k)}")
-                pairs = []
-                for i, nm, lv in c["pt_idx"][pk]:
-                    v = r.pts[nm]
-                    key = (id(v), lv)
-                    if key not in need:
-                        have = self._resident.get(key)
-                        if have is None:
-                            self._pt_serial += 1
-                            have = (v, f"v{self._pt_serial}")
-                            items.append((have[1], lv, v))
-                        need[key] = have
-                    pairs.append((i, need[key][1]))
-                p.retarget_pts(pairs)
-        gone = [] if self.pt_cache else [(name, lv) for key, (_v, name) in self._resident.items() if key not in need
-                                         for lv in (key[1],)]
+            self._patch_stage(t, c, b, r, need, items)
+        gone = [] if self.pt_cache else self._unread(need)
+        if ahead and (gone or items):
+            return None
         if gone:
             self.store.evict(gone)
         if items:
             self.store.stage(items)
         self._resident = {**self._resident, **need} if self.pt_cache else need
         return len(items)
+
+    def _unread(self, need):
+        """The store's (name, level) of the resident values not in `need`."""
+        return [(name, key[1]) for key, (_v, name) in self._resident.items() if key not in need]
+
+    @staticmethod
+    def _stages_ahead():
+        """PC_PATCH_AHEAD=2: stage by stage, the next token's plaintexts and arguments behind this token's issue
+        (`_begin_next`). One device: a helper mirrors the store as it was when a program was issued."""
+        return os.environ.get("PC_PATCH_AHEAD", "0") == "2" and not os.environ.get("PC_REMOTE_DEVICE")
+
+    def _begin_next(self, t, b):
+        """PC_PATCH_AHEAD=2, stage b of token t - 1 just issued: that stage patched for token t while the device works, its
+        new plaintexts encoded into free slots. Token t - 1 does not run the stage again, and nothing it reads is evicted
+        or written before `_finish_patch`, so every slot the device may still read keeps its words."""
+        if not self._stages_ahead() or self.pt_cache or self.tap or self.debug or t not in self.records or t not in self.class_of:
+            return
+        if self._begun is None or self._begun[0] != t:
+            self._begun = (t, {}, set(), [0])
+        _t, need, done, staged = self._begun
+        r = self.records[t].get(b)
+        if r is None or b in done:
+            return
+        items, ahead = [], dict(need)
+        self._patch_stage(t, self.classes[self.class_of[t]], b, r, ahead, items)
+        if len(self._resident) + len(items) > self.session_args["pt_slots"]:
+            return      # no free slots before token t - 1's are evicted: `_finish_patch` does the stage
+        need.update(ahead)
+        if items:
+            self.store.stage(items)
+            self._resident.update({key: need[key] for key in need if key not in self._resident})
+        done.add(b)
+        staged[0] += len(items)
+
+    def _finish_patch(self, t, c, recs):
+        """Token t's patch where `_begin_next` left it: the stages it has not done, then the values t does not read out."""
+        _t, need, done, staged = self._begun
+        self._begun, items = None, []
+        for b, r in recs.items():
+            if b not in done:
+                self._patch_stage(t, c, b, r, need, items)
+        gone = self._unread(need)
+        if gone:
+            self.store.evict(gone)
+        if items:
+            self.store.stage(items)
+        self._resident = need
+        return staged[0] + len(items)
+
+    def _patch_ahead(self, t):
+        """PC_PATCH_AHEAD=1: token t's arguments set while the device works through the token before it, instead of
+        between the two with the device idle. Not with an argmax stage or a tap, which still run on that token."""
+        if (os.environ.get("PC_PATCH_AHEAD", "0") != "1" or self.argmax_stage or self.tap or self.debug
+                or t not in self.records or t not in self.class_of):
+            return
+        if self._patch(t, self.classes[self.class_of[t]], self.records[t], ahead=True) is not None:
+            self._ahead = t
 
     def input_ct(self, t, rows, p):
         """Block 0's input of token t: its row packed on the token lanes at the program's input (level, deg)."""
@@ -1879,6 +1945,7 @@ class StreamedPlannedRun:
         c = self.classes[self.class_of[t]]
         p = c["progs"][n + 2]
         p.run(self._from_stage(n + 1, p), [(j, reg) for j, reg in zip(c["out"][n + 2], self.reg_out[n + 2])])
+        self._begin_next(t + 1, n + 2)
         return self.reg_out[n + 2][0]
 
     def token(self, t, rows, argmax=None, entry=None, variant=None):
@@ -1891,7 +1958,12 @@ class StreamedPlannedRun:
         recs = self.records[t]
         c = self.classes[self.class_of[t]]
         t_rec = time.time() - tt
-        n_staged = self._patch(t, c, recs)
+        if self._begun is not None and self._begun[0] == t:
+            n_staged = self._finish_patch(t, c, recs)
+        else:
+            self._begun = None
+            n_staged = 0 if self._ahead == t else self._patch(t, c, recs)
+        self._ahead = None
         t_patch = time.time() - tt - t_rec
         info = []
         n, U = self.n, self.U
@@ -1922,11 +1994,13 @@ class StreamedPlannedRun:
                          f"{info[-1]['first_mismatches'][:3]}")
             if self.debug:
                 self._check(t, b, recs[b])
+            self._begin_next(t + 1, b)
         t_issue = time.time() - tt - t_rec - t_patch
         rec = {"record_s": round(t_rec, 3), "patch_s": round(t_patch, 3), "issue_s": round(t_issue, 3),
                "enc_s": round(t_enc, 3), "staged": n_staged, "class": self.class_of[t],
                "served": "".join(i["served"][0] for i in info)}
         self._last = t
+        self._patch_ahead(t + 1)
         return self.reg_out[n], rec
 
     def _from_stage(self, b, p):
@@ -1941,6 +2015,7 @@ class StreamedPlannedRun:
         n = self.n
         p = self.classes[self.class_of[t]]["progs"][n + 1]
         p.run(self._from_stage(n, p), [(j, reg) for j, reg in zip(self.classes[self.class_of[t]]["out"][n + 1], self.reg_out[n + 1])])
+        self._begin_next(t + 1, n + 1)
         return self.reg_out[n + 1]
 
     def _check(self, t, b, r):

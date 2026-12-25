@@ -72,6 +72,9 @@ fn new_roles_are_samples_under_the_declared_secret() {
         KeyReq { role: Role::SparseRot { step: 512, galois: pc_core::galois::rotation_galois(512, n).unwrap() }, shape: full },
         KeyReq { role: rot(1), shape: KeyShape::stc_ps_kp(&chain, 4, 6).unwrap() },
         KeyReq { role: rot(1024), shape: KeyShape::stc_ps_kp(&chain, 4, 6).unwrap() },
+        // level rotation keys (PC_LOW_KEYS): the same step again, one key per limb top
+        KeyReq { role: rot(1), shape: KeyShape::stc_ps_kp(&chain, 6, 7).unwrap() },
+        KeyReq { role: rot(1), shape: KeyShape::stc_ps_kp(&chain, 8, 9).unwrap() },
     ];
     let level_tops: Vec<usize> = (16..=46).step_by(2).filter(|&t| chain.level_relin_layout(t, LEVEL_RELIN_CAP).is_some()).collect();
     assert!(!level_tops.is_empty());

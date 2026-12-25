@@ -14,7 +14,8 @@ import numpy as np
 from .config import REF_PREV, REF_SELF, REF_SINK, SoftmaxCfg, ref_key
 from .layout import Dims
 from .layout import (active_mask, complex_vlane_mask, hrs_pos0, pair_offsets, pair_pack_mask, pair_pos, pair_tx,
-                     qkt_complex_odd_mask, qkt_group_mask, real_head_half_mask, real_head_tok0_mask, score_mask,
+                     qkt_complex_odd_mask, qkt_group_mask, real_head_half_mask, real_head_tok0_mask,
+                     rearrange_qkv_biases, score_mask,
                      stride_mask, vlane_mask, vpair_mask_complex)
 from .linear import linear, linear_multi
 from . import kv_homes, smcheb
@@ -114,6 +115,8 @@ def _pair(rt, cfg, kc: int) -> bool:
     the paired ones, and complex_softmax_v pairs the summed V the same way and unpacks its output to the tok0 slots."""
     if cfg is None or not int(getattr(cfg, "pair_heads", 0) or 0) or getattr(rt, "gq_merge", 1) > 1:
         return False
+    if getattr(cfg, "shift_quad", ()):          # the query's quadratic form is a tH-layout value
+        return False
     d = rt.dims
     return sm_periodic(rt, kc) == 1 and d.H % 2 == 0 and 2 * _key_lanes(d, cfg, kc) == d.t
 
@@ -198,6 +201,10 @@ def _fold_mask_items(rt, cfg: SoftmaxCfg, kc: int):
 
 
 def _softmax_mask_items(d, cfg: SoftmaxCfg, kc: int, per: int, affine=(1.0, 0.0), pair: bool = False, hp: int = 0):
+    if cfg.shift_vec:
+        if hp:
+            raise ValueError("SM_HEAD_PACK: no shifted softmax")
+        return _shift_mask_items(d, cfg, kc, per, affine, pair)
     if hp:       # SM_HEAD_PACK: the score / active masks on the packed layout's active slots (0.5 / kc: the head's count)
         if pair or (cfg.ref_keys and _ref_covers(d, cfg, kc) and not _ref_sink_only(cfg)):
             raise ValueError("SM_HEAD_PACK: no paired heads, no self / previous-key centring")
@@ -241,6 +248,62 @@ def _softmax_mask_items(d, cfg: SoftmaxCfg, kc: int, per: int, affine=(1.0, 0.0)
                       for sc in _exp_fold_scales(cfg)]
 
 
+def shift_slots(d, cfg: SoftmaxCfg):
+    """SoftmaxCfg.shift_vec as the K push's slot vector: head h's a_h on its features, token lane 0."""
+    a = np.asarray(cfg.shift_vec, dtype=np.float64).reshape(-1, d.d_head_real)
+    if a.shape[0] != d.H_real:
+        raise ValueError(f"shift_vec: {a.shape[0]} heads, the model has {d.H_real}")
+    full = np.concatenate([a.ravel(), np.zeros((d.H - d.H_real) * d.d_head_real)])
+    out = np.zeros(d.N)
+    out[np.arange(d.hid) * d.t] = rearrange_qkv_biases(full, d.H)
+    return out
+
+
+def _shift_quad(rt, scores, q, cfg: SoftmaxCfg, kc: int, scale: float):
+    """SoftmaxCfg.shift_quad: minus the head's sum_j w_j (q_j^2 + q_(j + d_head/2)^2) / d_head, on every slot of the head
+    (`q`: qkt_query's copy without a scale; `scale`: the scores' own). A mask, a product and the head-dimension ladder:
+    the level of q.K^T's scores."""
+    ops, d = rt.ops, rt.dims
+    def build():
+        w = np.asarray(cfg.shift_quad, dtype=np.float64).reshape(d.H_real, -1)
+        full = np.zeros((d.H, d.d_head_real))
+        full[:d.H_real] = np.concatenate([w, w], axis=1) * (-scale / d.d_head_real)
+        return np.repeat(rearrange_qkv_biases(full.ravel(), d.H), d.t)
+    tag = "%08x" % (hash(cfg.shift_quad) & 0xffffffff)
+    x = ops.mult(q, rt.mult_mask(q, ("sm.shift.quad", tag, scale), build))
+    x = ops.tag_reduce(rotsum(ops, x, d.tH, d.N), d.tH)
+    return ops.tag_reduce(ops.add(scores, x), max(sm_periodic(rt, kc), 1) * d.tH)
+
+
+def _shift_check(cfg, kv, kc: int):
+    on = bool(getattr(cfg, "shift_vec", ()))
+    if on != (getattr(kv, "shift", None) is not None):
+        raise ValueError("softmax shift: the softmax config and the K cache disagree")
+    if on and not 0 < kc <= cfg.ref_window:
+        raise ValueError(f"the shifted softmax covers 1..{cfg.ref_window} keys, not {kc}")
+
+
+def _shift_mask_items(d, cfg: SoftmaxCfg, kc: int, per: int, affine, pair: bool = False):
+    """The masks of a shifted softmax (SoftmaxCfg.shift_vec): every head's own constant b_h + g_h ln kc comes off its
+    active slots with the score mask, and the active mask is 1/2 (2 Re's half; no 1 / kc: the bands are the row sum's)."""
+    al, be = affine
+    mean = (cfg.clip_hi + cfg.clip_lo) / 2.0
+    c = np.zeros(d.H)
+    c[:d.H_real] = np.asarray(cfg.shift_bias) + np.asarray(cfg.shift_lnkc or [0.0] * d.H_real) * math.log(kc)
+    tag = "%08x" % (hash((cfg.shift_bias, cfg.shift_lnkc)) & 0xffffffff)
+    per_head = lambda: c[(np.arange(d.N) % d.tH) // d.t]
+    act = lambda: 2.0 * kc * active_mask(d, kc, periodic=per)
+    items = [(("sm.score.sh", cfg.clip_lo, mean, kc, int(per), tag, al, be),
+              lambda: al * np.where(act() > 0, -mean - per_head(), 0.0) - be)]    # empty slots: mid-domain, masked after
+    if not cfg.exp_mask_fold:
+        items.append((("sm.active.sh", kc, int(per)), lambda: 0.5 * act()))
+    else:
+        p = 2 ** cfg.log2delta1
+        items += [(("sm.activef.sh", kc, int(per), p, sc), lambda sc=sc: sc * 0.5 ** (1.0 / p) * act())
+                  for sc in _exp_fold_scales(cfg)]
+    return [_pair_item(d, i) for i in items] if pair else items
+
+
 def _exp_fold_scales(cfg: SoftmaxCfg):
     """exp_mask_fold 1: the masked series' scales; 2: also the leaves that take the mask term by term (their
     coefficients, added or multiplied: poly leaf_terms="budget"), so a series with no leaf slack keeps its depth."""
@@ -280,9 +343,13 @@ def _ref_check(d, cfg: SoftmaxCfg, kc: int):
         raise ValueError(f"reference-key centring covers 1..{_ref_limit(d, cfg)} keys, not {kc}")
 
 
-def sink_only(cfg, where: str):
+def sink_only(cfg, where: str, shift: bool = False):
     """A path whose keys come off key 0 on the K side (the CCMM prefill's BOS key) takes a config centred on key 0;
-    the self / previous-key references stay the complex-packed decode's."""
+    the self / previous-key references stay the complex-packed decode's. `shift`: the path takes SoftmaxCfg.shift_vec."""
+    if getattr(cfg, "shift_vec", ()) and not shift:
+        raise ValueError(f"{where}: a shifted softmax needs the complex-packed decode")
+    if getattr(cfg, "half_first", 0) and where != "attention_paged":
+        raise ValueError(f"{where}: half_first runs on the paged CCMM prefill and the complex-packed decode")
     if getattr(cfg, "ref_keys", ()) and not _ref_sink_only(cfg):
         raise ValueError(f"{where}: reference-key centring on the self / previous key needs the complex-packed decode")
 
@@ -290,7 +357,7 @@ def sink_only(cfg, where: str):
 def uncentred_only(cfg, where: str):
     """The softmax paths that do not centre (all but the complex-packed decode's complex_qkt) refuse a centred config:
     its exp domain and bands are in centred units."""
-    if getattr(cfg, "ref_keys", ()):
+    if getattr(cfg, "ref_keys", ()) or getattr(cfg, "shift_vec", ()):
         raise ValueError(f"{where}: reference-key centring needs the complex-packed decode (complex_qkt)")
 
 
@@ -476,8 +543,8 @@ def rope_step_masks(rt, rope, pos: int, packing: str = "cachemir"):
             "cachemir_complex.lanes": ("kpush.tok0", lambda: real_head_tok0_mask(d)),
             "cachemir": ("kpush.tok0h.c", lambda: 0.5 * real_head_half_mask(d)),
             "real": ("kpush.tok0h", lambda: real_head_half_mask(d))}[packing]
-    return (_rope_items(rt, rope, pos, "tok0", lambda: real_head_tok0_mask(d))
-            + _rope_items(rt, rope, pos, *push))
+    push = _rope_items(rt, rope, pos, *push)
+    return _rope_items(rt, rope, pos, "tok0", lambda: real_head_tok0_mask(d)) + push
 
 
 def _hrs_pack_item(d, seed: float, site: str, scale: float = 1.0):
@@ -515,12 +582,144 @@ class KVCache:
         return cts, keys
 
 
+# ── the diagonal K cache (SM_KDIAG) ──
+# The scores of token group g sit in every tH block b with b % P == g, so key group g is only ever summed over the
+# feature blocks for those blocks. Stored by diagonal, D_d[b] = K_{(b - d) mod P}[b], one sum serves every group:
+#   sum_{g} [b % P == g] sum_j rot_j(q K_g)  =  (1 + rot_P + ..) sum_{d < P} rot_d(q D_d)
+# with rot_j a rotation by j blocks: diagonals 2j and 2j + 1 on the two axes of one ciphertext, baby-step giant-step over
+# j = a + B b (the K babies rotated at the push, the q ones hoisted). While only the first P' < P groups hold keys, D_d
+# and D_(d + P') never fill the same slot, so the ciphertexts of equal b mod P' / 2B add up to the narrower cache of
+# period P' (at least 2B): the read has P' / 2 products whatever P is, and widening costs nothing.
+# The key arrives as in the buckets (RoPE's mask, minus key 0, on its token lane: the group ciphertext); a second mask
+# deals it to the diagonals, the same 2 P / 2B block masks at every position. That level is the one the scores' own mask
+# took: a slot no key has taken is 0 in every diagonal, and the softmax's scale rides the query. Up to _KDIAG_FROM keys the
+# buckets are cheaper: they stay, and the first push past them deals them over.
+_KDIAG_B = 8
+_KDIAG_FROM = 40
+
+
+def kdiag(rt) -> int:
+    """SM_KDIAG=<P>: past _KDIAG_FROM keys the K cache by diagonal, P token groups (P t keys at most; Llama-3-8B: 64 groups
+    of 8 keys), kept in P / 2 ciphertexts of the same names at every position. 0 (default): the K groups in buckets
+    (_pack_k_pair)."""
+    v = int(os.environ.get("SM_KDIAG", "0") or 0)
+    if not v:
+        return 0
+    d = rt.dims
+    if v & (v - 1) or v < 2 * _KDIAG_B or v * d.tH > d.N:
+        raise ValueError(f"SM_KDIAG={v}: a power of two from {2 * _KDIAG_B} to N / tH = {d.N // d.tH}")
+    if _hp(rt):
+        raise ValueError("SM_KDIAG: no SM_HEAD_PACK")
+    if kv_homes.devices():
+        raise ValueError("SM_KDIAG: one device's K cache only (PC_KV_HOMES splits the buckets)")
+    return v
+
+
+def kdiag_at(rt, kc: int) -> int:
+    """kdiag's P when a cache of kc keys is held by diagonal, else 0."""
+    return kdiag(rt) if kc > _KDIAG_FROM else 0
+
+
+def _kdiag_mask_item(d, P: int, h: int, scale: float = 1.0):
+    """A group ciphertext's part of a stored one: the blocks h (mod P) on the real axis, h + 1 on the imaginary one."""
+    def build():
+        blk = np.arange(d.N) // d.tH % P
+        return scale * ((blk == h) + 1j * (blk == (h + 1) % P))
+    return ("kpush.diag", P, h) + (() if scale == 1.0 else (scale,)), build
+
+
+def _kdiag_mask_items(d, P: int, g: int, scale: float = 1.0):
+    return [_kdiag_mask_item(d, P, (g + 2 * _KDIAG_B * b) % P, scale) for b in range(P // 2 // _KDIAG_B)]
+
+
+def _kdiag_deal(rt, kv, K, g: int, P: int, scale: float = 1.0):
+    """Group g's ciphertext K (its keys on their lanes, times 1 / scale) into the diagonals: one hoisted rotation group,
+    one mask per stored ciphertext."""
+    ops, d, B = rt.ops, rt.dims, _KDIAG_B
+    items, G = _kdiag_mask_items(d, P, g, scale), P // 2 // B
+    K = _rescaled(ops, K)                                                 # one rescale, not one per rotation
+    new = not kv.k_buckets
+    parts = [None] * (B * G)
+    for a, r in enumerate([K] + ops.rotate_many(K, [2 * a * d.tH for a in range(1, B)])):
+        for b, m in enumerate(rt.mult_masks(r, [i[0] for i in items], [i[1] for i in items])):
+            if new:
+                parts[b * B + a] = ops.copy(m)
+            else:
+                ops.inplace_add(kv.k_buckets[b * B + a], m)
+    if new:
+        kv.k_buckets = parts
+
+
+def _rescaled(ops, x):
+    """`x`, a pending rescale paid now (a recorded op, unlike ops.realize); nothing on plain slot vectors."""
+    return ops.level_to(x, ops.level(x) + ops.unit) if hasattr(ops, "level_to") and ops.noise_deg(x) == 2 else x
+
+
+def _kdiag_scope(rt, first: bool):
+    """The deal's step (nothing on plain slot vectors: prefix.PlainOps)."""
+    return rt.step("kdiag", shape="first" if first else "deal") if hasattr(rt.ops, "inf") else contextlib.nullcontext()
+
+
+def _kdiag_push(rt, kv, K, P: int):
+    """The new key (K: the group ciphertext the buckets would take) into every diagonal; the first push past the
+    buckets deals their groups over first."""
+    ops, d = rt.ops, rt.dims
+    n = kv.k_count
+    if n >= P * d.t:
+        raise ValueError(f"SM_KDIAG={P} holds {P * d.t} keys")
+    if n == _KDIAG_FROM:
+        old, pend = kv.k_buckets, kv.k_pend
+        kv.k_buckets, kv.k_pend = [], []
+        for c, x in enumerate(old):
+            conj = ops.conjugate(x)                                       # 2 K_2c, 2 K_2c+1
+            _kdiag_deal(rt, kv, ops.add(x, conj), 2 * c, P, 0.5)
+            _kdiag_deal(rt, kv, ops.mult_i(ops.sub(conj, x)), 2 * c + 1, P, 0.5)
+        for j, x in enumerate(pend):
+            _kdiag_deal(rt, kv, x, 2 * len(old) + j, P)
+    _kdiag_deal(rt, kv, K, n // d.t, P)
+
+
+def _kdiag_scale(d, scale: float) -> float:
+    """What the query of a diagonal cache carries for the scores' mask it has not (qkt_group_mask's value)."""
+    return scale * 0.5 / math.sqrt(d.d_head_real)
+
+
+def _kdiag_qkt(rt, kv, q):
+    """complex_qkt on the diagonal cache, `q` times _kdiag_scale."""
+    ops, d, kc = rt.ops, rt.dims, kv.k_count
+    per = sm_periodic(rt, kc)
+    if not per:
+        raise ValueError("SM_KDIAG needs SM_PERIODIC=2 (periodic scores at every length)")
+    B, G = _KDIAG_B, max(1, per // 2 // _KDIAG_B)
+    P = 2 * B * G                                                         # the period read, up to the stored one
+    qb = [q] + ops.rotate_many(q, [2 * a * d.tH for a in range(1, B)])
+    z = None
+    for b in range(G):
+        cs = kv.k_buckets[b * B:(b + 1) * B]
+        for f in range(b + G, len(kv.k_buckets) // B, G):
+            cs = [ops.add(c, x) for c, x in zip(cs, kv.k_buckets[f * B:(f + 1) * B])]
+        x = ops.mult(qb[0], cs[0])
+        ops.mult_add_many(x, cs[1:], qb[1:])
+        if b:
+            x = ops.rotate(x, 2 * b * B * d.tH)
+        z = x if z is None else ops.add(z, x)
+    conj = ops.conjugate(z)
+    im = ops.mult_i(ops.sub(conj, z))                                     # 2 Im z
+    s = ops.add(ops.add(z, conj), ops.rotate(im, d.tH))
+    s = rotsum(ops, s, P * d.tH, d.N)                                     # the other feature blocks
+    if per < P:                                                           # fewer groups than P: the shorter period
+        with _gp_scope(rt, per):
+            s = rotsum(ops, s, per * d.tH, P * d.tH)
+    # no mask here to tell it: the sparse refreshes down the softmax route by this period
+    return ops.tag_reduce(s, per * d.tH)
+
+
 class ComplexKVCache:
     """The cachemir_complex caches (cachemir_complex_kv_cache.cu): K groups paired into
     complex buckets (group 2c on the real axis, 2c+1 on the imaginary axis; up to two real
     groups pending), V lanes paired into d_head/2 buckets (lane 2p real, 2p+1 imaginary)."""
 
-    def __init__(self, d_head: int, centre: bool = False):
+    def __init__(self, d_head: int, centre: bool = False, shift=None):
         self.k_buckets = []
         self.k_pend = []
         # the level the V states are pushed and kept at, 0 = the refresh's own (a planned run: driver.v_state_levels)
@@ -532,6 +731,10 @@ class ComplexKVCache:
         # (mask key, slot vector): the public biases of K, V and Q, added to the push's payload after its refresh
         # (token lanes 0, 1 and 2)
         self.bias = None
+        # SoftmaxCfg.shift_vec: (name, slot vector) of the public vector every key is pushed minus (shift_slots)
+        self.shift = shift
+        if centre and shift is not None:
+            raise ValueError("a K cache is centred on key 0 or shifted by a public vector, not both")
         self.k_count = 0
         self.v_count = 0
 
@@ -588,6 +791,7 @@ def cache_kv_push_packed_complex(rt, kv: ComplexKVCache, P_in, q=None, rope=None
     A centred cache (kv.centre) takes K minus key 0, held in kv.k_ref from the first token."""
     ops, d = rt.ops, rt.dims
     kvl = getattr(ops, "kv_lanes", False)
+    kd = kdiag_at(rt, kv.k_count + 1)
     q_out = None
     qpad = q if isinstance(q, QPad) else None
     if qpad is not None:
@@ -638,6 +842,9 @@ def cache_kv_push_packed_complex(rt, kv: ComplexKVCache, P_in, q=None, rope=None
         K = rope_mask(rt, K2, "kpush.tok0h", lambda: real_head_half_mask(d), rope, pos)
         if kv.centre:
             K = _ref_push(rt, kv, K2, K, half=True)
+    if kv.shift is not None:
+        # SoftmaxCfg.shift_vec: s_j - q.a on every key, a shift of the whole row the softmax does not see; no level
+        K = rt.add_mask(K, ("kpush.shift", kv.shift[0]), lambda: -kv.shift[1])
     hp = _hp(rt)
     if hp and kv.centre:
         raise ValueError("SM_HEAD_PACK: an uncentred K cache only")
@@ -648,7 +855,11 @@ def cache_kv_push_packed_complex(rt, kv: ComplexKVCache, P_in, q=None, rope=None
     else:
         K = ops.rotate(K, -(kv.k_count % d.t))
     # bucket_k_complex (SM_HEAD_PACK: a pending ciphertext holds a packed group, two groups)
-    if kv.k_count % (2 * d.t if hp else d.t) == 0:
+    if kd:
+        # a step of its own: every other name of the push is the buckets', so their plans bind
+        with _kdiag_scope(rt, kv.k_count == _KDIAG_FROM):
+            _kdiag_push(rt, kv, K, kd)
+    elif kv.k_count % (2 * d.t if hp else d.t) == 0:
         kv.k_pend.append(ops.copy(K))
     else:
         ops.inplace_add(kv.k_pend[-1], K)
@@ -665,6 +876,8 @@ def cache_kv_push_packed_complex(rt, kv: ComplexKVCache, P_in, q=None, rope=None
     # past the masks' own level and short of the reactive ceiling (a stored state there is no planned state)
     if kvl and kv.v_level and X.level + ops.unit < kv.v_level < ops.level_limit():
         X = ops.level_to(ops.copy(X), kv.v_level)
+    elif kd and kvl and kv.v_level:
+        X = ops.copy(X)         # V kept where the refresh lands: the copy still counts, so the names below stay the buckets' plan's
     if kvl:
         if hp:
             v = ops.rotate(X, (1 - rr - up) % d.N)        # one rotation at every position (the push's names)
@@ -707,10 +920,12 @@ def _pack_k_pair(ops, kv: ComplexKVCache, d, hp: int = 0):
         kv.k_pend.clear()
 
 
-def qkt_query(rt, query, cfg, kc: int, rope=None, pos=None):
-    """complex_qkt's query: RoPE folded into the tok0 head mask, then copied over the key lanes."""
+def qkt_query(rt, query, cfg, kc: int, rope=None, pos=None, scale: float = 1.0):
+    """complex_qkt's query: RoPE folded into the tok0 head mask, then copied over the key lanes. `scale`: times it, a level."""
     d = rt.dims
     q = rope_mask(rt, query, "tok0", lambda: real_head_tok0_mask(d), rope, pos)
+    if scale != 1.0:
+        q = _rescaled(rt.ops, rt.ops.mult(q, scale))     # one rescale, not one per rotation of it
     if _hp(rt):
         q = rt.ops.add(q, rt.ops.rotate(q, d.N - _hp(rt)))   # SM_HEAD_PACK: the query on the upper half too
     lanes = _key_lanes(d, cfg, kc) if sm_periodic(rt, kc) == 1 else d.t   # GQA's merged heads too: same key lanes
@@ -728,7 +943,21 @@ def complex_qkt(rt, kv: ComplexKVCache, query, scale: float = 1.0, rope=None, po
     whose names do not depend on the cache's shape: _ref0_score reads it)."""
     ops, d = rt.ops, rt.dims
     kc = kv.k_count
-    q = query if prepared else qkt_query(rt, query, cfg, kc, rope, pos)
+    _shift_check(cfg, kv, kc)
+    kd = kdiag_at(rt, kc)
+    ks = _kdiag_scale(d, scale) if kd else 1.0
+    quad = bool(getattr(cfg, "shift_quad", ()))
+    if prepared:
+        q = ops.mult(query, ks) if kd else query
+        if quad:        # mha's own steps make the query and take the quadratic part (_shift_quad) off
+            q, quad = _rescaled(ops, q), False
+    elif quad:
+        if merge or not sm_periodic(rt, kc):
+            raise ValueError("shift_quad: the periodic scores of unmerged heads only")
+        q1 = qkt_query(rt, query, cfg, kc, rope, pos)
+        q = _rescaled(ops, ops.mult(q1, ks)) if kd else q1
+    else:
+        q = qkt_query(rt, query, cfg, kc, rope, pos, ks)
     # PC_KV_HOMES: the scores summed per device that holds the buckets (kv_homes.k_bucket_home), the sums added at the
     # end; one sum (device 0's) otherwise, the op stream as it always was. The additions are exact: the same scores.
     homes = kv_homes.devices()
@@ -746,6 +975,15 @@ def complex_qkt(rt, kv: ComplexKVCache, query, scale: float = 1.0, rope=None, po
     hp = _hp(rt)
     if hp and (merge or pair or centred):
         raise ValueError("SM_HEAD_PACK: no merged GQA heads, no paired heads, no K-side centring")
+    if kd:
+        if merge or pair or (centred and not _ref_sink_only(cfg)):
+            raise ValueError("SM_KDIAG: no merged GQA heads, no paired heads, centring on key 0 only")
+        if centred != kv.centre:
+            raise ValueError("reference-key centring: the softmax config and the K cache disagree")
+        if centred:
+            _ref_check(d, cfg, kc)
+        attn = _kdiag_qkt(rt, kv, q)
+        return _shift_quad(rt, attn, q1, cfg, kc, scale) if quad else attn
     sh = _qkt_share(rt) if not (merge or centred or pair or hp) else 0
     def bucket_scores(gc, result):
         g_even, g_odd = 2 * gc, 2 * gc + 1
@@ -818,7 +1056,7 @@ def complex_qkt(rt, kv: ComplexKVCache, query, scale: float = 1.0, rope=None, po
             ops.inplace_add(attn, parts[h])
     if pair:
         attn = ops.tag_reduce(attn, d.tH // 2)                  # the paired scores repeat every tH/2 slots
-    return attn
+    return _shift_quad(rt, attn, q1, cfg, kc, scale) if quad else attn
 
 
 def _qkt_share(rt) -> int:
@@ -923,11 +1161,13 @@ def pv_product_name(block: int) -> str:
     return f"sc_blk{block}_softmaxv_5"
 
 
-def complex_softmax_v(rt, kv: ComplexKVCache, probs, lanes: int = 0, pair: bool = False):
+def complex_softmax_v(rt, kv: ComplexKVCache, probs, lanes: int = 0, pair: bool = False, recip=None):
     """complex_softmax_v: pair the scores of lanes 2j and 2j+1 as s_2j - i s_2j+1, so one
     product with the V pair bucket sums both lanes on the real axis; hoisted rotations feed
     the pair products, then the token ladder, 2 Re and the tok0 half mask.
-    `pair` (_pair): P is in the paired layout; the summed V is paired the same way (_pair_v), the output unpacked."""
+    `pair` (_pair): P is in the paired layout; the summed V is paired the same way (_pair_v), the output unpacked.
+    `recip` (SM_PV_BESIDE): `probs` are the scores before their division and this the reciprocal of their sum times the
+    tok0 half mask: it takes the mask's place in the last product."""
     ops, d = rt.ops, rt.dims
     n_pairs = d.d_head_real // 2
     per = sm_periodic(rt, kv.k_count)
@@ -961,7 +1201,11 @@ def complex_softmax_v(rt, kv: ComplexKVCache, probs, lanes: int = 0, pair: bool 
         res = im_cleanse(ops, res)
         if _hp(rt):
             res = ops.add(res, ops.rotate(res, _hp(rt)))   # SM_HEAD_PACK: the upper half's output folded down
+        if recip is not None:
+            return ops.mult(res, recip)
         return rt.mult_mask(res, "tok0.h", lambda: real_head_half_mask(d))
+    if recip is not None:
+        raise ValueError("SM_PV_BESIDE: P.V on the SM_PERIODIC=2 path only")
     if _hp(rt):
         raise ValueError("SM_HEAD_PACK: P.V on the SM_PERIODIC=2 path only")
     if per == 1:
@@ -1189,9 +1433,15 @@ def _thor_exp(rt, scores, cfg: SoftmaxCfg, kc: int, folded: bool = False):
     refresh = _gs_num_refresh(ops, cfg) and _gs_num_first(cfg) == 0      # only when round 0 is folded
     for i in range(cfg.log2delta1):
         if refresh and i == cfg.log2delta1 - 1:
-            z = _num_refresh(ops, z)     # SoftmaxCfg.gs_num_refresh: before the last squaring
+            z = _num_refresh(ops, z, 0)     # SoftmaxCfg.gs_num_refresh: before the last squaring
+        if cfg.half_first and i == cfg.log2delta1 - 1:
+            half = im_cleanse(ops, z)       # e^(s / 2) times sqrt(2)
+            if cfg.half_first == 2:         # the full exponentials are never formed
+                return None, half
         z = ops.square(z)
     z = im_cleanse(ops, z)
+    if cfg.half_first:
+        return z, half
     return z if cfg.exp_mask_fold else rt.mult_mask(z, *items[1])
 
 
@@ -1201,10 +1451,42 @@ def _gs_num_refresh(ops, cfg: SoftmaxCfg) -> bool:
         and ops.complex_payload and getattr(ops, "sm_cheb_gs", False)
 
 
-def _num_refresh(ops, x):
-    """A numerator refresh of gs_num_refresh: the scores are real (im_cleanse right before), so it takes the real route
-    (one EvalMod chain)."""
-    return ops.bootstrap_real(x)
+def _num_refresh(ops, x, n: int):
+    """A numerator refresh of gs_num_refresh, the block's `n`-th: the scores are real (im_cleanse right before),
+    so it takes the real route (one EvalMod chain)."""
+    d = _num_raise(ops, n)
+    if not d:
+        return ops.bootstrap_real(x)
+    fhe = ops.fhe
+    old, fhe.raise_drop = getattr(fhe, "raise_drop", 0), d
+    try:
+        return ops.bootstrap_real(x)
+    finally:
+        fhe.raise_drop = old
+
+
+# SM_NUM_RAISE="6:0:4,31:1:5": those numerator refreshes (block:which of the block's:d) raise d composite levels below the
+# top, as KV_PUSH_RAISE does for the K/V push: they land 2 d levels deeper, where the rounds after them have the slack
+# (PLAN_RAISE_DELIB's probe, scripts/utils/delib_drops.py)
+def _num_raise(ops, n: int) -> int:
+    spec = os.environ.get("SM_NUM_RAISE", "")
+    if not spec:
+        return 0
+    b = _block_of(ops.fhe)
+    for e in filter(None, spec.split(",")):
+        eb, en, ed = (int(v) for v in e.split(":"))
+        if (eb, en) == (b, n):
+            return ed
+    return 0
+
+
+def _block_of(fhe) -> int:
+    """The block of the step under way (the scope `blk<b>`), -1 outside one."""
+    for st in getattr(fhe, "steps", None) or ():
+        m = re.fullmatch(r"blk(\d+)", str(st))
+        if m:
+            return int(m.group(1))
+    return -1
 
 
 def _gs_num_first(cfg: SoftmaxCfg) -> int:
@@ -1218,12 +1500,22 @@ def first_iters(cfg: SoftmaxCfg, lean: bool) -> int:
     return cfg.gs_iters_first if lean and cfg.gs_iters_first else cfg.gs_iters_scaled
 
 
-def _softmax_recip(rt, z, cfg: SoftmaxCfg, kc: int):
+def _pv_beside(rt, cfg: SoftmaxCfg, kc: int) -> bool:
+    """SM_PV_BESIDE=1 where it applies: the packed Chebyshev-scaled reciprocal (a complex payload, SM_CHEB_GS,
+    SM_DEN_RECIP) and the general periodic P.V of unpaired heads over full key blocks."""
+    ops = rt.ops
+    return (bool(getattr(ops, "pv_beside", False)) and ops.complex_payload and getattr(ops, "sm_cheb_gs", False)
+            and ops.sm_den_recip and _general(rt) and bool(sm_periodic(rt, kc)) and not _pair(rt, cfg, kc)
+            and _key_lanes(rt.dims, cfg, kc) in (0, rt.dims.t))
+
+
+def _softmax_recip(rt, z, cfg: SoftmaxCfg, kc: int, beside: bool = False):
     """softmax_thor's divisions as z * (1/s) (SM_DEN_RECIP=1): the Goldschmidt iterations run
     on the head sum's own tH-periodic ciphertext (goldschmidt_recip), whose refreshes route
     sparse, and the scores take one product per round instead of one per iteration. The
     refinement scalar c leaves the scores, z / s = (c z) / (c s): it only calibrates the seed.
-    Same arithmetic as the default path."""
+    Same arithmetic as the default path. `beside` (_pv_beside): the last round's scores z and M / s, M the tok0 half
+    mask, instead of z / s: P.V reads z while the reciprocal runs."""
     ops = rt.ops
     fold = getattr(ops, "sm_fold", False) and not getattr(ops, "fused_sm_den", False)
     lanes = _key_lanes(rt.dims, cfg, kc)
@@ -1233,17 +1525,27 @@ def _softmax_recip(rt, z, cfg: SoftmaxCfg, kc: int):
     gs_num = bool(int(getattr(cfg, "gs_num", 0) or 0))
     if gs_num and not (ops.complex_payload and getattr(ops, "sm_cheb_gs", False)):
         raise ValueError("gs_num needs a complex payload and SM_CHEB_GS=1")
-    for k, (alpha, beta, iters, scale, cheb) in enumerate(_recip_rounds_ops(ops, cfg, kc)):
+    rounds = list(_recip_rounds_ops(ops, cfg, kc))
+    twice = round(-math.log2(float(getattr(cfg, "recip_mu", 1.0) or 1.0)))      # SoftmaxCfg.recip_mu: y times 1 / mu
+    if twice and (gs_num or 2.0 ** -twice != cfg.recip_mu or not getattr(ops, "sm_cheb_gs", False)):
+        raise ValueError("recip_mu: a power of two under SM_CHEB_GS=1, not with gs_num")
+    for k, (alpha, beta, iters, scale, cheb) in enumerate(rounds):
         fold_num = gs_num and k >= _gs_num_first(cfg)      # SoftmaxCfg.gs_num_first: earlier rounds keep the product
         if k:
             y = im_cleanse(ops, y)
             if fold_num and _gs_num_refresh(ops, cfg):
-                y = _num_refresh(ops, y)     # SoftmaxCfg.gs_num_refresh: before the round's square
+                y = _num_refresh(ops, y, k - _gs_num_first(cfg))     # SoftmaxCfg.gs_num_refresh: before the round's square
             z = ops.square(y)
         if fold:
             s, sh = head_reduce_sum(rt, z, s0_expected=2.0 / (alpha * scale), periodic=sm_periodic(rt, kc),
                                     seed=0.5 * beta * scale * scale, seed_site=_seed_site(cfg, k), lanes=lanes,
                                     pair=pair)
+            if beside and k == len(rounds) - 1:
+                recip = goldschmidt_recip(ops, s, alpha, beta, iters, scale, Dh=sh, cheb=cheb, num=lambda ct, mu: rt.add_mask(
+                    ct, ("tok0.h.num", mu), lambda: mu * real_head_half_mask(rt.dims)))
+                for _ in range(twice):      # before P.V, not after it: the noise of its product and ladder weighs 1 / mu less
+                    z = ops.add(z, z)
+                return z, recip
             if fold_num:
                 y = goldschmidt_recip(ops, s, alpha, beta, iters, scale, Dh=sh, cheb=cheb, num=z)
             else:
@@ -1255,16 +1557,52 @@ def _softmax_recip(rt, z, cfg: SoftmaxCfg, kc: int):
                 y = goldschmidt_recip(ops, s, alpha, beta, iters, scale, cheb=cheb, num=z)
             else:
                 y = ops.mult(z, goldschmidt_recip(ops, s, alpha, beta, iters, scale, cheb=cheb))
+        for _ in range(twice):
+            y = ops.add(y, y)
     return y
 
 
-def softmax_thor(rt, scores, cfg: SoftmaxCfg, kc: int, folded: bool = False):
+def _softmax_half(rt, z, half, cfg: SoftmaxCfg, kc: int, beside: bool = False):
+    """SoftmaxCfg.half_first: 1 / S = q / (S q), q = 1 / S_h^2, the scores untouched. Returns as _softmax_recip.
+    half_first 2: y = e^(s / 2) / S_h first, then y^2 over its own sum. The same quotient, but no sum of the full
+    exponentials, which can be as small as the ciphertext's noise."""
+    ops = rt.ops
+    if not (cfg.shift_vec and cfg.exp_mask_fold and ops.complex_payload and getattr(ops, "sm_cheb_gs", False)
+            and getattr(ops, "sm_fold", False)) or cfg.log2delta2 or cfg.gs_num:
+        raise ValueError("half_first: a shifted softmax with exp_mask_fold and no refine round, SM_CHEB_GS=1, SM_FOLD=1")
+    total = lambda x, k, beta: head_reduce_sum(rt, x, periodic=sm_periodic(rt, kc), seed=0.5 * beta, seed_site=_seed_site(cfg, k),
+                                               lanes=_key_lanes(rt.dims, cfg, kc), pair=_pair(rt, cfg, kc))
+    (a, b, n, _, cheb), (a2, b2, n2, _, cheb2) = _recip_rounds_ops(ops, cfg, kc)
+    s, sh = total(half, 0, b)
+    q = goldschmidt_recip(ops, s, a, b, n, Dh=sh, cheb=cheb)
+    norm = cfg.half_first == 2
+    for _ in range(round(-math.log2(cfg.half_mu)) + (round(math.log2(cfg.half_gain)) if norm else 0)):
+        q = ops.add(q, q)
+    if norm:
+        z = im_cleanse(ops, ops.square(ops.mult(half, q)))
+    else:
+        q = ops.square(q)
+    s, sh = total(z, 1, b2)
+    mask = {"num": lambda ct, mu: rt.add_mask(ct, ("tok0.h.num", mu), lambda: mu * real_head_half_mask(rt.dims))} if beside else {}
+    if norm:
+        r = goldschmidt_recip(ops, s, a2, b2, n2, Dh=sh, cheb=cheb2, **mask)
+    else:
+        r = ops.mult(goldschmidt_recip(ops, ops.mult(s, q), a2, b2, n2, Dh=ops.mult(sh, q), cheb=cheb2, **mask), q)
+    for _ in range(round(-math.log2(cfg.recip_mu))):
+        z = ops.add(z, z)
+    return (z, r) if beside else ops.mult(z, r)
+
+
+def softmax_thor(rt, scores, cfg: SoftmaxCfg, kc: int, folded: bool = False, beside: bool = False):
     """cachemir_attention.cu; with SM_DEN_RECIP=1 the divisions are _softmax_recip's. `folded`: the scores come from a
-    q.K^T scaled by sm_fold_affine's alpha (SM_FOLD), the exp's input map rides the score mask."""
+    q.K^T scaled by sm_fold_affine's alpha (SM_FOLD), the exp's input map rides the score mask. `beside`:
+    _softmax_recip's (SM_PV_BESIDE)."""
     ops = rt.ops
     z = _thor_exp(rt, scores, cfg, kc, folded)
+    if cfg.half_first:
+        return _softmax_half(rt, *z, cfg, kc, beside)
     if ops.sm_den_recip:
-        return _softmax_recip(rt, z, cfg, kc)
+        return _softmax_recip(rt, z, cfg, kc, beside)
     if _pair(rt, cfg, kc):
         raise ValueError("pair_heads needs SM_DEN_RECIP=1")
     if getattr(ops, "sm_cheb_gs", False):
@@ -1336,11 +1674,7 @@ def _kv_raise(rt) -> int:
     if not spec:
         return 0
     table = {int(b): int(d) for b, d in (e.split(":") for e in spec.split(",") if e)}
-    for st in getattr(rt.ops.fhe, "steps", None) or ():
-        m = re.fullmatch(r"blk(\d+)", str(st))
-        if m:
-            return table.get(int(m.group(1)), 0)
-    return 0
+    return table.get(_block_of(rt.ops.fhe), 0)
 
 
 def kv_push(rt, kv, payload, q=None, rope=None, pos=None):
@@ -1438,12 +1772,17 @@ def attend(rt, q, kv, w, sm_cfg: SoftmaxCfg, rope: Rope | None = None, pos: int 
     # the q.K^T issues one product per cache group: its op count is the cache's shape
     shape = (f"{len(kv.k_buckets)}x{len(kv.k_pend)}" if cplx else f"{len(kv.k_groups)}") \
         if getattr(rt, "scoped_names", False) else None
+    if shape and cplx and kdiag_at(rt, kv.k_count):     # by diagonal: the period read (_kdiag_qkt)
+        shape = f"d{max(sm_periodic(rt, kv.k_count), 2 * _KDIAG_B)}"
     post = score_map is not None and bool(getattr(sm_cfg, "ref_keys", ()))      # centred after the map
     if post and not (cplx and _ref_sink_only(sm_cfg) and k0 is not None):
         raise ValueError("mha: centring after a score map needs the complex-packed decode, key 0 (sink) only and "
                          "key 0's K (k0)")
-    if post:
-        with rt.step("qprep"):             # the query outside the shape-named q.K^T step (_ref0_score reads it)
+    sq = cplx and bool(getattr(sm_cfg, "shift_quad", ()))
+    if sq and (post or not sm_periodic(rt, kv.k_count)):
+        raise ValueError("shift_quad: periodic scores, no centring after a score map")
+    if post or sq:
+        with rt.step("qprep"):             # the query outside the shape-named q.K^T step (_ref0_score, _shift_quad read it)
             q = qkt_query(rt, q, sm_cfg, kv.k_count, rope, pos)
     with rt.step("qkt", shape=shape):
         a = _map_in_scale(score_map, sm_fold_affine(rt, sm_cfg)[0])
@@ -1451,8 +1790,11 @@ def attend(rt, q, kv, w, sm_cfg: SoftmaxCfg, rope: Rope | None = None, pos: int 
             _ref_check(rt.dims, sm_cfg, kv.k_count)
             scores = complex_qkt(rt, kv, q, a, cfg=sm_cfg, ref0=True, prepared=True, **rp)
         else:
-            scores = complex_qkt(rt, kv, q, a, cfg=sm_cfg, **rp) if cplx else qkt(rt, kv, q, a, **rp)
+            scores = complex_qkt(rt, kv, q, a, cfg=sm_cfg, prepared=sq, **rp) if cplx else qkt(rt, kv, q, a, **rp)
         folded = bool(getattr(ops, "sm_fold", False))
+    if sq:
+        with rt.step("qshift"):
+            scores = _shift_quad(rt, scores, q, sm_cfg, kv.k_count, a)
     if post:
         with rt.step("ref0"):              # key 0's scores, outside the shape-named q.K^T step
             r0 = _ref0_score(rt, q, k0[1], kv.k_count, a, ("sm.ref0.k0", k0[0]))
@@ -1467,12 +1809,18 @@ def attend(rt, q, kv, w, sm_cfg: SoftmaxCfg, rope: Rope | None = None, pos: int 
             if post:
                 scores = _centre_mapped(rt, scores, r0, score_map, affine, kv.k_count)
         tap("attn.scores_mapped", scores)
+    beside = cplx and folded and _pv_beside(rt, sm_cfg, kv.k_count)
     with rt.step("softmax"):
-        probs = softmax_thor(rt, scores, sm_cfg, kv.k_count, folded)
+        probs = softmax_thor(rt, scores, sm_cfg, kv.k_count, folded, beside)
+        probs, recip = probs if beside else (probs, None)
+        if getattr(sm_cfg, "probs_refresh", 0) and not beside:
+            # SoftmaxCfg.probs_refresh: the probabilities (real, at most 1) refreshed, the out projection and the next
+            # RMSNorm then fit the window after it
+            ops.bootstrap_real(probs)
     tap("attn.probs", probs)
     with rt.step("softmax_v"):
         x = complex_softmax_v(rt, kv, probs, _key_lanes(rt.dims, sm_cfg, kv.k_count),
-                              pair=_pair(rt, sm_cfg, kv.k_count)) if cplx else softmax_v(rt, kv, probs)
+                              pair=_pair(rt, sm_cfg, kv.k_count), recip=recip) if cplx else softmax_v(rt, kv, probs)
     tap("attn.pv", x)
     with rt.step("out_proj"):
         ops.bootstrap_hint(x, ops.headroom(1), True)
@@ -1594,8 +1942,15 @@ def complex_attention_step_masks(rt, cfg: SoftmaxCfg, kc: int, pos_in_group: int
             if pg % 2 and pg < 2 * (kc // (4 * d.t)):
                 items.append(_hp_group_item(d, kc, pg, per, affine[0], True))
         return items
+    kd = kdiag_at(rt, kc)
     Nb = kc // (2 * d.t) if buckets is None else buckets
-    G = (kc + d.t - 1) // d.t
+    if kd:
+        items += _kdiag_mask_items(d, kd, (kc - 1) // d.t)
+        if kc == _KDIAG_FROM + 1:
+            ng = _KDIAG_FROM // d.t           # the buckets' groups (split by conjugation: halved), then a pending one
+            items += [it for g in range(ng) for it in _kdiag_mask_items(d, kd, g, 0.5 if g < ng // 2 * 2 else 1.0)]
+        Nb = 0
+    G = (kc + d.t - 1) // d.t if not kd else 0
     for gc in range(Nb):
         ge, go = 2 * gc, 2 * gc + 1
         n = min(d.t, kc - ge * d.t)

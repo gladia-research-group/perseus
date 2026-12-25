@@ -2,6 +2,7 @@
 // (W, MM). Semantics in args.cuh (KsArgs, EpiArgs, KsRegenArgs, KskExpandArgs).
 #pragma once
 #include "arith.cuh"
+#include "tune.cuh"
 #include "chacha.cuh"
 
 namespace pc {
@@ -67,15 +68,20 @@ __device__ __forceinline__ V4<W> b_at4(const KeyTab& T, const void* kb, size_t r
 namespace ks {
 constexpr int BX = 128;
 
+// The stored-key dots read a special prime's key row `sh` rows below its prime id: nq - 1 - q_top for keys stored in
+// slot order (kskey::slot_of), 0 for the full layout.
+__device__ __forceinline__ size_t key_row(int t, int nq, int sh) { return (size_t)(t < nq ? t : t - sh) * N; }
+
 template <class W, class MM, int KMAX>
-__global__ void __launch_bounds__(BX) ks_dot(KsArgs A) {
+__global__ void __launch_bounds__(BX) ks_dot(KsArgs A, int sh) {
+    const DepScope dep(A.c0_mode & KS_RIDE, A.c0_mode & KS_QUIET);
     using Wd = WideOf<W>;
     const uint32_t t = A.rows[blockIdx.y];
     const PrimeConst& q = A.pr[t];
     const W p = (W)q.p;
     const int idx = blockIdx.x * BX + threadIdx.x;
     const int dt = (int)t < A.nq ? A.digit_of[t] : -1;
-    const size_t roff = (size_t)t * N + idx;
+    const size_t roff = (size_t)t * N + idx, koff = key_row((int)t, A.nq, sh) + idx;
     const W* c1 = (const W*)A.c1;
     const W* mu = (const W*)A.modup;
     const W* c0 = (const W*)A.c0;
@@ -88,9 +94,10 @@ __global__ void __launch_bounds__(BX) ks_dot(KsArgs A) {
         }
         const W* kb = (const W*)A.kb[r];
         const W* ka = (const W*)A.ka[r];
+        if (r == 0) dep.wait();
         for (int d = 0; d < A.ndig; ++d) {
-            const W b = __ldg(kb + d * A.key_digit_stride + roff);
-            const W a = __ldg(ka + d * A.key_digit_stride + roff);
+            const W b = __ldg(kb + d * A.key_digit_stride + koff);
+            const W a = __ldg(ka + d * A.key_digit_stride + koff);
 #pragma unroll
             for (int c = 0; c < KMAX; ++c) {
                 if (c < A.K) {
@@ -125,9 +132,165 @@ __global__ void __launch_bounds__(BX) ks_dot(KsArgs A) {
     }
 }
 
+// ks_dot at K = 1 (u32) with 16-byte loads and the loads of PD digits in flight before their products: a thread owns 4
+// consecutive slots, whose images under the automorphism are one aligned 4-slot block. Same words.
+template <class MM, int PD>
+__device__ __forceinline__ void ks_dot_w_body(KsArgs A, int sh) {
+    const DepScope dep(A.c0_mode & KS_RIDE, A.c0_mode & KS_QUIET);
+    using W = uint32_t;
+    using Wd = WideOf<W>;
+    const uint32_t t = A.rows[blockIdx.y];
+    const PrimeConst& q = A.pr[t];
+    const W p = (W)q.p;
+    const int idx = (blockIdx.x * BX + threadIdx.x) * 4;
+    const bool isq = (int)t < A.nq;
+    const int dt = isq ? A.digit_of[t] : -1;
+    const size_t roff = (size_t)t * N + idx, koff = key_row((int)t, A.nq, sh) + idx;
+    const int m = A.c0_mode & 3;
+    for (int r = 0; r < A.R; ++r) {
+        const W* kb = (const W*)A.kb[r] + koff;
+        const W* ka = (const W*)A.ka[r] + koff;
+        if (r == 0) dep.wait();
+        V4<W> c = {};
+        if (m == 2 || (m == 1 && isq)) c = load4<W>((const W*)A.c0 + roff);
+        Wd s0[4], s1[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) s0[u] = s1[u] = 0;
+        for (int d0 = 0; d0 < A.ndig; d0 += PD) {
+            V4<W> x[PD], b[PD], a[PD];
+#pragma unroll
+            for (int e = 0; e < PD; ++e) {
+                const int d = d0 + e;
+                if (d < A.ndig) {
+                    b[e] = ldg4<W>(kb + d * A.key_digit_stride);
+                    a[e] = ldg4<W>(ka + d * A.key_digit_stride);
+                    x[e] = load4<W>(d == dt ? (const W*)A.c1 + roff : (const W*)A.modup + d * A.mu_digit_stride + roff);
+                } else {
+                    x[e] = b[e] = a[e] = V4<W>{};
+                }
+            }
+#pragma unroll
+            for (int e = 0; e < PD; ++e)
+#pragma unroll
+                for (int u = 0; u < 4; ++u) {
+                    s0[u] += (Wd)x[e].v[u] * b[e].v[u];
+                    s1[u] += (Wd)x[e].v[u] * a[e].v[u];
+                }
+        }
+        W r0[4], r1[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            r0[u] = MM::reduce(s0[u], q);
+            r1[u] = MM::reduce(s1[u], q);
+            if (m == 1 && isq) r0[u] = add<W>(r0[u], mul_shoup<W>(c.v[u], ((const W*)A.pmod)[t], ((const W*)A.pmods)[t], p), p);
+            else if (m == 2) r0[u] = add<W>(r0[u], c.v[u], p);
+        }
+        const uint32_t k = A.autok[r];
+        uint32_t o0 = idx;
+        if (k != 1) {
+            W y0[4], y1[4];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) y0[u] = r0[u], y1[u] = r1[u];
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const uint32_t o = automorph_slot(k, idx + u), f = o & 3u;
+                o0 = o & ~3u;
+#pragma unroll
+                for (uint32_t g = 0; g < 4; ++g)
+                    if (f == g) r0[g] = y0[u], r1[g] = y1[u];
+            }
+        }
+        const size_t ob = r * A.out_rot_stride + (size_t)t * N + o0;
+        W *g0 = (W*)A.out0 + ob, *g1 = (W*)A.out1 + ob;
+        if (A.c0_mode & KS_ACC) {
+            const V4<W> z0 = load4<W>(g0), z1 = load4<W>(g1);
+#pragma unroll
+            for (int u = 0; u < 4; ++u) r0[u] = add<W>(r0[u], z0.v[u], p), r1[u] = add<W>(r1[u], z1.v[u], p);
+        }
+        store4<W>(g0, r0[0], r0[1], r0[2], r0[3]);
+        store4<W>(g1, r1[0], r1[1], r1[2], r1[3]);
+    }
+}
+template <class MM, int PD>
+__global__ void __launch_bounds__(BX) ks_dot_w(KsArgs A_, int sh) { ks_dot_w_body<MM, PD>(A_, sh); }
+template <class MM, int PD>
+__global__ void __launch_bounds__(BX, 6) ks_dot_w_occ(KsArgs A_, int sh) { ks_dot_w_body<MM, PD>(A_, sh); }
+
+// ks_dot_w for K = 2 .. KMAX ciphertexts that share the key words (one digit in flight). Same words as ks_dot.
+template <class MM, int KMAX>
+__global__ void __launch_bounds__(BX) ks_dot_wk(KsArgs A, int sh) {
+    const DepScope dep(A.c0_mode & KS_RIDE, A.c0_mode & KS_QUIET);
+    using W = uint32_t;
+    using Wd = WideOf<W>;
+    const uint32_t t = A.rows[blockIdx.y];
+    const PrimeConst& q = A.pr[t];
+    const W p = (W)q.p;
+    const int idx = (blockIdx.x * BX + threadIdx.x) * 4;
+    const bool isq = (int)t < A.nq;
+    const int dt = isq ? A.digit_of[t] : -1;
+    const size_t roff = (size_t)t * N + idx, koff = key_row((int)t, A.nq, sh) + idx;
+    const int m = A.c0_mode & 3;
+    for (int r = 0; r < A.R; ++r) {
+        const W* kb = (const W*)A.kb[r] + koff;
+        const W* ka = (const W*)A.ka[r] + koff;
+        if (r == 0) dep.wait();
+        Wd s0[KMAX][4], s1[KMAX][4];
+#pragma unroll
+        for (int c = 0; c < KMAX; ++c)
+#pragma unroll
+            for (int u = 0; u < 4; ++u) s0[c][u] = s1[c][u] = 0;
+        for (int d = 0; d < A.ndig; ++d) {
+            const V4<W> b = ldg4<W>(kb + d * A.key_digit_stride), a = ldg4<W>(ka + d * A.key_digit_stride);
+            const W* xp = d == dt ? (const W*)A.c1 + roff : (const W*)A.modup + d * A.mu_digit_stride + roff;
+            const uint64_t xs = d == dt ? A.ct_stride : A.mu_ct_stride;
+#pragma unroll
+            for (int c = 0; c < KMAX; ++c)
+                if (c < A.K) {
+                    const V4<W> x = load4<W>(xp + c * xs);
+#pragma unroll
+                    for (int u = 0; u < 4; ++u) {
+                        s0[c][u] += (Wd)x.v[u] * b.v[u];
+                        s1[c][u] += (Wd)x.v[u] * a.v[u];
+                    }
+                }
+        }
+        const uint32_t k = A.autok[r];
+        uint32_t o[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) o[u] = k == 1 ? idx + u : automorph_slot(k, idx + u);
+#pragma unroll
+        for (int c = 0; c < KMAX; ++c) {
+            if (c >= A.K) break;
+            V4<W> z = {};
+            if (m == 2 || (m == 1 && isq)) z = load4<W>((const W*)A.c0 + c * A.ct_stride + roff);
+            W r0[4] = {}, r1[4] = {};
+#pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                W y0 = MM::reduce(s0[c][u], q);
+                const W y1 = MM::reduce(s1[c][u], q);
+                if (m == 1 && isq) y0 = add<W>(y0, mul_shoup<W>(z.v[u], ((const W*)A.pmod)[t], ((const W*)A.pmods)[t], p), p);
+                else if (m == 2) y0 = add<W>(y0, z.v[u], p);
+#pragma unroll
+                for (uint32_t g = 0; g < 4; ++g)
+                    if ((o[u] & 3u) == g) r0[g] = y0, r1[g] = y1;
+            }
+            const size_t ob = c * A.out_ct_stride + r * A.out_rot_stride + (size_t)t * N + (o[0] & ~3u);
+            W *g0 = (W*)A.out0 + ob, *g1 = (W*)A.out1 + ob;
+            if (A.c0_mode & KS_ACC) {
+                const V4<W> z0 = load4<W>(g0), z1 = load4<W>(g1);
+#pragma unroll
+                for (int u = 0; u < 4; ++u) r0[u] = add<W>(r0[u], z0.v[u], p), r1[u] = add<W>(r1[u], z1.v[u], p);
+            }
+            store4<W>(g0, r0[0], r0[1], r0[2], r0[3]);
+            store4<W>(g1, r1[0], r1[1], r1[2], r1[3]);
+        }
+    }
+}
+
 // TAB: 0 = dense prime-id rows of ks.kb[0]; 1 = key 0 of G.key, dense / banded rows; 2 = G.key, packed rows
 template <class W, class MM, int KMAX, bool EPI, int TAB>
 __global__ void __launch_bounds__(BX) ks_dot_regen(KsRegenArgs G) {
+    const DepScope dep;
     using Wd = WideOf<W>;
     const KsArgs& A = G.ks;
     const EpiArgs& E = G.epi;
@@ -149,6 +312,7 @@ __global__ void __launch_bounds__(BX) ks_dot_regen(KsRegenArgs G) {
     const KeyTab& T = G.key;
     const void* kb = TAB ? T.kb[0] : A.kb[0];
     const int slot = TAB ? kskey::slot_of(T, (int)t, A.nq) : 0;
+    dep.wait();
     for (int d = 0; d < A.ndig; ++d) {
         W a4[4];
         chacha::regen_slots4<W, MM>(G.seed, lane, (uint32_t)base, (uint32_t)d, q, chacha::TAG_KSKA, a4);
@@ -216,6 +380,7 @@ __global__ void __launch_bounds__(BX) ks_dot_regen(KsRegenArgs G) {
 // at u32 runs ks_dot_seg instead (below).
 template <class W, class MM, int KMAX, bool PACKED>
 __global__ void __launch_bounds__(BX) ks_dot_key(KsKeyArgs G) {
+    const DepScope dep(G.ks.c0_mode & KS_RIDE, G.ks.c0_mode & KS_QUIET);
     using Wd = WideOf<W>;
     const KsArgs& A = G.ks;
     const KeyTab& T = G.key;
@@ -236,6 +401,7 @@ __global__ void __launch_bounds__(BX) ks_dot_key(KsKeyArgs G) {
             for (int w = 0; w < 4; ++w) s0[c][w] = s1[c][w] = 0;
         const void* kb = T.kb[r];
         const uint32_t* seed = T.seed[r];
+        if (r == 0) dep.wait();
         for (int d = 0; d < A.ndig; ++d) {
             W a4[4];
             if (d < T.nregen) {
@@ -309,6 +475,7 @@ __device__ __forceinline__ uint32_t galois_inv(uint32_t k) {
 constexpr int SEG_W = 4;
 template <class MM, bool PACKED, bool SUM>
 __global__ void __launch_bounds__(32 * SEG_W, 24 / SEG_W) ks_dot_seg(KsKeyArgs G) {
+    const DepScope dep(G.ks.c0_mode & KS_RIDE, G.ks.c0_mode & KS_QUIET);
     using W = uint32_t;
     using Wd = WideOf<W>;
     __shared__ W sa[SEG_W][2][264];
@@ -340,6 +507,7 @@ __global__ void __launch_bounds__(32 * SEG_W, 24 / SEG_W) ks_dot_seg(KsKeyArgs G
         uint32_t key[8];
 #pragma unroll
         for (int i = 0; i < 8; ++i) key[i] = __ldg(T.seed[r] + i);
+        if (r == 0) dep.wait();
         for (int d = 0; d < A.ndig; ++d) {
             if (d + 1 < A.ndig) {
                 // digit e's lines of the segment, 8 per source: lanes 0-7 `b`, 8-15 the ModUp digit (c1), 16-23 a resident `a`
@@ -469,6 +637,7 @@ __global__ void __launch_bounds__(32 * SEG_W, 24 / SEG_W) ks_dot_seg(KsKeyArgs G
 // lane taking its quarter (regen4q). Same words as ks_dot_key + the summed ModDown.
 template <class MM, int KMAX, bool PACKED>
 __global__ void __launch_bounds__(BX) ks_dot_key_sum(KsKeyArgs G) {
+    const DepScope dep(G.ks.c0_mode & KS_RIDE, G.ks.c0_mode & KS_QUIET);
     using W = uint32_t;
     using Wd = WideOf<W>;
     const KsArgs& A = G.ks;
@@ -511,6 +680,7 @@ __global__ void __launch_bounds__(BX) ks_dot_key_sum(KsKeyArgs G) {
             for (int w = 0; w < 4; ++w) s0[c][w] = s1[c][w] = 0;
         const void* kb = T.kb[r];
         const uint32_t* seed = T.seed[r];
+        if (r == 0) dep.wait();
         for (int d = 0; d < A.ndig; ++d) {
             W a4[4];
             if (d < T.nregen) {
@@ -584,6 +754,7 @@ __global__ void __launch_bounds__(BX) ks_dot_key_sum(KsKeyArgs G) {
 constexpr int SUM_D = 4;
 template <class MM, int KMAX, bool PACKED>
 __device__ __forceinline__ void key_sum_c(const KsKeyArgs& G) {
+    const DepScope dep(G.ks.c0_mode & KS_RIDE, G.ks.c0_mode & KS_QUIET);
     using W = uint32_t;
     using Wd = WideOf<W>;
     const KsArgs& A = G.ks;
@@ -621,6 +792,7 @@ __device__ __forceinline__ void key_sum_c(const KsKeyArgs& G) {
         const size_t roff = row0 + I;
         const void* kb = T.kb[r];
         const uint32_t* seed = T.seed[r];
+        if (r == 0) dep.wait();
         W a4[SUM_D][4], b4[SUM_D][4];
 #pragma unroll
         for (int d = 0; d < SUM_D; ++d) {
@@ -702,6 +874,7 @@ __global__ void __launch_bounds__(BX, 5) ks_dot_key_sum_c(KsKeyArgs G) {
 // automorphism, so the outputs (or the fused ModDown epilogue) stay in slot order. The same words as ks_dot_regen.
 template <class MM, bool EPI, bool PACKED>
 __global__ void __launch_bounds__(32 * SEG_W, 24 / SEG_W) ks_dot_rseg(KsRegenArgs G) {
+    const DepScope dep;
     using W = uint32_t;
     using Wd = WideOf<W>;
     __shared__ W sa[SEG_W][2][264];
@@ -724,6 +897,7 @@ __global__ void __launch_bounds__(32 * SEG_W, 24 / SEG_W) ks_dot_rseg(KsRegenArg
     Wd s0[8], s1[8];
 #pragma unroll
     for (int u = 0; u < 8; ++u) s0[u] = s1[u] = 0;
+    dep.wait();
     for (int d = 0; d < A.ndig; ++d) {
         if (d + 1 < A.ndig) {
             // digit e's lines of the segment: lanes 0-7 `b` (evict-first), 8-15 the ModUp digit (c1)
@@ -823,16 +997,50 @@ __global__ void ksk_expand(KskExpandArgs A) {
     ((W*)A.out)[((size_t)blockIdx.z * A.nmod + m) * N + slot] = chacha::expand_slot<W, MM>(A.seed, slot, (uint32_t)d, c, chacha::TAG_KSKA);
 }
 
+}  // namespace ks
+}  // namespace pc
+#include "ksbulk.cuh"  // the same dots, their reads by bulk copies
+#include "ksrun.cuh"   // one ciphertext, one rotation, stored keys: all blocks resident at once
+namespace pc {
+namespace ks {
+
+// whether a dot is launched dependent: PC_TUNE_DEP, or a dot that rides (KS_RIDE)
+inline bool dep_dot(int c0_mode) { return !(c0_mode & KS_FENCE) && ((tune().dep & 1) || (c0_mode & KS_RIDE)); }
 template <class W, class MM>
-int dot_l(const KsArgs* a, cudaStream_t s) {
+int dot_sh(const KsArgs* a, int sh, cudaStream_t s) {
     if (a->c0_mode & KS_SUM) return -3;  // the summed rotations: ks_dot_seg only
     dim3 grid(N / BX, a->nrows);
-    if (a->K <= 1) ks_dot<W, MM, 1><<<grid, BX, 0, s>>>(*a);
-    else if (a->K <= 2) ks_dot<W, MM, 2><<<grid, BX, 0, s>>>(*a);
-    else if (a->K <= 4) ks_dot<W, MM, 4><<<grid, BX, 0, s>>>(*a);
-    else if (a->K <= 8) ks_dot<W, MM, 8><<<grid, BX, 0, s>>>(*a);
+    if constexpr (sizeof(W) == 4) {
+        if (ksrun::launch<MM>(*a, sh, s) || ksbulk::stored<MM>(*a, sh, s)) return (int)cudaGetLastError();
+        const Tune& t = tune();
+        const dim3 g4(N / (4 * BX), a->nrows);
+        if (a->K <= 1 && t.dense > 0) {
+            if (t.dense_occ) ks_dot_w_occ<MM, 1><<<g4, BX, 0, s>>>(*a, sh);
+            else switch (t.dense) {
+                case 1: ks_dot_w<MM, 1><<<g4, BX, 0, s>>>(*a, sh); break;
+                case 2: ks_dot_w<MM, 2><<<g4, BX, 0, s>>>(*a, sh); break;
+                case 3: ks_dot_w<MM, 3><<<g4, BX, 0, s>>>(*a, sh); break;
+                default: ks_dot_w<MM, 6><<<g4, BX, 0, s>>>(*a, sh);
+            }
+            return (int)cudaGetLastError();
+        }
+        if (a->K > 1 && a->K <= t.dense_k && a->K <= 4) {
+            if (a->K <= 2) ks_dot_wk<MM, 2><<<g4, BX, 0, s>>>(*a, sh);
+            else ks_dot_wk<MM, 4><<<g4, BX, 0, s>>>(*a, sh);
+            return (int)cudaGetLastError();
+        }
+    }
+    if (a->K <= 1) ks_dot<W, MM, 1><<<grid, BX, 0, s>>>(*a, sh);
+    else if (a->K <= 2) ks_dot<W, MM, 2><<<grid, BX, 0, s>>>(*a, sh);
+    else if (a->K <= 4) ks_dot<W, MM, 4><<<grid, BX, 0, s>>>(*a, sh);
+    else if (a->K <= 8) ks_dot<W, MM, 8><<<grid, BX, 0, s>>>(*a, sh);
     else return -1;
     return (int)cudaGetLastError();
+}
+template <class W, class MM>
+int dot_l(const KsArgs* a, cudaStream_t s) {
+    const DepLaunch dep(dep_dot(a->c0_mode));
+    return dot_sh<W, MM>(a, 0, s);
 }
 template <class W, class MM, bool EPI, int TAB>
 int regen_k(const KsRegenArgs* a, cudaStream_t s) {
@@ -852,8 +1060,11 @@ int regen_k(const KsRegenArgs* a, cudaStream_t s) {
 }
 template <class W, class MM>
 int regen_l(const KsRegenArgs* a, cudaStream_t s) {
+    const DepLaunch dep(dep_dot(0));
     if (a->key.kb && (a->key.bits < 0 || a->key.bits > 32 || (a->key.bits > 0 && sizeof(W) != 4))) return -1;
     if (a->add && !a->use_epi) return -1;
+    if constexpr (sizeof(W) == 4)
+        if (ksbulk::regen<MM>(*a, s)) return (int)cudaGetLastError();
     const int tab = !a->key.kb ? 0 : a->key.bits ? 2 : 1;
     if (a->use_epi) {
         if (tab == 0) return regen_k<W, MM, true, 0>(a, s);
@@ -896,7 +1107,14 @@ int key_k(const KsKeyArgs* a, cudaStream_t s) {
 }
 template <class W, class MM>
 int key_l(const KsKeyArgs* a, cudaStream_t s) {
+    const DepLaunch dep(dep_dot(a->ks.c0_mode));
+    if (a->key.nregen == KEY_STORED) {  // dense keys in slot order: the stored-key dots
+        if (a->key.bits != 0 || !a->ks.kb || !a->ks.ka) return -1;
+        return dot_sh<W, MM>(&a->ks, a->key.q_top < 0 ? 0 : a->ks.nq - 1 - a->key.q_top, s);
+    }
     if (a->key.bits < 0 || a->key.bits > 32 || (a->key.bits > 0 && sizeof(W) != 4)) return -1;
+    if constexpr (sizeof(W) == 4)
+        if (ksbulk::keytab<MM>(a->ks, a->key, s)) return (int)cudaGetLastError();
     return a->key.bits ? key_k<W, MM, true>(a, s) : key_k<W, MM, false>(a, s);
 }
 template <class W, class MM>

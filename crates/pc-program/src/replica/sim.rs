@@ -112,6 +112,8 @@ pub fn simulate(g: &Groups<'_>, on: &[u8]) -> f64 {
     let mut busy: [Vec<(f64, f64)>; MAX_DEVS] = std::array::from_fn(|_| vec![]);
     let mut out = |h: usize, at: f64, ms: f64| if devs > 2 { link(&mut busy[h], at, ms) + ms } else { at + ms };
     let lazy = own_lazy();
+    // as issued: a helper's share is forked from this device's stream, which joins it before it goes on
+    let forked = super::prefill_cost();
     for k in 0..gs.len() {
         if gdyn[k] {
             let m = t.iter().fold(0.0f64, |a, &x| a.max(x));
@@ -181,11 +183,14 @@ pub fn simulate(g: &Groups<'_>, on: &[u8]) -> f64 {
                 if e == 0 {
                     t[0] = start + cps + c * h;
                 } else if h > 0.0 {
-                    t[e] = t[e].max(x) + c * h;
+                    t[e] = t[e].max(if forked { start } else { x }) + c * h;
                 } else {
                     continue;
                 }
                 end = end.max(t[e]);
+            }
+            if forked {
+                t[0] = end;
             }
             end
         } else {

@@ -24,6 +24,8 @@ use pc_core::encode::Complex;
 use pc_core::modmul::{addmod, mulmod, shoup, submod};
 use pc_cuda::{launch_result, Arena, Compute, ConstBuf, DBuf, Device, Event, Lane, PinnedBuf, Stream};
 use pc_kernels::{AddConstArgs, EwArgs, MulAddArgs, MulAddNArgs, MulTableArgs, PolyRef, RowSet, TensorArgs, TensorMultiArgs, TensorSeededArgs, TensorSumArgs, WsumArgs, WsumKArgs, TMULTI_OUT, TMULTI_PAIRS, TSEED_OUT, TSEED_PAIRS, TSEED_Q, TSEED_QOUT, TSUM_MAX};
+use pc_shadow::group::msum_rows;
+pub use pc_shadow::group::{rs_rows, GroupBy, GROUP_ROWS};
 use pc_shadow::meta::top_limb;
 use pc_shadow::{tag, CtMeta, Operand, Prelude, PtMeta, Recipe, Shadow};
 use rayon::prelude::*;
@@ -46,6 +48,37 @@ pub struct OpsCfg {
 impl Default for OpsCfg {
     fn default() -> Self {
         OpsCfg { const_slots: 256, rescale: RescaleKind::CompositeOnePass, fold_scalar: true, out_of_place: true }
+    }
+}
+
+/// `PC_MSUM_COPY=1`: scattered operands of `PC_MSUM_GROUP` are copied together before their rescales (0, the default: read
+/// where they lie). Same words.
+fn msum_copy() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PC_MSUM_COPY").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `PC_MSUM_GROUP=<n>` (default 0 = off; at most 8): the rescales in front of a product sum's operands (`Ops::mult_sum`)
+/// run up to n ciphertexts a launch and the sum's tensors up to n pairs a launch. Same words.
+pub fn msum_group() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PC_MSUM_GROUP").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&k| k > 1).map_or(0, |k| k.min(8)))
+}
+
+static MSUM_GROUPED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// Operand rescales of product sums that ran in a batch of two or more since the process started (`msum_group`).
+pub fn msum_grouped() -> usize {
+    MSUM_GROUPED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// PC_MSUM_GROUP on: one line per process at the end of the first program with product sums, whether they grouped.
+pub fn say_msum(label: &str) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if msum_group() > 0 {
+        SAID.call_once(|| match msum_grouped() {
+            0 => eprintln!("[perseus] PC_MSUM_GROUP={} grouped nothing: {label}'s product sums ran pair by pair", msum_group()),
+            n => eprintln!("[perseus] PC_MSUM_GROUP={}: {n} operand rescales of product sums in batches by the end of {label}", msum_group()),
+        });
     }
 }
 
@@ -304,6 +337,10 @@ impl<'a, W: DevWord> ConstRing<'a, W> {
                 self.leased[u..u + n].iter_mut().for_each(|x| *x = false);
             }
         }
+    }
+    /// Whether a lease is open (a graph is being captured).
+    pub fn leasing(&self) -> bool {
+        self.lease.is_some()
     }
     /// Pushes currently leased.
     pub fn leased(&self) -> usize {
@@ -1453,7 +1490,7 @@ impl<'a, W: DevWord> Ops<'a, W> {
     pub fn tensor_sum<M: DevStrategy<W>>(&mut self, ctx: &Context<'_, W, M>, ex: &mut Executor<'_, W>, sh: &Shadow, out: &mut Triple<'_, '_, W>, a: &[&Ct<'_, W>], b: &[&Ct<'_, W>]) -> Result<()> {
         let (top, r) = self.sum_recipe(ctx, sh, a, b, "tensor_sum")?;
         let d2 = Self::d2_of(out)?;
-        self.tensor_pairs(ctx, &ex.compute, out.c.buf.w(), d2, a, b, top, out.c.k())?;
+        self.tensor_pairs(ctx, &ex.compute, out.c.buf.w(), d2, &Self::views(a, b), false, top, out.c.k())?;
         out.c.meta = r.out;
         Ok(())
     }
@@ -1471,7 +1508,7 @@ impl<'a, W: DevWord> Ops<'a, W> {
             return Err(shape("mult_sum_ab", format!("batch of {k} (k_max {}) with every operand of the same k", ex.ks.k_max)));
         }
         let d2 = crate::ks::View::of(&ex.ks.ext, 0).r();
-        self.tensor_pairs(ctx, &ex.compute, out.buf.w(), d2, a, b, top, k)?;
+        self.tensor_pairs(ctx, &ex.compute, out.buf.w(), d2, &Self::views(a, b), false, top, k)?;
         crate::relin::relin_staged(ctx, ex, kc, key, out, top)?;
         out.meta = r.out;
         Ok(())
@@ -1748,13 +1785,13 @@ impl<'a, W: DevWord> Ops<'a, W> {
     }
 
     /// `tensor_sum` launches of up to `TSUM_MAX` pairs (fewer when the lazy c1 sum would overflow the double word:
-    /// 2 npairs (max p - 1)^2 < 2^(2 BITS)); every launch after the first accumulates c0, c1 and d2 (acc = 3).
+    /// 2 npairs (max p - 1)^2 < 2^(2 BITS)); every launch after the first (`onto`: the first too) accumulates c0, c1 and
+    /// d2 (acc = 3).
     #[allow(clippy::too_many_arguments)]
-    fn tensor_pairs<M: DevStrategy<W>>(&self, ctx: &Context<'_, W, M>, s: &Stream<Compute>, out: PolyRef, d2: PolyRef, a: &[&Ct<'_, W>], b: &[&Ct<'_, W>], top: usize, k: usize) -> Result<()> {
+    fn tensor_pairs<M: DevStrategy<W>>(&self, ctx: &Context<'_, W, M>, s: &Stream<Compute>, out: PolyRef, d2: PolyRef, pairs: &[(PolyRef, PolyRef)], onto: bool, top: usize, k: usize) -> Result<()> {
         let pm = self.primes[..=top].iter().copied().max().unwrap_or(2) as u128 - 1;
         let bits = 8 * std::mem::size_of::<W>() as u32;
         let per = if bits >= 64 { TSUM_MAX } else { ((((1u128 << (2 * bits)) - 1) / (2 * pm * pm)) as usize).clamp(1, TSUM_MAX) };
-        let pairs: Vec<(PolyRef, PolyRef)> = a.iter().zip(b).map(|(x, y)| (x.buf.r(), y.buf.r())).collect();
         for (i, ch) in pairs.chunks(per).enumerate() {
             let mut args = TensorSumArgs {
                 out,
@@ -1763,7 +1800,7 @@ impl<'a, W: DevWord> Ops<'a, W> {
                 b: [PolyRef::default(); TSUM_MAX],
                 pr: ctx.pr(),
                 npairs: ch.len() as i32,
-                acc: if i > 0 { 3 } else { 0 },
+                acc: if i > 0 || onto { 3 } else { 0 },
                 n: (top + 1) as i32,
                 k: k as i32,
             };
@@ -1776,6 +1813,10 @@ impl<'a, W: DevWord> Ops<'a, W> {
             launch_result("tensor_sum", unsafe { (ctx.table.tensor_sum)(&args, s.raw()) })?;
         }
         Ok(())
+    }
+
+    fn views(a: &[&Ct<'_, W>], b: &[&Ct<'_, W>]) -> Vec<(PolyRef, PolyRef)> {
+        a.iter().zip(b).map(|(x, y)| (x.buf.r(), y.buf.r())).collect()
     }
 
     fn d2_of(out: &mut Triple<'_, '_, W>) -> Result<PolyRef> {
@@ -1890,16 +1931,212 @@ impl<'a, W: DevWord> Ops<'a, W> {
         Ok(())
     }
 
+    /// What `mult_sum` needs of one operand (`who` of a pair whose recipe is `r`), as (rows it is read at, scalar): None
+    /// inside: the operand as it lies; Some: one composite rescale from that top, of the operand times the scalar. None
+    /// outside: preludes of another form (the sum runs pair by pair).
+    #[allow(clippy::type_complexity)]
+    fn one_rescale<M: DevStrategy<W>>(&self, ctx: &Context<'_, W, M>, m: &CtMeta, r: &Recipe, who: Operand) -> Result<Option<Option<(usize, Option<f64>)>>> {
+        let (mut level, mut scalar, mut at) = (m.level, None, None);
+        for p in &r.pre {
+            match *p {
+                Prelude::DropTo(o, l) if o == who => {
+                    if at.is_some() || scalar.is_some() || l < level {
+                        return Ok(None);
+                    }
+                    level = l;
+                }
+                Prelude::ScalarAdjust(o, c) if o == who => {
+                    if at.is_some() || scalar.is_some() {
+                        return Ok(None);
+                    }
+                    scalar = Some(c);
+                }
+                Prelude::Rescale(o) if o == who => {
+                    let top = top_limb(ctx.shape, level)? as usize;
+                    if at.is_some() || ctx.chain.drop_at(top) != Some(2) {
+                        return Ok(None);
+                    }
+                    at = Some(top);
+                    level += ctx.shape.unit;
+                }
+                _ => {}
+            }
+        }
+        if level != r.out.level || (scalar.is_some() && at.is_none()) {
+            return Ok(None);
+        }
+        Ok(Some(at.map(|t| (t, scalar))))
+    }
+
+    /// The tensors of `mult_sum` with the operands' rescales in batches (`by`): the rescales of the pairs of one `tensor_sum`
+    /// launch are independent, so those of one level and scalar run together, read where they lie (consecutive slots as one
+    /// operand, scattered ones by `Rescaler::rescale_each`; gathered first where that cannot take them). (c0, c1) in `out`, d2 where
+    /// `relin_staged` reads it: the words of the pairs one by one (the sums are exact residues in any order). Returns
+    /// (top, output metadata); None = nothing launched (off, or operands this form does not cover).
+    fn mult_sum_grouped<M: DevStrategy<W>>(&mut self, ctx: &Context<'_, W, M>, ex: &mut Executor<'_, W>, sh: &Shadow, out: &mut Ct<'_, W>, pairs: &[(&Ct<'_, W>, &Ct<'_, W>)], by: GroupBy) -> Result<Option<(usize, CtMeta)>> {
+        let by = GroupBy { k: by.k.min(ctx.k_max), ..by };
+        let g = by.k;
+        let cap = ex.scratch.k;
+        if g < 2 || cap < 2 || !self.cfg.out_of_place || !self.cfg.fold_scalar || !self.rescaler.can_fold() || out.k() != 1 {
+            return Ok(None);
+        }
+        // per operand (A and B of pair j at 2j, 2j + 1): the view the tensor reads, once known; the rescales to run
+        struct Item {
+            who: usize,
+            top: usize,
+            scalar: Option<f64>,
+            base: usize,
+        }
+        let flat: Vec<&Ct<'_, W>> = pairs.iter().flat_map(|&(a, b)| [a, b]).collect();
+        let mut need: Vec<Option<(usize, Option<f64>)>> = Vec::with_capacity(flat.len());
+        let mut o0: Option<CtMeta> = None;
+        for &(a, b) in pairs {
+            let r = sh.mult(&a.meta, &b.meta)?;
+            let o = *o0.get_or_insert(r.out);
+            if r.out.level != o.level || r.out.deg != o.deg || (r.out.nf - o.nf).abs() > 1e-9 * o.nf.abs() || [a, b].iter().any(|x| x.k() != 1 || x.buf.seeds || x.buf.packed) {
+                return Ok(None);
+            }
+            for (x, who) in [(a, Operand::A), (b, Operand::B)] {
+                let Some(n) = self.one_rescale(ctx, &x.meta, &r, who)? else { return Ok(None) };
+                if let Some((top, Some(c))) = n {
+                    // the fold's kernel form (`run_pre_from`)
+                    let rows = ctx.scale.elem_for_eval_mult(top as i32, c, -1)?;
+                    let q = &ctx.chain.q;
+                    if rows[top] % q[top] == 1 && rows[top - 1] % q[top - 1] != 1 {
+                        return Ok(None);
+                    }
+                }
+                need.push(n);
+            }
+        }
+        let Some(o0) = o0 else { return Ok(None) };
+        if need.iter().flatten().count() < 2 {
+            return Ok(None);
+        }
+        // as many pairs a launch as the widest rescale has ciphertexts; none two at a time: pair by pair
+        let g = need.iter().flatten().map(|&(t, _)| by.of(2 * (t - 1))).min().unwrap_or(g);
+        if g < 2 {
+            return Ok(None);
+        }
+        let each = g.min(self.rescaler.each_max());
+        let top = self.top(ctx.shape, &o0)?;
+        let (cw, wb) = (self.lay.ct_words(), std::mem::size_of::<W>());
+        let s0 = crate::ks::View::of(&ex.scratch, 0).base as *mut W;
+        let d2 = crate::ks::View::of(&ex.ks.ext, 0).r();
+        let nul = std::ptr::null::<c_void>();
+        let mut j0 = 0;
+        while j0 < pairs.len() {
+            // the pairs of this launch: up to g whose rescaled operands fit the scratch
+            let mut j1 = j0;
+            let mut held = 0;
+            while j1 < pairs.len() && j1 - j0 < g {
+                let n = need[2 * j1..2 * j1 + 2].iter().flatten().count();
+                if held + n > cap {
+                    break;
+                }
+                held += n;
+                j1 += 1;
+            }
+            let mut items: Vec<Item> = (2 * j0..2 * j1).filter_map(|w| need[w].map(|(top, scalar)| Item { who: w, top, scalar, base: flat[w].buf.buf.dptr() as usize })).collect();
+            let key = |i: &Item| (i.top, i.scalar.map(f64::to_bits));
+            items.sort_by_key(|i| (key(i), i.base));
+            // runs of consecutive slots, then the lone ones by g
+            let mut runs: Vec<Vec<Item>> = vec![];
+            for i in items {
+                match runs.last_mut() {
+                    Some(r) if r.len() < g && key(&r[0]) == key(&i) && r[r.len() - 1].base + cw * wb == i.base => r.push(i),
+                    _ => runs.push(vec![i]),
+                }
+            }
+            let (lone, runs): (Vec<_>, Vec<_>) = runs.into_iter().partition(|r| r.len() == 1);
+            let mut batches: Vec<(Vec<Item>, bool)> = runs.into_iter().map(|r| (r, true)).collect();
+            for i in lone.into_iter().flatten() {
+                match batches.last_mut() {
+                    Some((r, false)) if r.len() < each && key(&r[0]) == key(&i) => r.push(i),
+                    _ => batches.push((vec![i], false)),
+                }
+            }
+            let mut view: Vec<PolyRef> = flat[2 * j0..2 * j1].iter().map(|x| x.buf.r()).collect();
+            let mut at = 0;
+            for (b, run) in &batches {
+                let (k, (from, _)) = (b.len(), key(&b[0]));
+                let cts: Vec<&Ct<'_, W>> = b.iter().map(|i| flat[i.who]).collect();
+                // SAFETY: cts at..at + k of the scratch (held <= its k): written by this batch, read by the tensor below
+                let mut dst = CtBuf { buf: unsafe { DBuf::from_raw(s0.wrapping_add(at * cw), k * cw) }, k, lay: self.lay, seeds: false, packed: false };
+                let rows = match b[0].scalar {
+                    Some(c) => Some(ctx.scale.elem_for_eval_mult(from as i32, c, -1)?),
+                    None => None,
+                };
+                let fold = match &rows {
+                    Some(c) => {
+                        let al = self.rescaler.folded_alpha(from, c, &ctx.chain.q)?;
+                        let (v, vs) = self.ring.push_rows(&ex.compute, &self.primes, &[&al])?;
+                        Some((c.as_slice(), v, vs))
+                    }
+                    None => None,
+                };
+                // SAFETY: operands of the sum, only read while the view lives
+                let whole = if *run { unsafe { crate::ct::run_view(self.lay, &cts) } } else { None };
+                let src = whole.as_ref().map(|v| v.buf.r()).or_else(|| (k == 1).then(|| cts[0].buf.r()));
+                let srcs: Vec<PolyRef> = cts.iter().map(|x| x.buf.r()).collect();
+                let lying = if src.is_none() && !msum_copy() && k <= each && std::mem::size_of::<W>() == 4 { self.rescaler.each_rows(ctx, &srcs, from) } else { None };
+                match (src, lying) {
+                    (Some(src), _) => self.rescaler.rescale_to(ctx, &ex.compute, src, &mut dst, from, fold)?,
+                    (None, Some((base, off))) => {
+                        let soff = self.ring.push_plain(&ex.compute, &off.iter().map(|&o| o as u64).collect::<Vec<_>>())? as *const u32;
+                        let outs: Vec<PolyRef> = (0..k).map(|c| crate::ks::View::of(&dst, c).r()).collect();
+                        self.rescaler.rescale_each(ctx, &ex.compute, &srcs, &outs, (base, soff), from, fold)?
+                    }
+                    (None, None) => {
+                        let polys: Vec<[*const c_void; 4]> = cts
+                            .iter()
+                            .enumerate()
+                            .flat_map(|(c, x)| {
+                                let (o, x) = (crate::ks::View::of(&dst, c), crate::ks::View::of(&x.buf, 0));
+                                [[o.base as *const c_void, x.base as *const c_void, nul, nul], [o.part::<W>(1).base as *const c_void, x.part::<W>(1).base as *const c_void, nul, nul]]
+                            })
+                            .collect();
+                        crate::ks::ew_many(ctx, &ex.compute, &polys, from + 1)?;
+                        self.rescaler.rescale(ctx, &ex.compute, &mut dst, from, fold)?
+                    }
+                }
+                for (c, i) in b.iter().enumerate() {
+                    view[i.who - 2 * j0] = crate::ks::View::of(&dst, c).r();
+                }
+                if k > 1 {
+                    MSUM_GROUPED.fetch_add(k, std::sync::atomic::Ordering::Relaxed);
+                }
+                at += k;
+            }
+            let v: Vec<(PolyRef, PolyRef)> = view.chunks(2).map(|p| (p[0], p[1])).collect();
+            self.tensor_pairs(ctx, &ex.compute, out.buf.w(), d2, &v, j0 > 0, top, 1)?;
+            j0 = j1;
+        }
+        Ok(Some((top, o0)))
+    }
+
     /// `sum_j a_j * b_j` relinearized once (lazy relinearization): pair 0 as `mult`'s tensor (its preludes, `out` and
     /// the staged d2 written), every later pair's tensor accumulated onto both (its Recipe preludes on copies: B in the
     /// executor scratch, A in `tmp`), then one `relin_staged`. Every pair's recipe must land on one meta (level,
-    /// degree, scale). The same value as the sum of the `mult`s up to the key-switching error. `out` and `tmp` are
+    /// degree, scale). The same value as the sum of the `mult`s up to the key-switching error. PC_MSUM_GROUP: the
+    /// operands' preludes in batches (`mult_sum_grouped`, the same words). `out` and `tmp` are
     /// none of the operands.
     #[allow(clippy::too_many_arguments)]
     pub fn mult_sum<M: DevStrategy<W>>(&mut self, ctx: &Context<'_, W, M>, ex: &mut Executor<'_, W>, kc: crate::rotate::KsCfg<'_, '_>, sh: &Shadow, key: &crate::ks::KeyGroup<'_>, out: &mut Ct<'_, W>, tmp: &mut Ct<'_, W>, pairs: &[(&Ct<'_, W>, &Ct<'_, W>)]) -> Result<()> {
+        self.mult_sum_by(ctx, ex, kc, sh, key, out, tmp, pairs, GroupBy { k: msum_group(), rows: msum_rows() })
+    }
+
+    /// `mult_sum` with batches of `group` operands (`k` 0: pair by pair).
+    #[allow(clippy::too_many_arguments)]
+    pub fn mult_sum_by<M: DevStrategy<W>>(&mut self, ctx: &Context<'_, W, M>, ex: &mut Executor<'_, W>, kc: crate::rotate::KsCfg<'_, '_>, sh: &Shadow, key: &crate::ks::KeyGroup<'_>, out: &mut Ct<'_, W>, tmp: &mut Ct<'_, W>, pairs: &[(&Ct<'_, W>, &Ct<'_, W>)], group: GroupBy) -> Result<()> {
         let Some(&(a0, b0)) = pairs.first() else {
             return Err(shape("mult_sum", "no pairs"));
         };
+        if let Some((top, m)) = self.mult_sum_grouped(ctx, ex, sh, out, pairs, group)? {
+            crate::relin::relin_staged(ctx, ex, kc, key, out, top)?;
+            out.meta = m;
+            return Ok(());
+        }
         let (top, r0) = self.tensor_for_relin_of(ctx, ex, sh, out, Some(a0), Some(b0), false)?;
         let k = a0.k();
         for (j, &(a, b)) in pairs.iter().enumerate().skip(1) {
@@ -2163,6 +2400,74 @@ impl<'a, W: DevWord> Ops<'a, W> {
         let r = sh.level_to(&a.meta, level)?;
         self.pre_into(ctx, ex, out, a, &r)
     }
+    /// `out` = `a` at `like`'s level, degree and scale (`Shadow::level_like`).
+    pub fn level_like<M: DevStrategy<W>>(&mut self, ctx: &Context<'_, W, M>, ex: &mut Executor<'_, W>, sh: &Shadow, out: &mut Ct<'_, W>, a: &Ct<'_, W>, like: &CtMeta, muls: u32) -> Result<()> {
+        Self::check_k("level_like", out.k(), a.k())?;
+        let r = sh.level_like(&a.meta, like, muls)?;
+        self.pre_into(ctx, ex, out, a, &r)
+    }
+    /// Whether `rescale_group` takes these operands: one recipe (an optional limb drop, scalar and one rescale) from one level
+    /// and degree, one ciphertext each.
+    pub fn rescale_group_ok(sh: &Shadow, xs: &[CtMeta], levels: &[RescaleTo]) -> bool {
+        let Some((Ok(r0), x0)) = xs.first().zip(levels.first()).map(|(x, l)| (Self::rescale_recipe(sh, x, l), x)) else { return false };
+        let shape_ok = matches!(r0.pre.iter().filter(|p| !matches!(p, Prelude::DropTo(..))).collect::<Vec<_>>()[..], [Prelude::Rescale(_)] | [Prelude::ScalarAdjust(..), Prelude::Rescale(_)]);
+        shape_ok && xs.len() == levels.len() && xs.iter().zip(levels).all(|(x, l)| (x.level, x.deg) == (x0.level, x0.deg) && Self::rescale_recipe(sh, x, l).is_ok_and(|r| data_pre(&r.pre) == data_pre(&r0.pre)))
+    }
+    fn rescale_recipe(sh: &Shadow, a: &CtMeta, to: &RescaleTo) -> Result<Recipe> {
+        Ok(match to {
+            RescaleTo::Level(l) => sh.level_to(a, *l)?,
+            RescaleTo::Like(b, n) => sh.level_like(a, b, *n)?,
+            RescaleTo::Pay => sh.realize(a)?,
+        })
+    }
+
+    /// `realize_to`, `level_to` or `level_like` (`levels[c]`) of several ciphertexts, in launches of `by` (at most
+    /// `Rescaler::each_max`) of them: `outs[c]` (its rows and where its metadata goes) from `xs[c]`, an output on its own operand or on none. Needs
+    /// `rescale_group_ok`; the words and metadata of the ops one by one. Returns the metadata, or None (nothing launched) when
+    /// the operands' places or this configuration do not allow it.
+    pub fn rescale_group<M: DevStrategy<W>>(&mut self, ctx: &Context<'_, W, M>, ex: &mut Executor<'_, W>, sh: &Shadow, outs: &[PolyRef], xs: &[(PolyRef, CtMeta)], levels: &[RescaleTo], by: GroupBy) -> Result<Option<Vec<CtMeta>>> {
+        let metas: Vec<CtMeta> = xs.iter().map(|x| x.1).collect();
+        if std::mem::size_of::<W>() != 4 || !self.cfg.out_of_place || !self.cfg.fold_scalar || outs.len() != xs.len() || !Self::rescale_group_ok(sh, &metas, levels) {
+            return Ok(None);
+        }
+        let rec: Vec<Recipe> = metas.iter().zip(levels).map(|(m, l)| Self::rescale_recipe(sh, m, l)).collect::<Result<_>>()?;
+        let (mut level, mut scalar) = (metas[0].level, None);
+        for p in &rec[0].pre {
+            match *p {
+                Prelude::DropTo(_, l) => level = l,
+                // the scalar's rows are the level's it is applied at, a limb drop may follow
+                Prelude::ScalarAdjust(_, c) => scalar = Some((top_limb(ctx.shape, level)?, c)),
+                Prelude::Rescale(_) => break,
+            }
+        }
+        let top = top_limb(ctx.shape, level)? as usize;
+        if !self.rescaler.one_pass_at(ctx, top) {
+            return Ok(None);
+        }
+        let g = self.rescaler.each_max().min(by.of(2 * (top + 1 - ctx.chain.drop_at(top).unwrap_or(1))));
+        let srcs: Vec<PolyRef> = xs.iter().map(|x| x.0).collect();
+        let Some(rows) = srcs.chunks(g).map(|c| self.rescaler.each_rows(ctx, c, top)).collect::<Option<Vec<_>>>() else { return Ok(None) };
+        let c = scalar.map(|(t, c)| ctx.scale.elem_for_eval_mult(t as i32, c, -1)).transpose()?;
+        let q = &ctx.chain.q;
+        let one = ctx.chain.drop_at(top) == Some(1);
+        let s = &ex.compute;
+        let fold = match &c {
+            // the fold's kernel form (`run_pre_from`)
+            Some(c) if !one && c[top] % q[top] == 1 && c[top - 1] % q[top - 1] != 1 => return Ok(None),
+            Some(c) => {
+                let al = if one { self.rescaler.folded_alpha_one(ctx, top, c) } else { self.rescaler.folded_alpha(top, c, q)? };
+                let (v, vs) = self.ring.push_rows(s, &self.primes, &[&al])?;
+                Some((c.as_slice(), v, vs))
+            }
+            None => None,
+        };
+        for ((x, o), (from, off)) in srcs.chunks(g).zip(outs.chunks(g)).zip(rows) {
+            let soff = self.ring.push_plain(s, &off.iter().map(|&o| o as u64).collect::<Vec<_>>())? as *const u32;
+            self.rescaler.rescale_each(ctx, s, x, o, (from, soff), top, fold)?;
+        }
+        Ok(Some(rec.into_iter().map(|r| r.out).collect()))
+    }
+
     /// `out` = `a` after the recipe's preludes, nothing else.
     fn pre_into<M: DevStrategy<W>>(&mut self, ctx: &Context<'_, W, M>, ex: &mut Executor<'_, W>, out: &mut Ct<'_, W>, a: &Ct<'_, W>, r: &Recipe) -> Result<()> {
         let mut t = Track { meta: a.meta };
@@ -2204,9 +2509,74 @@ impl<'a, W: DevWord> Ops<'a, W> {
     }
 }
 
+/// Where a rescale of `Ops::rescale_group` lands.
+#[derive(Clone, Copy, Debug)]
+pub enum RescaleTo {
+    /// The pending rescale paid (`realize_to`).
+    Pay,
+    /// This level on its own scale (`level_to`).
+    Level(u32),
+    /// The level, degree and scale of this value after so many scalar products (`level_like`).
+    Like(CtMeta, u32),
+}
+
+/// A recipe's preludes up to its rescale, without the limb drops after it (they move no data).
+fn data_pre(pre: &[Prelude]) -> &[Prelude] {
+    &pre[..pre.iter().position(|p| matches!(p, Prelude::Rescale(_))).map_or(pre.len(), |i| i + 1)]
+}
+
 fn lens(what: &'static str, n: usize, others: &[usize]) -> Result<()> {
     if others.iter().any(|&m| m != n) {
         return Err(shape(what, format!("argument slices differ in length: {n} vs {others:?}")));
     }
     Ok(())
+}
+
+/// Counts, on the device, where the live rows of two ciphertexts differ (tests, benches): one slot of counters per call, read
+/// back together. The launch is a plain one: it runs after everything before it on the lane is done.
+pub struct DiffCount<'a> {
+    buf: DBuf<'a, Compute, u32>,
+    rows: usize,
+    slots: usize,
+}
+/// One slot that found a difference: (part, row, words, first slot of N, one past the last).
+pub type DiffRows = Vec<(usize, usize, u32, u32, u32)>;
+impl<'a> DiffCount<'a> {
+    fn len(rows: usize, slots: usize) -> usize {
+        slots * 2 * rows * 4
+    }
+    pub fn bytes(rows: usize, slots: usize) -> usize {
+        pc_cuda::Arena::bytes_for::<u32>(Self::len(rows, slots))
+    }
+    pub fn new(arena: &'a pc_cuda::Arena, rows: usize, slots: usize) -> Result<Self> {
+        Ok(DiffCount { buf: arena.alloc("diff.count", Self::len(rows, slots))?, rows, slots })
+    }
+    pub fn slots(&self) -> usize {
+        self.slots
+    }
+    /// Every slot empty.
+    pub fn clear(&mut self, s: &Stream<Compute>) -> Result<()> {
+        let v: Vec<u32> = (0..self.buf.len()).map(|i| if i % 4 == 1 { u32::MAX } else { 0 }).collect();
+        self.buf.upload(s, &v)?;
+        Ok(())
+    }
+    /// Compare rows 0..=top of `a` and `b` (one ciphertext each) into `slot`.
+    pub fn check<W: DevWord, M: DevStrategy<W>>(&mut self, ctx: &Context<'_, W, M>, s: &Stream<Compute>, a: &Ct<'_, W>, b: &Ct<'_, W>, top: usize, slot: usize) -> Result<()> {
+        if slot >= self.slots || top >= self.rows {
+            return Err(shape("DiffCount", format!("slot {slot} of {}, row {top} of {}", self.slots, self.rows)));
+        }
+        let base = self.buf.dptr_mut().wrapping_add(slot * 2 * self.rows * 4) as *mut c_void;
+        let null = std::ptr::null();
+        let args = EwArgs { out: PolyRef { base, ct_stride: 0, part_stride: 0 }, a: a.buf.r(), b: b.buf.r(), rs: ctx.lay.rs_q(top), sc: null, scs: null, pr: ctx.pr(), k: 1, nparts: 2, sub: 2, zero_p: 0 };
+        // SAFETY: the slot holds 4 words for each of 2 parts x rows; a and b are live ciphertexts of the context's layout
+        launch_result("ew_diff", unsafe { (ctx.table.ew_copy)(&args, s.raw()) })?;
+        Ok(())
+    }
+    /// The slots' findings for comparisons at `top` (syncs the lane).
+    pub fn read(&self, s: &Stream<Compute>, top: usize) -> Result<Vec<DiffRows>> {
+        let v = self.buf.download(s)?;
+        Ok(v.chunks(2 * self.rows * 4).map(|c| {
+            c[..2 * (top + 1) * 4].chunks(4).enumerate().filter(|(_, r)| r[0] > 0).map(|(i, r)| (i / (top + 1), i % (top + 1), r[0], r[1], r[2])).collect()
+        }).collect())
+    }
 }

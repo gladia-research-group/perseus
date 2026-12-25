@@ -211,6 +211,45 @@ def relu_direct(ops, x, c, gain=1.0, t3=False):
     return cheb_series(ops, x, c)
 
 
+class _MaskedConsts:
+    """`ops` whose scalar products and scalar adds take the scalar times `mask` (a slot vector): a series evaluated
+    with it comes out times the mask, at no level of its own (its powers must be made by the plain ops)."""
+
+    def __init__(self, ops, mask, key):
+        self._o, self._m, self._k = ops, mask, key
+
+    def __getattr__(self, n):
+        return getattr(self._o, n)
+
+    def mult(self, a, b):
+        if isinstance(b, (int, float)):
+            return self._o.mult_pt(a, float(b) * self._m, key=f"{self._k}.m{float(b)!r}")
+        return self._o.mult(a, b)
+
+    def add(self, a, b):
+        if isinstance(b, (int, float)):
+            return self._o.add_pt(a, float(b) * self._m, key=f"{self._k}.a{float(b)!r}")
+        return self._o.add(a, b)
+
+
+def relu_direct_masked(ops, x, c, mask, key, gain=1.0):
+    """`relu_direct` of a series with a linear odd part times the slot vector `mask`, at the same levels: the masks ride
+    the series' last constants (`key`: their plaintexts' name)."""
+    c = [gain * float(v) for v in c]
+    assert len(c) > 3 and all(v == 0.0 for v in c[3::2]), "a series with a linear odd part"
+    m = _MaskedConsts(ops, mask, key)
+    z2 = ops.square(x)
+    v = ops.add(ops.add(z2, z2), -1.0)
+    even = c[0::2]
+    pw, k = {"z2": ops.square(v)}, 2
+    while k < len(even):
+        h = pw["z2"] if k == 2 else ops.square(pw[k // 2])
+        pw[k] = ops.add(ops.add(h, h), -1.0)
+        k *= 2
+    e = cheb_series(m, v, even, pw)
+    return ops.add(e, m.mult(x, c[1])) if c[1] != 0.0 else e
+
+
 def relu_folded(ops, x, coefs, gain=1.0):
     """`relu_unit` with every series by `odd_series` and the product by x folded into the last one: stage i of
     degree d_i costs ceil(log2(d_i + 1)) levels and the ReLU no level of its own (the last stage's (1 + s) / 2

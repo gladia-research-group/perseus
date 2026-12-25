@@ -88,7 +88,10 @@ pub extern "C" fn rescale_coef<W: Hw>(a: *const RescaleArgs, s: S) -> i32 {
 pub extern "C" fn rescale_fwd<W: Hw>(a: *const RescaleNttArgs, s: S) -> i32 {
     let bad = |a: &RescaleNttArgs| {
         let t = &a.ntt;
-        if a.rs.ndrop != 2 || !t.soff.is_null() || t.epi < 0 || t.epi > 3 || (t.epi != 0 && (t.eout.is_null() || t.ex.is_null() || t.es.is_null() || t.ess.is_null())) {
+        if t.epi == ntt_epi::MUL_ADD_EACH {
+            return if a.rs.ndrop == 2 && t.soff.is_null() && crate::ntt::each_ok(t) { 0 } else { -1 };
+        }
+        if a.rs.ndrop != 2 || !t.soff.is_null() || t.erows > 0 || t.epi < 0 || t.epi > 3 || (t.epi != 0 && (t.eout.is_null() || t.ex.is_null() || t.es.is_null() || t.ess.is_null())) {
             -1
         } else {
             0
@@ -121,4 +124,144 @@ pub extern "C" fn rescale_fwd<W: Hw>(a: *const RescaleNttArgs, s: S) -> i32 {
             tmp_row::<W>(r, rr, u, v, x, &mut acc);
         });
     })
+}
+
+/// Whether both row lists go job by job in the order the device kernels take for granted (args.cuh ConvNttArgs).
+///
+/// # Safety
+/// The tables `a` points at (row lists of the jobs' sources and targets, njobs job records and their pool) are live.
+unsafe fn conv_ok<W: Hw>(a: &ConvNttArgs) -> bool {
+    unsafe {
+        let (ns, nt, nj) = (a.ns as usize, a.nt as usize, a.njobs as usize);
+        let uneven = a.kind == 0 && ns == 0; // the jobs' own shapes, one after the other
+        let shape = |j: usize| if uneven { let b = &*a.jobs.add(j); (b.nsrc as usize, b.ntgt as usize) } else { (ns, nt) };
+        let sum = (0..nj).map(shape).fold((0, 0), |m, v| (m.0 + v.0, m.1 + v.1));
+        let mut ok = (a.inv.nrows as usize, a.fwd.nrows as usize) == sum;
+        let (mut s0, mut d0) = (0, 0);
+        for j in 0..if ok { nj } else { 0 } {
+            let (ns, nt) = shape(j);
+            ok &= !uneven || (ns <= a.rs.ndrop as usize && nt <= a.rs.nrows as usize);
+            let (src, dst) = (|i: usize| (*a.inv.roff.add(s0 + i), *a.inv.rprime.add(s0 + i)), |t: usize| (*a.fwd.roff.add(d0 + t), *a.fwd.rprime.add(d0 + t)));
+            if a.kind == 0 {
+                let b = &*a.jobs.add(j);
+                let p = |k: usize| (*(a.pool as *const W).add(b.pool_off as usize + k)).u64() as u32;
+                ok &= b.nsrc as usize == ns && b.ntgt as usize == nt && b.prescaled != 0;
+                ok = ok && (0..ns).all(|i| src(i) == (b.src_off + p(i), p(ns + i) as i32));
+                ok = ok && (0..nt).all(|t| dst(t) == (b.dst_off + p(3 * ns + t), p(3 * ns + nt + t) as i32));
+            } else {
+                let top = a.rs.top;
+                ok &= a.rs.ndrop as usize == ns && a.rs.nrows as usize == nt && a.rs.k as usize * 2 == nj;
+                ok = ok && (0..ns).all(|i| (0..ns as i32).any(|d| src(i).1 == top - d)) && (ns < 2 || src(0).1 != src(1).1);
+                ok = ok && (0..nt).all(|t| dst(t).1 == t as i32);
+            }
+            s0 += ns;
+            d0 += nt;
+        }
+        ok
+    }
+}
+
+/// The separate launches one after the other, after `conv_ok` (-1 otherwise).
+pub extern "C" fn conv_ntt<W: Hw>(a: *const ConvNttArgs, s: S) -> i32 {
+    // SAFETY: the caller's argument struct and the tables it points at, live for the call
+    let a = unsafe { &*a };
+    // SAFETY: as above
+    if !unsafe { conv_ok::<W>(a) } {
+        return -1;
+    }
+    if std::env::var_os("PC_HOST_TRACE").is_some() {
+        eprintln!("[pc-host] ConvNttArgs kind {} {} x {} -> {}", a.kind, a.njobs, a.ns, a.nt);
+    }
+    [ks_step::FIRST, ks_step::SLAB, ks_step::LAST].into_iter().map(|k| conv_step::<W>(a, k, s)).find(|&rc| rc != 0).unwrap_or(0)
+}
+
+/// One step of a conversion or rescale with its transforms: here FIRST and LAST are the whole transforms.
+fn conv_step<W: Hw>(a: &ConvNttArgs, step: i32, s: S) -> i32 {
+    let mix = a.kind != 0 && a.rs.ndrop == 2;
+    match step {
+        ks_step::FIRST => crate::ntt::inv::<W>(&a.inv, s),
+        ks_step::SLAB if a.kind == 0 => {
+            let b = BconvArgs { src: a.inv.base, dst: a.fwd.base, jobs: a.jobs, pool: a.pool, pr: a.fwd.pr, njobs: a.njobs, max_tgt: if a.nt > 0 { a.nt } else { a.rs.nrows }, kind: 0, pad: 0, hjobs: std::ptr::null() };
+            crate::bconv::bconv::<W>(&b, s)
+        }
+        ks_step::SLAB if mix => 0, // with its transform: `rescale_fwd`
+        ks_step::SLAB => rescale_coef::<W>(&a.rs, s),
+        ks_step::LAST if mix => rescale_fwd::<W>(&RescaleNttArgs { rs: a.rs, ntt: a.fwd }, s),
+        _ => crate::ntt::fwd::<W>(&a.fwd, s),
+    }
+}
+
+/// `KsStepsArgs::tops`: P c on both parts of the dot's rows from prime id `tops - 1` on, `md.ex`'s constants on part 0.
+fn steps_tops<W: Hw>(a: *const KsStepsArgs, s: S) -> i32 {
+    launch(a, s, |_| 0, |a| {
+        let (k, lo) = (&a.ks.ks, a.tops as usize - 1);
+        // SAFETY: the dot's row list and the two outputs, both parts of one ciphertext
+        let (rows, stride) = unsafe { (std::slice::from_raw_parts(k.rows, k.nrows as usize), (k.out1 as *const W).offset_from(k.out0 as *const W)) };
+        for &t in rows.iter().filter(|&&t| (lo..k.nq as usize).contains(&(t as usize))) {
+            let t = t as usize;
+            let p = W::from_u64(prime(k.pr, t).p);
+            let (f, fs) = (el::<W>(k.pmod, t), el::<W>(k.pmods, t));
+            for part in 0..2 {
+                let c = (k.c0 as *const W).wrapping_offset(part * stride).wrapping_add(t * N);
+                let o = (k.out0 as *mut W).wrapping_offset(part * stride).wrapping_add(t * N);
+                let kv = if part == 0 && !a.md.ex.is_null() { W::red1(el::<W>(a.md.ex, t - lo), p) } else { W::from_u64(0) };
+                for i in 0..N {
+                    // SAFETY: row t of the output and of c, N words each
+                    unsafe { *o.add(i) = W::add(W::add(*o.add(i), W::mul_shoup(*c.add(i), f, fs, p), p), kv, p) };
+                }
+            }
+        }
+    })
+}
+
+/// The steps of args.cuh KsStepsArgs with whole transforms: the digits' in MIDDLE, before the dot, and with MD the special
+/// rows' inverse after it. -1: row lists out of order, a step that does not fit the others.
+pub extern "C" fn ks_steps<W: Hw>(a: *const KsStepsArgs, s: S) -> i32 {
+    // SAFETY: the caller's argument struct, live for the call
+    let a = unsafe { &*a };
+    let has = |k: i32| a.steps & k != 0;
+    if W::BITS != 32 || a.c.fwd.lazy < 1 {
+        return -2;
+    }
+    if !has(ks_step::ASK) && std::env::var_os("PC_HOST_TRACE").is_some() {
+        eprintln!("[pc-host] KsStepsArgs steps {} tops {}", a.steps, a.tops);
+    }
+    if has(ks_step::COLS | ks_step::ICOLS) {
+        return 0; // with the whole transforms of MIDDLE
+    }
+    if has(ks_step::MIDDLE) {
+        let k = &a.ks.ks;
+        if has(ks_step::FIRST | ks_step::SLAB | ks_step::LAST) {
+            return -1;
+        }
+        if k.k != 1 || k.r != 1 || k.ndig < 1 || k.ndig > 8 || a.ks.key.nregen != KEY_STORED || a.ks.key.bits != 0 {
+            return -2;
+        }
+        if has(ks_step::ASK) {
+            return 0;
+        }
+        let dot = |s| if a.ks.key.kb.is_null() { crate::ks::ks_dot::<W>(k, s) } else { crate::ks::ks_dot_key::<W>(&a.ks, s) };
+        let rc = match crate::ntt::fwd::<W>(&a.c.fwd, s) {
+            0 => dot(s),
+            rc => rc,
+        };
+        if rc == 0 && a.tops > 0 {
+            if k.c0_mode != 0 || k.c0.is_null() || !has(ks_step::MD) {
+                return -1;
+            }
+            let rc = steps_tops::<W>(a, s);
+            if rc != 0 {
+                return rc;
+            }
+        }
+        return if rc == 0 && has(ks_step::MD) { crate::ntt::inv::<W>(&a.md, s) } else { rc };
+    }
+    // SAFETY: the tables of `c`, live for the call
+    if !unsafe { conv_ok::<W>(&a.c) } {
+        return -1;
+    }
+    if has(ks_step::ASK) {
+        return 0;
+    }
+    [ks_step::FIRST, ks_step::SLAB, ks_step::LAST].into_iter().filter(|&k| has(k)).map(|k| conv_step::<W>(&a.c, k, s)).find(|&rc| rc != 0).unwrap_or(0)
 }

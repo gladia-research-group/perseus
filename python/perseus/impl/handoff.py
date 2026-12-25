@@ -7,6 +7,8 @@ import math
 
 import numpy as np
 
+from perseus.settings import switch_on
+
 from .attention import ComplexKVCache
 from .poly import im_cleanse
 
@@ -140,6 +142,8 @@ def to_decode_cache(rt, K, V, T: int, bos_k, bos_v, t_src: int = 64, hg: int = 4
                                                   lambda pat=pat: pat))
         return out
 
+    if switch_on("SM_KDIAG"):
+        raise ValueError("SM_KDIAG: the hand-off builds the K buckets, not the diagonal cache")
     # ones at K's products' metadata: a public vector times it lands where the masks leave the groups, every state
     # with its rescale pending (a plaintext added to a product pays it: a level for nothing)
     x0 = next(x for ch in K for x in ch if x is not None)

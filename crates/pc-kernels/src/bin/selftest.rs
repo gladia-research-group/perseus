@@ -3,7 +3,9 @@
 //!
 //! usage (GPU only through tools/gpu.sh): pc-kernels-selftest [--all | \<instance>...] [--no-bench] [--ring | --ring-only]
 //! (`--ring`: also the ring-size tables of every built word, log n 10..17; needs feature `ring`). Each group of
-//! checks gets an arena sized from its peak use (printed), PC_SELFTEST_ARENA_MIB=<MiB> overrides it.
+//! checks gets an arena sized from its peak use (printed), PC_SELFTEST_ARENA_MIB=<MiB> overrides it; a full arena is
+//! followed by another. `--dry`: every check on the host device, no GPU: buffers, tables, argument checks and arena
+//! sizes are real, the launches fail and their words are not looked at.
 #[path = "selftest/dev.rs"]
 mod dev;
 #[path = "selftest/host.rs"]
@@ -31,8 +33,18 @@ fn cmp(name: &str, got: &[u64], want: &[u64]) -> TestResult {
     TestResult { name: name.into(), bad, total: got.len() as u64, note: String::new() }
 }
 
+/// `--dry`: no GPU, so a launch's CUDA error is expected; a negative code (arguments refused) is not.
+static DRY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn dry() -> bool {
+    DRY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 #[track_caller]
 fn ck(rc: i32) {
+    if dry() {
+        assert!(rc >= 0, "launch refused its arguments: {rc}");
+        return;
+    }
     assert!(rc == 0, "launch returned {rc}");
     if let Err(e) = pc_cuda::error::last_error("selftest launch") {
         panic!("{e}");
@@ -263,6 +275,45 @@ fn t_ntt_edge(st: &mut Setup, bits: u32, lz: i32) -> Vec<TestResult> {
         ck(unsafe { (st.t.ntt_inv)(&a, st.s()) });
         out.push(cmp(&format!("ntt.inv(fwd(x)) == x, primes < 2^{bits} (lazy {lazy})"), &buf.read(ctx), &x0));
     }
+    // 64 rows: the column passes of larger chunks (PC_TUNE_COLS8_MAX, PC_TUNE_NTT_FP)
+    {
+        let x: Vec<u64> = (0..64 * N).map(|i| if i % 5 == 0 { primes[i / N % 8] - 1 - (i % 3) as u64 } else { x0[(i + i / (8 * N)) % (8 * N)] % primes[i / N % 8] }).collect();
+        let mut want = x.clone();
+        for i in 0..64 {
+            ntt_ref(&mut want[i * N..(i + 1) * N], &ws[i % 8], primes[i % 8]);
+        }
+        let (ro, rp) = (ctx.up32(&(0..64).collect::<Vec<u32>>()), ctx.up_i32(&(0..64).map(|i| i % 8).collect::<Vec<i32>>()));
+        let b = ctx.up(&x);
+        let a = NttArgs { base: b.p(), roff: ro.c() as *const u32, rprime: rp.c() as *const i32, nrows: 64, lazy: lz, ..args };
+        ck(unsafe { (st.t.ntt_fwd)(&a, st.s()) });
+        out.push(cmp(&format!("ntt.fwd vs host, 64 rows, primes < 2^{bits} (lazy {lz})"), &b.read(ctx), &want));
+        ck(unsafe { (st.t.ntt_inv)(&a, st.s()) });
+        out.push(cmp(&format!("ntt.inv(fwd(x)) == x, 64 rows, primes < 2^{bits} (lazy {lz})"), &b.read(ctx), &x));
+    }
+    // two halves of 8 rows with the same primes (NTT_HALVES, PC_TUNE_NTT_PAIR; PC_TUNE_PDL_MORE): out of place with two sources
+    // summed and the ModDown epilogue, then the inverse
+    if lz == 2 {
+        let mut x: Vec<u64> = x0.iter().chain(&x1).copied().collect();
+        x.extend(&xe);
+        x.extend(&x0);
+        let sum: Vec<u64> = (0..16 * N).map(|i| (x[i] + x[16 * N + i]) % primes[i / N % 8]).collect();
+        let mut v = sum.clone();
+        for i in 0..16 {
+            ntt_ref(&mut v[i * N..(i + 1) * N], &ws[i % 8], primes[i % 8]);
+        }
+        let (ro, rp) = (ctx.up32(&(0..16).collect::<Vec<u32>>()), ctx.up_i32(&(0..16).map(|i| i % 8).collect::<Vec<i32>>()));
+        let (sd, b, eo, esd, essd) = (ctx.up(&x), ctx.zeros(16 * N), ctx.zeros(16 * N), ctx.up(&s), ctx.up(&ss));
+        let a = NttArgs { base: b.p(), roff: ro.c() as *const u32, rprime: rp.c() as *const i32, nrows: 16, lazy: 2 | NTT_HALVES, ..args };
+        let f = NttArgs { src: sd.c(), soff: ro.c() as *const u32, snum: 2, sstride: (16 * N) as u64, ..a };
+        ck(unsafe { (st.t.ntt_fwd)(&f, st.s()) });
+        out.push(cmp("ntt.fwd vs host, two halves with the same primes, 2 sources", &b.read(ctx), &v));
+        ck(unsafe { (st.t.ntt_inv)(&a, st.s()) });
+        out.push(cmp("ntt.inv(fwd(x)) == x, two halves with the same primes", &b.read(ctx), &sum));
+        let e = NttArgs { eout: eo.p(), ex: sd.c(), es: esd.c(), ess: essd.c(), epi: ntt_epi::SUB_MUL, ..f };
+        ck(unsafe { (st.t.ntt_fwd)(&e, st.s()) });
+        let want_e: Vec<u64> = (0..16 * N).map(|i| { let p = primes[i / N % 8]; mulmod((x[i] + p - v[i]) % p, s[i / N % 8], p) }).collect();
+        out.push(cmp("ntt.fwd epilogue, two halves with the same primes", &eo.read(ctx), &want_e));
+    }
     // out of place: the first pass reads the sum of x0 and x1 (sources 8 rows apart), the transform lands in buf
     let mut both = x0.clone();
     both.extend(&x1);
@@ -402,6 +453,7 @@ fn t_bconv(st: &mut Setup) -> Vec<TestResult> {
         max_tgt: 5,
         kind: 0,
         pad: 0,
+        hjobs: std::ptr::null(),
     };
     ck(unsafe { (st.t.bconv)(&a, st.s()) });
     let got = dst.read(&st.ctx);
@@ -500,7 +552,7 @@ fn t_bconv_wide(st: &mut Setup) -> Vec<TestResult> {
     let words = |pre: u32| -> Vec<u32> { jobs.iter().flat_map(|j| [j[0], j[1], j[2], j[3], j[4], j[5], pre, pre]).collect() };
     let jobs_d = st.ctx.up32(&words(0));
     let dst = st.ctx.zeros(ndst * N);
-    let a = BconvArgs { src: src.c(), dst: dst.p(), jobs: jobs_d.c() as *const BconvJob, pool: pool_d.c(), pr: st.pr(), njobs: 2, max_tgt: 20, kind: 0, pad: 0 };
+    let a = BconvArgs { src: src.c(), dst: dst.p(), jobs: jobs_d.c() as *const BconvJob, pool: pool_d.c(), pr: st.pr(), njobs: 2, max_tgt: 20, kind: 0, pad: 0, hjobs: std::ptr::null() };
     ck(unsafe { (st.t.bconv_wide)(&a, st.s()) });
     let mut out = vec![cmp("bconv_wide 40 sources (plain + exact HPS) vs host", &dst.read(&st.ctx), &want)];
     // the plain job prescaled (rows hold x pre) with the split reduction
@@ -594,7 +646,7 @@ fn t_bconv_lean(st: &mut Setup) -> Vec<TestResult> {
                 let sd = st.ctx.up(sp);
                 let jw = st.ctx.up32(&w[8 * j..8 * j + 8]);
                 let kind = if by_kind && shapes[j].3 { shapes[j].0 as i32 } else { 0 };
-                let a = BconvArgs { src: sd.c(), dst: dst.p(), jobs: jw.c() as *const BconvJob, pool: pool_d.c(), pr: st.pr(), njobs: 1, max_tgt: shapes[j].1 as i32, kind, pad: 0 };
+                let a = BconvArgs { src: sd.c(), dst: dst.p(), jobs: jw.c() as *const BconvJob, pool: pool_d.c(), pr: st.pr(), njobs: 1, max_tgt: shapes[j].1 as i32, kind, pad: (split == 1 && st.ctx.wb == 4) as i32, hjobs: std::ptr::null() };
                 ck(unsafe { (st.t.bconv)(&a, st.s()) });
             }
             let got = dst.read(&st.ctx);
@@ -1221,6 +1273,56 @@ fn t_ks(st: &mut Setup) -> Vec<TestResult> {
         out.push(cmp(&format!("ks_dot (K=2, R=2, c0 mode {mode}) out0 vs host"), &g0, &w0));
         out.push(cmp(&format!("ks_dot (K=2, R=2, c0 mode {mode}) out1 vs host"), &g1, &w1));
     }
+    // one ciphertext, one rotation (PC_TUNE_DOT_RUN): 1 to 3 digits, the identity, a rotation and the conjugation
+    let geos = [KsGeo { nq: 4, rows: vec![0, 1, 3, 4, 5], digit_of: vec![0, 0, 0, 0, -1, -1, -1, -1], ndig: 1 }, ks_geo(), ks_geo3()];
+    let mu1 = st.rand_slots(3);
+    let (kb1, ka1) = (vec![st.rand_slots(3)], vec![st.rand_slots(3)]);
+    let (mud, kbd, kad) = (st.ctx.up(&mu1), st.ctx.up(&kb1[0]), st.ctx.up(&ka1[0]));
+    let (kbp, kap) = (st.ctx.up_ptrs(&[kbd.c()]), st.ctx.up_ptrs(&[kad.c()]));
+    for (g, kr, mode) in [(0, 1u32, 1), (0, 125, 1), (0, 2 * N as u32 - 1, 0), (1, 5, 2), (1, 2 * N as u32 - 1, 1), (2, 25, 1), (2, 125, 2 | KS_ACC), (0, 3125, KS_ACC)] {
+        let g = &geos[g];
+        let (o0, o1) = (st.ctx.up(&acc0[..8 * N]), st.ctx.up(&acc1[..8 * N]));
+        let (autod, rowsd, dod) = (st.ctx.up32(&[kr]), st.ctx.up32(&g.rows), st.ctx.up_i32(&g.digit_of));
+        let a = KsArgs {
+            c1: c1.c(),
+            modup: mud.c(),
+            c0: c0.c(),
+            out0: o0.p(),
+            out1: o1.p(),
+            kb: kbp.c() as *const *const c_void,
+            ka: kap.c() as *const *const c_void,
+            autok: autod.c() as *const u32,
+            rows: rowsd.c() as *const u32,
+            digit_of: dod.c() as *const i32,
+            pmod: pmd.c(),
+            pmods: pmsd.c(),
+            pr: st.pr(),
+            ct_stride: (8 * N) as u64,
+            mu_ct_stride: (g.ndig * 8 * N) as u64,
+            mu_digit_stride: (8 * N) as u64,
+            out_ct_stride: (8 * N) as u64,
+            out_rot_stride: (8 * N) as u64,
+            key_digit_stride: kds as u64,
+            k: 1,
+            r: 1,
+            ndig: g.ndig as i32,
+            c0_mode: mode,
+            nq: g.nq as i32,
+            nrows: g.rows.len() as i32,
+        };
+        ck(unsafe { (st.t.ks_dot)(&a, st.s()) });
+        let (mut w0, mut w1) = ks_host(st, g, &c1h, &mu1, &c0h, &kb1, &ka1, &[kr], &pmod, mode & 3, 1, kds);
+        for i in 0..8 * N {
+            let t = i / N;
+            if !g.rows.contains(&(t as u32)) {
+                (w0[i], w1[i]) = (acc0[i], acc1[i]);
+            } else if mode & KS_ACC != 0 {
+                (w0[i], w1[i]) = (addmod(w0[i], acc0[i], st.p(t)), addmod(w1[i], acc1[i], st.p(t)));
+            }
+        }
+        out.push(cmp(&format!("ks_dot (K=1, R=1, {} digits, k {kr}, c0 mode {mode}) out0 vs host", g.ndig), &o0.read(&st.ctx), &w0));
+        out.push(cmp(&format!("ks_dot (K=1, R=1, {} digits, k {kr}, c0 mode {mode}) out1 vs host", g.ndig), &o1.read(&st.ctx), &w1));
+    }
     out
 }
 
@@ -1510,6 +1612,124 @@ fn t_keytab(st: &mut Setup) -> Vec<TestResult> {
     out
 }
 
+/// ks_dot_pairs (ABI 32, u32): n one-digit key switches of different polynomials, each under its own key and automorphism,
+/// summed in one launch == ks_dot of each, one after the other onto the same output (KS_ACC); every stored form.
+fn t_pairs(st: &mut Setup) -> Vec<TestResult> {
+    let mut out = Vec::new();
+    if st.ctx.wb != 4 {
+        return out;
+    }
+    // full key: slots = prime ids 0..5 (Q 0..3, P 4..5); band: Q ids 0..2 then P
+    let (nmod, m) = (6usize, PAIRS_MAX);
+    let ids: Vec<i32> = (0..nmod as i32).collect();
+    let idsd = st.ctx.up_i32(&ids);
+    let band_ids = [0usize, 1, 2, 4, 5];
+    let bits = (0..nmod).map(|t| 64 - st.p(t).leading_zeros() as usize).max().unwrap_or(32);
+    let band = |v: &[u64]| -> Vec<u64> { band_ids.iter().flat_map(|&t| v[t * N..(t + 1) * N].iter().copied()).collect() };
+    let (mut seeds, mut ka, mut kb, mut sa, mut sb, mut pk, mut rw) = (vec![], vec![], vec![], vec![], vec![], vec![], 0);
+    for _ in 0..m {
+        let sd: [u32; 8] = std::array::from_fn(|_| st.rng.next() as u32);
+        let sd = st.ctx.up32(&sd);
+        let a = st.ctx.zeros(nmod * N);
+        let ea = KskExpandArgs { out: a.p(), seed: sd.c() as *const u32, prime_ids: idsd.c() as *const i32, pr: st.pr(), nmod: nmod as i32, dnum: 1, d0: 0, pad: 0 };
+        ck(unsafe { (st.t.ksk_expand)(&ea, st.s()) });
+        let bh: Vec<u64> = (0..nmod * N).map(|x| st.rng.below(st.p(x / N))).collect();
+        sa.push(st.ctx.up(&band(&a.read(&st.ctx))));
+        sb.push(st.ctx.up(&band(&bh)));
+        let (w, r) = pack_rows(&band(&bh), bits);
+        (pk.push(st.ctx.up_raw32(&w)), rw = r);
+        kb.push(st.ctx.up(&bh));
+        ka.push(a);
+        seeds.push(sd);
+    }
+    let autos: Vec<u32> = (0..m as u32).map(|r| match r { 0 => 125, 1 => 2 * N as u32 - 1, 2 => 1, _ => (r * 7919 * 2 + 1) % (2 * N as u32) }).collect();
+    let (c1h, c0h, muh) = (st.rand_slots(m), st.rand_slots(m), st.rand_slots(m));
+    let (c1, c0, mu) = (st.ctx.up(&c1h), st.ctx.up(&c0h), st.ctx.up(&muh));
+    let pmod = st.per_row(false);
+    let pmods = st.shoup_row(&pmod);
+    let (pmd, pmsd) = (st.ctx.up(&pmod), st.ctx.up(&pmods));
+    let dod = st.ctx.up_i32(&[0, 0, 0, 0, -1, -1, -1, -1]);
+    let autod: Vec<Dev> = autos.iter().map(|&k| st.ctx.up32(&[k])).collect();
+    let kbp: Vec<Dev> = kb.iter().map(|d| st.ctx.up_ptrs(&[d.c()])).collect();
+    let kap: Vec<Dev> = ka.iter().map(|d| st.ctx.up_ptrs(&[d.c()])).collect();
+    let pmax = (0..nmod).map(|t| st.p(t)).max().unwrap_or(2) as u128;
+    let safe = (((1u128 << 64) - pmax) / ((pmax - 1) * (pmax - 1))).clamp(1, 16) as i32;
+    let at = |d: &Dev, w: usize| (d.c() as *const u32).wrapping_add(w) as *const c_void;
+    let full = KeyTab { kb: std::ptr::null(), seed: std::ptr::null(), row_words: N as u64, bits: 0, q_top: -1, srows: nmod as i32, nregen: KEY_STORED };
+    let slots = KeyTab { q_top: 2, srows: 5, ..full };
+    let forms = [
+        ("stored, full layout", full, &kb, Some(&ka), false),
+        ("stored slots", slots, &sb, Some(&sa), true),
+        ("seeded, dense", KeyTab { nregen: 1, ..full }, &kb, None, false),
+        ("seeded, packed band", KeyTab { nregen: 1, bits: bits as i32, row_words: rw as u64, ..slots }, &pk, None, true),
+    ];
+    let (rows_full, rows_band) = (st.ctx.up32(&[0, 1, 2, 3, 4, 5]), st.ctx.up32(&[0, 1, 2, 4, 5]));
+    let (mut o0, mut o1, mut q0, mut q1) = (st.ctx.zeros(8 * N), st.ctx.zeros(8 * N), st.ctx.zeros(8 * N), st.ctx.zeros(8 * N));
+    for (name, key, b, a, banded) in forms {
+        let (rowsd, nrows) = if banded { (&rows_band, 5) } else { (&rows_full, 6) };
+        for (n, acc, every) in [(1usize, false, safe), (3, true, 1), (m, false, safe), (m, true, safe)] {
+            let pre = if acc { [st.rand_slots(1), st.rand_slots(1)] } else { [vec![0u64; 8 * N], vec![0u64; 8 * N]] };
+            for (d, v) in [(&mut o0, &pre[0]), (&mut o1, &pre[1]), (&mut q0, &pre[0]), (&mut q1, &pre[1])] {
+                d.write(&st.ctx, v);
+            }
+            let mut g = KsPairsArgs {
+                modup: mu.c(),
+                out0: q0.p(),
+                out1: q1.p(),
+                rows: rowsd.c() as *const u32,
+                pmod: pmd.c(),
+                pmods: pmsd.c(),
+                pr: st.pr(),
+                mu_stride: (8 * N) as u64,
+                key,
+                n: n as i32,
+                nq: 4,
+                nrows,
+                acc: acc as i32,
+                every,
+                ..Default::default()
+            };
+            for r in 0..n {
+                g.pair[r] = KsPair { c1: at(&c1, r * 8 * N), c0: at(&c0, r * 8 * N), kb: b[r].c(), ka: a.map_or(std::ptr::null(), |a| a[r].c()), seed: seeds[r].c() as *const u32, autok: autos[r], q_top: key.q_top };
+                let one = KsArgs {
+                    c1: at(&c1, r * 8 * N),
+                    modup: at(&mu, r * 8 * N),
+                    c0: at(&c0, r * 8 * N),
+                    out0: o0.p(),
+                    out1: o1.p(),
+                    kb: kbp[r].c() as *const *const c_void,
+                    ka: kap[r].c() as *const *const c_void,
+                    autok: autod[r].c() as *const u32,
+                    rows: rowsd.c() as *const u32,
+                    digit_of: dod.c() as *const i32,
+                    pmod: pmd.c(),
+                    pmods: pmsd.c(),
+                    pr: st.pr(),
+                    ct_stride: (8 * N) as u64,
+                    mu_ct_stride: (8 * N) as u64,
+                    mu_digit_stride: (8 * N) as u64,
+                    out_ct_stride: (8 * N) as u64,
+                    out_rot_stride: (8 * N) as u64,
+                    key_digit_stride: (nmod * N) as u64,
+                    k: 1,
+                    r: 1,
+                    ndig: 1,
+                    c0_mode: 1 | KS_ACC,
+                    nq: 4,
+                    nrows,
+                };
+                ck(unsafe { (st.t.ks_dot)(&one, st.s()) });
+            }
+            ck(unsafe { (st.t.ks_dot_pairs)(&g, st.s()) });
+            let (mut want, mut got) = (o0.read(&st.ctx), q0.read(&st.ctx));
+            want.extend(o1.read(&st.ctx));
+            got.extend(q1.read(&st.ctx));
+            out.push(cmp(&format!("ks_dot_pairs ({name}, {n} keys, onto the output {acc}, reduced every {every}) == ks_dot one by one"), &got, &want));
+        }
+    }
+    out
+}
+
 /// t_keytab's cases on the digit geometry `g`; `all` adds the ks_dot_regen and fused CtS cases.
 fn keytab(st: &mut Setup, g: &KsGeo, all: bool) -> Vec<TestResult> {
     let mut out = Vec::new();
@@ -1563,6 +1783,12 @@ fn keytab(st: &mut Setup, g: &KsGeo, all: bool) -> Vec<TestResult> {
         srows: 5,
         nregen: 6,
     };
+    // the same band stored dense, `a` and `b` both in slot order (KEY_STORED)
+    let slots = |v: &[u64]| -> Vec<u64> { (0..g.ndig).flat_map(|d| band_ids.iter().flat_map(move |&t| v[d * kds + t * N..d * kds + (t + 1) * N].iter().copied())).collect() };
+    let sbd: Vec<Dev> = kbh.iter().map(|v| st.ctx.up(&slots(v))).collect();
+    let sad: Vec<Dev> = kad.iter().map(|v| st.ctx.up(&slots(&v.read(&st.ctx)))).collect();
+    let (sbp, sap) = (st.ctx.up_ptrs(&ptrs(&sbd)), st.ctx.up_ptrs(&ptrs(&sad)));
+    let key_stored = KeyTab { kb: sbp.c() as *const *const c_void, seed: seedp.c() as *const *const u32, row_words: N as u64, bits: 0, q_top: 2, srows: 5, nregen: KEY_STORED };
     let band_name = if packed { format!("packed {bits}-bit + banded") } else { "banded".to_string() };
     let rows_full = st.ctx.up32(&g.rows);
     let rows_band = st.ctx.up32(&[0, 1, 2, 4, 5]);
@@ -1627,6 +1853,20 @@ fn keytab(st: &mut Setup, g: &KsGeo, all: bool) -> Vec<TestResult> {
             let mut got = q0.read(&st.ctx);
             got.extend(q1.read(&st.ctx));
             out.push(cmp(&format!("ks_dot_key ({name}, {} digits, K={kc}, R=2, c0 mode {mode}) == ks_dot(expanded a)", g.ndig), &got, &want));
+            if key.q_top == 2 {
+                h0.write(&st.ctx, &pre);
+                h1.write(&st.ctx, &pre);
+                let mut ks = KsKeyArgs { ks: a, key: key_stored };
+                ks.ks.out0 = h0.p();
+                ks.ks.out1 = h1.p();
+                ks.ks.kb = sbp.c() as *const *const c_void;
+                ks.ks.ka = sap.c() as *const *const c_void;
+                ks.ks.key_digit_stride = (5 * N) as u64;
+                ck(unsafe { (st.t.ks_dot_key)(&ks, st.s()) });
+                let mut gh = h0.read(&st.ctx);
+                gh.extend(h1.read(&st.ctx));
+                out.push(cmp(&format!("ks_dot_key (stored slots, {} digits, K={kc}, R=2, c0 mode {mode}) == ks_dot", g.ndig), &gh, &want));
+            }
             if key.bits == 0 && key.q_top == 3 {
                 // hybrid: the first `nregen` digits regenerated, the others read from the resident `a`
                 for nregen in 1..g.ndig {
@@ -1831,6 +2071,20 @@ fn keytab(st: &mut Setup, g: &KsGeo, all: bool) -> Vec<TestResult> {
             let ra = CtsRegenArgs { cts: a, key };
             ck(unsafe { (st.t.cts_fused_regen)(&ra, st.s()) });
             out.push(cmp(&format!("cts_fused_regen ({name}, K=3 groups of {kmax}, B=3, G=2) == cts_fused(expanded a)"), &res2.read(&st.ctx), &want));
+            if key.q_top == 2 {
+                // stored slots: K = 3, and K = 1 (the 16-byte-load kernel at u32)
+                let mut rs = CtsRegenArgs { cts: a, key: key_stored };
+                rs.cts.kb = sbp.c() as *const *const c_void;
+                rs.cts.ka = sap.c() as *const *const c_void;
+                rs.cts.key_digit_stride = (5 * N) as u64;
+                for kc in [k, 1] {
+                    let res3 = st.ctx.zeros(kc * gg * slot);
+                    rs.cts.res = res3.p();
+                    rs.cts.k = kc as i32;
+                    ck(unsafe { (st.t.cts_fused_regen)(&rs, st.s()) });
+                    out.push(cmp(&format!("cts_fused_regen (stored slots, K={kc} groups of {kmax}) == cts_fused"), &res3.read(&st.ctx), &want[..kc * gg * slot]));
+                }
+            }
             if key.bits == 0 && key.q_top == 3 {
                 // hybrid: digit 0 regenerated, digit 1 read from the resident `a`
                 let res3 = st.ctx.zeros(k * gg * slot);
@@ -1911,6 +2165,29 @@ fn keytab(st: &mut Setup, g: &KsGeo, all: bool) -> Vec<TestResult> {
         r4.cts.pair_cts = pair as i32;
         ck(unsafe { (st.t.cts_fused_regen)(&r4, st.s()) });
         out.push(cmp("cts_fused_regen (K=1, B=3, G=4 in one launch, pair layout) == 2 cts_fused launches", &res2.read(&st.ctx), &want));
+        // a batch of 3 in the same layout (PC_TUNE_RQ_K: one launch; off: one per ciphertext), 3 and 4 giant steps, dense and packed keys
+        let pair3 = 2 * k;
+        for (key, rowsd, nrows, name) in [(key_full, &rows_full, 6, "dense full".to_string()), (key_band, &rows_band, 5, band_name.clone())] {
+            for gb in [3usize, 4] {
+                let (r1, r2) = (st.ctx.zeros(2 * pair3 * slot), st.ctx.zeros(2 * pair3 * slot));
+                for l in 0..2 {
+                    let mut a = CtsArgs { k: k as i32, kmax: 2, rows: rowsd.c() as *const u32, nrows, ..base };
+                    a.res = (r1.p() as *mut u32).wrapping_add(l * pair3 * slot) as *mut c_void;
+                    a.pts = (ptp4.c() as *const u8).wrapping_add(2 * l * b4 * 8) as *const *const c_void;
+                    a.npts = (np4 - 2 * l * b4) as i32;
+                    a.g = (gb - 2 * l).min(2) as i32;
+                    ck(unsafe { (st.t.cts_fused)(&a, st.s()) });
+                }
+                let mut r = CtsRegenArgs { cts: CtsArgs { k: k as i32, kmax: 2, rows: rowsd.c() as *const u32, nrows, ..base }, key };
+                r.cts.res = r2.p();
+                r.cts.kb = std::ptr::null();
+                r.cts.ka = std::ptr::null();
+                r.cts.g = gb as i32;
+                r.cts.pair_cts = pair3 as i32;
+                ck(unsafe { (st.t.cts_fused_regen)(&r, st.s()) });
+                out.push(cmp(&format!("cts_fused_regen ({name}, K=3, B=3, G={gb} in one call, pair layout) == 2 cts_fused launches"), &r2.read(&st.ctx), &r1.read(&st.ctx)));
+            }
+        }
     }
     out
 }
@@ -2029,7 +2306,28 @@ fn t_rescale(st: &mut Setup) -> Vec<TestResult> {
             let (tr, tp) = st.rows(&tops);
             let (lr, lp) = st.rows(&lows);
             ck(unsafe { (st.t.ntt_fwd)(&st.ntt_args(x.p(), &ar, &ap, all.len()), st.s()) });
+            let xntt = x.read(&st.ctx);
             ck(unsafe { (st.t.ntt_inv)(&st.ntt_args(x.p(), &tr, &tp, tops.len()), st.s()) });
+            // ABI 33: the whole rescale, tops' INTT included, in one launch on a copy (PC_TUNE_RS1 >= its rows; else not taken)
+            let most = (0..8).map(|t| st.p(t)).max().unwrap_or(u64::MAX);
+            let x4 = st.ctx.up(&xntt);
+            let one = {
+                let lazy = if most < 1 << 28 { 2 } else if most < 1 << 30 { 1 } else { 0 };
+                let tmp4 = st.ctx.zeros(2 * k * 8 * N);
+                let inv = NttArgs { lazy, snum: 1, ..st.ntt_args(x4.p(), &tr, &tp, tops.len()) };
+                let fwd = NttArgs { lazy, eout: x4.p(), ex: x4.c(), es: ds[6].c(), ess: ds[7].c(), epi: ntt_epi::MUL_ADD, ..st.ntt_args(tmp4.p(), &lr, &lp, lows.len()) };
+                let rs = RescaleArgs { x: ctref(&x4), tmp: ctref(&tmp4), ..ra };
+                let a = ConvNttArgs { inv, fwd, rs, jobs: std::ptr::null(), pool: std::ptr::null(), kind: 1, ns: ndrop as i32, nt: nrows as i32, njobs: 2 * k as i32 };
+                match unsafe { (st.t.conv_ntt)(&a, st.s()) } {
+                    -2 => false,
+                    rc => {
+                        ck(rc);
+                        // read before tmp4 is freed
+                        let _ = x4.read(&st.ctx);
+                        true
+                    }
+                }
+            };
             // ABI 14 (drop 2): the same rescale as one rescale_fwd pipeline on a copy (correction generated in the
             // column pass, combine in the row pass's epilogue)
             let x2 = st.ctx.up(&x.read(&st.ctx));
@@ -2042,6 +2340,9 @@ fn t_rescale(st: &mut Setup) -> Vec<TestResult> {
             ck(unsafe { (st.t.rescale_combine)(&ca, st.s()) });
             let mask = |v: &[u64]| -> Vec<u64> { lows.iter().flat_map(|&(o, _)| v[o as usize * N..(o as usize + 1) * N].to_vec()).collect() };
             out.push(cmp(&format!("rescale_combine_to == rescale_combine (drop {ndrop})"), &mask(&o3.read(&st.ctx)), &mask(&x.read(&st.ctx))));
+            if one {
+                out.push(cmp(&format!("conv_ntt rescale == rescale_coef + NTT + combine (drop {ndrop}{})", if fold { ", folded" } else { "" }), &mask(&x4.read(&st.ctx)), &mask(&x.read(&st.ctx))));
+            }
             if ndrop == 2 {
                 let ntt = NttArgs { eout: x2.p(), ex: x2.c(), es: ds[6].c(), ess: ds[7].c(), epi: ntt_epi::MUL_ADD, ..st.ntt_args(tmp2.p(), &lr, &lp, lows.len()) };
                 let rs = RescaleArgs { x: ctref(&x2), tmp: ctref(&tmp2), ..ra };
@@ -2255,6 +2556,318 @@ fn bench(st: &mut Setup) -> Vec<(usize, f32)> {
     res
 }
 
+// ================================================================================================ sums of products
+/// `tensor_sum` over 3 pairs (PC_TUNE_FP_RED) vs host; d2 lands in part 1 of its polynomial (args.cuh).
+fn t_tensor_sum(st: &mut Setup) -> Vec<TestResult> {
+    const J: usize = 3;
+    let h: Vec<Vec<u64>> = (0..2 * J).map(|_| st.rand_slots(2)).collect();
+    let d: Vec<Dev> = h.iter().map(|v| st.ctx.up(v)).collect();
+    let (o, d2) = (st.ctx.zeros(2 * 8 * N), st.ctx.zeros(2 * 8 * N));
+    let (mut a, mut b) = ([ctref(&d[0]); TSUM_MAX], [ctref(&d[J]); TSUM_MAX]);
+    for j in 0..J {
+        (a[j], b[j]) = (ctref(&d[j]), ctref(&d[J + j]));
+    }
+    ck(unsafe { (st.t.tensor_sum)(&TensorSumArgs { out: ctref(&o), d2: ctref(&d2), a, b, pr: st.pr(), npairs: J as i32, acc: 0, n: 8, k: 1 }, st.s()) });
+    let (mut w01, mut w2) = (vec![0u64; 2 * 8 * N], vec![0u64; 8 * N]);
+    for r in 0..8 {
+        let p = st.p(r);
+        for i in 0..N {
+            for j in 0..J {
+                let at = |v: &[u64], part| v[idx(0, part, r, i)];
+                let (a0, a1, b0, b1) = (at(&h[j], 0), at(&h[j], 1), at(&h[J + j], 0), at(&h[J + j], 1));
+                let (x, y, z) = (&mut 0u64, &mut 0u64, &mut 0u64);
+                *x = (w01[idx(0, 0, r, i)] + mulmod(a0, b0, p)) % p;
+                *y = (w01[idx(0, 1, r, i)] + mulmod(a0, b1, p) + mulmod(a1, b0, p)) % p;
+                *z = (w2[r * N + i] + mulmod(a1, b1, p)) % p;
+                (w01[idx(0, 0, r, i)], w01[idx(0, 1, r, i)], w2[r * N + i]) = (*x, *y, *z);
+            }
+        }
+    }
+    vec![cmp("tensor_sum (3 pairs) vs host: c0, c1", &o.read(&st.ctx), &w01), cmp("tensor_sum (3 pairs) vs host: d2", &d2.read(&st.ctx)[8 * N..], &w2)]
+}
+
+/// Weight sums (coeff_rows, coeff_many: PC_TUNE_COEFF_LZ, PC_TUNE_COEFF_INT, PC_TUNE_NTT_FP) vs host.
+fn t_coeff(st: &mut Setup) -> Vec<TestResult> {
+    const L: usize = 5;
+    const T: usize = 9;
+    let scale = 1.3e13f64;
+    let f: Vec<f32> = (0..2 * T * N)
+        .map(|i| match i % 97 {
+            0 => 0.0,
+            1 => -0.0,
+            2 => 1e-20,
+            3 => -4000.5,
+            _ => (st.rng.below(1 << 32) as f64 / 4294967296.0 - 0.5) as f32,
+        })
+        .collect();
+    let bits: Vec<u32> = f.iter().map(|x| x.to_bits()).collect();
+    let fd = st.ctx.up32(&bits);
+    let row = |r: usize| fd.at(r * N) as *const f32;
+    let w = &st.ntt.as_ref().expect("NTT tables").w;
+    // rows in NTT form: [row][l][N]
+    let enc: Vec<u64> = (0..2 * T)
+        .flat_map(|r| (0..L).map(move |l| (r, l)))
+        .flat_map(|(r, l)| {
+            let p = st.primes[l];
+            let mut v: Vec<u64> = f[r * N..(r + 1) * N].iter().map(|&x| ((x as f64 * scale).round_ties_even() as i64).rem_euclid(p as i64) as u64).collect();
+            ntt_ref(&mut v, &w[l], p);
+            v
+        })
+        .collect();
+    let cts: Vec<Vec<u64>> = (0..T).map(|_| (0..2 * L * N).map(|i| st.rng.below(st.primes[i / N % L])).collect()).collect();
+    let ctd: Vec<Dev> = cts.iter().map(|c| st.ctx.up(c)).collect();
+    let o0: Vec<Vec<u64>> = (0..2).map(|_| (0..2 * L * N).map(|i| st.rng.below(st.primes[i / N % L])).collect()).collect();
+    let want = |n: usize, k: usize, acc: bool| -> Vec<u64> {
+        (0..2 * L * N)
+            .map(|i| {
+                let (l, e) = (i / N % L, i % N);
+                let s: u128 = (0..n).map(|r| enc[((k * n + r) * L + l) * N + e] as u128 * cts[r][i] as u128).sum();
+                ((s + if acc { o0[k][i] as u128 } else { 0 }) % st.primes[l] as u128) as u64
+            })
+            .collect()
+    };
+    let ctx = &st.ctx;
+    let scratch = ctx.zeros(2 * T * L * N);
+    let ovf = ctx.zeros_wb(1, 8);
+    let t = st.ntt.as_ref().expect("NTT tables");
+    let lazy = if st.primes.iter().all(|&p| p < 1 << 28) { 2 } else { 1 };
+    let mut out = Vec::new();
+    for acc in [false, true] {
+        let o = ctx.up(&o0[0]);
+        let mut a = CoeffArgs {
+            scratch: scratch.p(),
+            out: o.p(),
+            fw: t.fw.c(),
+            fws: t.fws.c(),
+            pr: st.pr(),
+            overflow: ovf.p() as *mut u64,
+            part_stride: (L * N) as u64,
+            scale,
+            n: T as i32,
+            l: L as i32,
+            accumulate: acc as i32,
+            lazy,
+            rows: [std::ptr::null(); COEFF_MAXT],
+            ct: [std::ptr::null(); COEFF_MAXT],
+            ..Default::default()
+        };
+        for r in 0..T {
+            (a.rows[r], a.ct[r]) = (row(r), ctd[r].c());
+        }
+        ck(unsafe { (st.t.coeff_sum)(&a, st.s()) });
+        out.push(cmp(&format!("coeff_rows (9 terms, 5 rows{}) vs host", if acc { ", accumulate" } else { "" }), &o.read(ctx), &want(T, 0, acc)));
+    }
+    let many = |n: usize, m: usize, op: i32, acc: bool, outs: &[*mut c_void]| {
+        let mut a = CoeffManyArgs {
+            scratch: scratch.p(),
+            fw: t.fw.c(),
+            fws: t.fws.c(),
+            pr: st.pr(),
+            overflow: ovf.p() as *mut u64,
+            part_stride: (L * N) as u64,
+            scale,
+            n: n as i32,
+            m: m as i32,
+            l: L as i32,
+            accumulate: acc as i32,
+            lazy,
+            op,
+            rows: [std::ptr::null(); COEFF_MAXR],
+            ct: [std::ptr::null(); COEFF_MAXT],
+            outs: [std::ptr::null_mut(); COEFF_MAXR],
+        };
+        for r in 0..n * m {
+            a.rows[r] = row(r) as *const c_void;
+        }
+        if op == COEFF_SUM {
+            for r in 0..n {
+                a.ct[r] = ctd[r].c();
+            }
+        }
+        a.outs[..outs.len()].copy_from_slice(outs);
+        ck(unsafe { (st.t.coeff_many)(&a, st.s()) });
+    };
+    let o: Vec<Dev> = o0.iter().map(|v| ctx.up(v)).collect();
+    many(T, 2, COEFF_SUM, true, &[o[0].p(), o[1].p()]);
+    for (k, d) in o.iter().enumerate() {
+        out.push(cmp(&format!("coeff_many (9 terms, sum {k} of 2, accumulate) vs host"), &d.read(ctx), &want(T, k, true)));
+    }
+    let s = ctx.zeros(3 * L * N);
+    many(3, 1, COEFF_STORE, false, &[s.at(0), s.at(L * N), s.at(2 * L * N)]);
+    out.push(cmp("coeff_many (3 rows stored) vs host", &s.read(ctx), &enc[..3 * L * N]));
+    out.push(cmp("weight sums: coefficients past the word", &ovf.read(ctx), &[0]));
+    out
+}
+
+/// conv_ntt, conversions (PC_TUNE_CNTT): two jobs of 4 sources and 4 targets, plain and exact, against the launches it replaces.
+fn t_conv_ntt(st: &mut Setup) -> Vec<TestResult> {
+    let (ns, nt) = (4usize, 4usize);
+    let xh = st.rand_slots(1);
+    let xh: Vec<u64> = (0..8 * N).map(|i| xh[i] % st.p(i / N % ns)).collect();
+    let (list, sp, tp): (Vec<u32>, Vec<i32>, Vec<i32>) = ((0..8).collect(), (0..8).map(|i| i % 4).collect(), (0..8).map(|i| 4 + i % 4).collect());
+    let (ro, rs, rt) = (st.ctx.up32(&list), st.ctx.up_i32(&sp), st.ctx.up_i32(&tp));
+    // the row scalars: a factor times N^-1
+    let es: Vec<u64> = (0..8).map(|i| mulmod(1 + st.rng.below(st.p(i % 4) - 1), invmod(N as u64 % st.p(i % 4), st.p(i % 4)), st.p(i % 4))).collect();
+    let ess: Vec<u64> = es.iter().enumerate().map(|(i, &v)| shoup(v, st.p(i % 4), st.wbits)).collect();
+    let (esd, essd) = (st.ctx.up(&es), st.ctx.up(&ess));
+    let mut out = Vec::new();
+    for exact in [false, true] {
+        let mut pool: Vec<u64> = (0..ns as u64).chain(0..ns as u64).chain([1; 4]).chain(0..nt as u64).chain(4..8).collect();
+        for _ in 0..ns {
+            pool.extend((0..nt).map(|k| st.rng.below(st.p(4 + k))));
+        }
+        if exact {
+            pool.resize(pool.len().next_multiple_of(2), 0);
+            for i in 0..ns {
+                let b = (1.0 / st.p(i) as f64).to_bits();
+                pool.extend([b & 0xFFFF_FFFF, b >> 32]);
+            }
+            pool.extend((0..nt).map(|k| st.rng.below(st.p(4 + k))));
+            pool.resize(pool.len().next_multiple_of(2), 0);
+            for i in 0..ns {
+                let c = (1u64 << 59) / st.p(i);
+                pool.extend([c & 0xFFFF_FFFF, c >> 32]);
+            }
+        }
+        let pd = st.ctx.up(&pool);
+        let jw: Vec<u32> = (0..2).flat_map(|j| [4 * j, 4 * j, ns as u32, nt as u32, 0, exact as u32, 1, 0]).collect();
+        let jd = st.ctx.up32(&jw);
+        let jobs = jd.c() as *const BconvJob;
+        let (x, y, x1, y1) = (st.ctx.up(&xh), st.ctx.zeros(8 * N), st.ctx.up(&xh), st.ctx.zeros(8 * N));
+        let inv = |b: &Dev| NttArgs { es: esd.c(), ess: essd.c(), snum: 1, ..st.ntt_args(b.p(), &ro, &rs, 8) };
+        let fwd = |b: &Dev| st.ntt_args(b.p(), &ro, &rt, 8);
+        ck(unsafe { (st.t.ntt_inv)(&inv(&x), st.s()) });
+        ck(unsafe { (st.t.bconv)(&BconvArgs { src: x.c(), dst: y.p(), jobs, pool: pd.c(), pr: st.pr(), njobs: 2, max_tgt: nt as i32, kind: 0, pad: 0, hjobs: std::ptr::null() }, st.s()) });
+        ck(unsafe { (st.t.ntt_fwd)(&fwd(&y), st.s()) });
+        // SAFETY: plain integers and pointers; a conversion does not read `rs`
+        let rs0: RescaleArgs = unsafe { std::mem::zeroed() };
+        let a = ConvNttArgs { inv: inv(&x1), fwd: fwd(&y1), rs: rs0, jobs, pool: pd.c(), kind: 0, ns: ns as i32, nt: nt as i32, njobs: 2 };
+        let name = format!("conv_ntt (2 {} jobs, 4 -> 4) == INTT + bconv + NTT", if exact { "exact" } else { "plain" });
+        match unsafe { (st.t.conv_ntt)(&a, st.s()) } {
+            -2 => out.push(TestResult { name, bad: 0, total: 0, note: "not taken: PC_TUNE_CNTT, PC_TUNE_SLAB and PC_TUNE_CCOLS off, or this card holds no such cluster".into() }),
+            rc => {
+                ck(rc);
+                out.push(cmp(&name, &y1.read(&st.ctx), &y.read(&st.ctx)));
+            }
+        }
+    }
+    out
+}
+
+/// ks_steps (PC_TUNE_KS_STEPS): one key switch, 4 Q rows and 4 special ones, as five launches against the eleven they replace,
+/// under the identity, a rotation and the conjugation.
+fn t_steps(st: &mut Setup) -> Vec<TestResult> {
+    let mut out = Vec::new();
+    let (q, sp): (Vec<usize>, Vec<usize>) = ((0..4).collect(), (4..8).collect());
+    // a conversion from rows `s` to rows `t` of an 8-row slot; its matrix any residues: only equal words are asked for
+    let pool = |st: &mut Setup, s: &[usize], t: &[usize]| {
+        let ids = |v: &[usize]| v.iter().chain(v).map(|&x| x as u64).collect::<Vec<_>>();
+        let mut p = ids(s);
+        p.extend(s.iter().map(|_| 1));
+        p.extend(ids(t));
+        for _ in s {
+            p.extend(t.iter().map(|&k| st.rng.below(st.p(k))));
+        }
+        p.resize(p.len().next_multiple_of(2), 0);
+        for &i in s {
+            let b = (1.0 / st.p(i) as f64).to_bits();
+            p.extend([b & 0xFFFF_FFFF, b >> 32]);
+        }
+        p.extend(t.iter().map(|&k| st.rng.below(st.p(k))));
+        p.resize(p.len().next_multiple_of(2), 0);
+        for &i in s {
+            let c = (1u64 << 59) / st.p(i);
+            p.extend([c & 0xFFFF_FFFF, c >> 32]);
+        }
+        p
+    };
+    let (pu, pd) = (pool(st, &q, &sp), pool(st, &sp, &q));
+    let (pu, pd) = (st.ctx.up(&pu), st.ctx.up(&pd));
+    let job = |o: u32| [8 * o, 8 * o, 4, 4, 0, 1, 1, 0];
+    let (ju, jd) = (st.ctx.up32(&job(0)), st.ctx.up32(&[job(0), job(1)].concat()));
+    let list = |v: &[usize], parts: usize| (0..parts).flat_map(|c| v.iter().map(move |&r| ((8 * c + r) as u32, r as i32))).collect::<Vec<_>>();
+    let ((qr, qp), (sr, sp1)) = (st.rows(&list(&q, 1)), st.rows(&list(&sp, 1)));
+    let ((qr2, qp2), (sr2, sp2)) = (st.rows(&list(&q, 2)), st.rows(&list(&sp, 2)));
+    let (c1, c0, kb, ka) = (st.rand_slots(1), st.rand_slots(1), st.rand_slots(1), st.rand_slots(1));
+    let (c1, c0, kb, ka) = (st.ctx.up(&c1), st.ctx.up(&c0), st.ctx.up(&kb), st.ctx.up(&ka));
+    let (kbp, kap) = (st.ctx.up_ptrs(&[kb.c()]), st.ctx.up_ptrs(&[ka.c()]));
+    let rows = st.ctx.up32(&(0..8).collect::<Vec<u32>>());
+    let digit = st.ctx.up_i32(&[0, 0, 0, 0, -1, -1, -1, -1]);
+    let pm = st.per_row(false);
+    let (pmd, pms) = (st.ctx.up(&pm), st.ctx.up(&st.shoup_row(&pm)));
+    for g in [1u32, 125, 2 * N as u32 - 1] {
+        let auto = st.ctx.up32(&[g]);
+        let run = |st: &Setup, steps: bool| -> Option<Vec<u64>> {
+            let (co, mu, ext, cv, res) = (st.ctx.zeros(8 * N), st.ctx.zeros(8 * N), st.ctx.zeros(16 * N), st.ctx.zeros(16 * N), st.ctx.zeros(16 * N));
+            let i1 = NttArgs { src: c1.c(), soff: qr.c() as *const u32, snum: 1, ..st.ntt_args(co.p(), &qr, &qp, 4) };
+            let f1 = st.ntt_args(mu.p(), &sr, &sp1, 4);
+            let i2 = NttArgs { snum: 1, ..st.ntt_args(ext.p(), &sr2, &sp2, 8) };
+            let f2 = NttArgs { epi: ntt_epi::SUB_MUL, eout: res.p(), ex: ext.c(), xnum: 1, es: pmd.c(), ess: pms.c(), ..st.ntt_args(cv.p(), &qr2, &qp2, 8) };
+            let ks = KsArgs {
+                c1: c1.c(),
+                modup: mu.c(),
+                c0: c0.c(),
+                out0: ext.p(),
+                out1: (ext.p() as *mut u32).wrapping_add(8 * N) as *mut c_void,
+                kb: kbp.c() as *const *const c_void,
+                ka: kap.c() as *const *const c_void,
+                autok: auto.c() as *const u32,
+                rows: rows.c() as *const u32,
+                digit_of: digit.c() as *const i32,
+                pmod: pmd.c(),
+                pmods: pms.c(),
+                pr: st.pr(),
+                ct_stride: 0,
+                mu_ct_stride: 0,
+                mu_digit_stride: 0,
+                out_ct_stride: 0,
+                out_rot_stride: 0,
+                key_digit_stride: 0,
+                k: 1,
+                r: 1,
+                ndig: 1,
+                c0_mode: 1,
+                nq: 4,
+                nrows: 8,
+            };
+            // SAFETY: plain integers and pointers; a conversion does not read `rs`
+            let rs: RescaleArgs = unsafe { std::mem::zeroed() };
+            let conv = |inv, fwd, j: &Dev, p: &Dev, n| ConvNttArgs { inv, fwd, rs, jobs: j.c() as *const BconvJob, pool: p.c(), kind: 0, ns: 4, nt: 4, njobs: n };
+            let (up, down) = (conv(i1, f1, &ju, &pu, 1), conv(i2, f2, &jd, &pd, 2));
+            if steps {
+                let key = KeyTab { q_top: -1, nregen: KEY_STORED, ..Default::default() };
+                let a = KsStepsArgs { c: up, ks: KsKeyArgs { ks, key }, md: i2, steps: 0, tops: 0 };
+                let go = |c: ConvNttArgs, steps: i32| unsafe { (st.t.ks_steps)(&KsStepsArgs { c, steps, ..a }, st.s()) };
+                if go(up, ks_step::FIRST | ks_step::SLAB | ks_step::ASK) == -2 {
+                    return None;
+                }
+                ck(go(up, ks_step::FIRST | ks_step::SLAB));
+                ck(go(up, ks_step::MIDDLE | ks_step::MD));
+                ck(go(down, ks_step::SLAB));
+                ck(go(down, ks_step::LAST));
+            } else {
+                let all = |c: &ConvNttArgs| {
+                    ck(unsafe { (st.t.ntt_inv)(&c.inv, st.s()) });
+                    let b = BconvArgs { src: c.inv.base, dst: c.fwd.base, jobs: c.jobs, pool: c.pool, pr: st.pr(), njobs: c.njobs, max_tgt: 4, kind: 0, pad: 0, hjobs: std::ptr::null() };
+                    ck(unsafe { (st.t.bconv)(&b, st.s()) });
+                    ck(unsafe { (st.t.ntt_fwd)(&c.fwd, st.s()) });
+                };
+                all(&up);
+                ck(unsafe { (st.t.ks_dot)(&ks, st.s()) });
+                all(&down);
+            }
+            Some(res.read(&st.ctx))
+        };
+        let want = run(st, false).unwrap_or_default();
+        let name = format!("ks_steps (galois {g}) == the separate launches");
+        out.push(match run(st, true) {
+            None => TestResult { name, bad: 0, total: 0, note: "not taken: PC_TUNE_KS_STEPS off".into() },
+            Some(got) => cmp(&name, &got, &want),
+        });
+    }
+    out
+}
+
 // ================================================================================================ driver
 fn run_instance(dev: &Device, inst: Instance, do_bench: bool) -> (u64, Vec<String>) {
     let t = match table(inst) {
@@ -2265,7 +2878,7 @@ fn run_instance(dev: &Device, inst: Instance, do_bench: bool) -> (u64, Vec<Strin
     let wbits = 8 * wb as u32;
     // the checks' peak use (MiB): u16 697, u32 1839, u64 3014
     let arena = dev::arena(dev, [1024, 2304, 3840][wb.trailing_zeros() as usize - 1]);
-    let ctx = Ctx { dev, arena: &arena, s: Stream::<Compute>::new(dev).expect("stream"), wb };
+    let ctx = Ctx { dev, arena: std::cell::Cell::new(&arena), s: Stream::<Compute>::new(dev).expect("stream"), wb };
     let mut rng = Rng(0x1234_5678_9abc_def1 ^ (wb as u64 * 0x9E37_79B9) ^ inst.mm() as u64);
     let (primes, ntt_ok) = match wb {
         4 => (ntt_primes(28, 8), true),
@@ -2305,15 +2918,18 @@ fn run_instance(dev: &Device, inst: Instance, do_bench: bool) -> (u64, Vec<Strin
             tests.push(t_ntt_wide28);
         }
     }
-    tests.extend([t_bconv as Test, t_bconv_wide, t_bconv_lean, t_ew, t_pt_dot, t_em, t_mul_range, t_ks, t_regen, t_cts, t_keytab, t_rescale, t_automorph]);
+    tests.extend([t_bconv as Test, t_bconv_wide, t_bconv_lean, t_ew, t_pt_dot, t_em, t_mul_range, t_ks, t_regen, t_cts, t_keytab, t_pairs, t_rescale, t_automorph]);
     if has_ntt {
         tests.push(t_encode);
     }
     tests.push(t_encrypt);
+    if wb == 4 {
+        tests.extend([t_tensor_sum as Test, t_coeff, t_conv_ntt, t_steps]);
+    }
     let (mut total, mut nchecks) = (0, 0);
     for t in tests {
         for r in t(&mut st) {
-            total += r.bad;
+            total += if dry() { 0 } else { r.bad };
             nchecks += 1;
             println!(
                 "[selftest] {name} | {:<62} | {:>9} mismatches of {:>9}{}",
@@ -2325,7 +2941,7 @@ fn run_instance(dev: &Device, inst: Instance, do_bench: bool) -> (u64, Vec<Strin
         }
     }
     println!("[selftest] {name}: {nchecks} checks, {total} mismatches");
-    println!("[selftest] {name}: arena used {} of {} MiB", st.ctx.arena.used_bytes() >> 20, st.ctx.arena.capacity() >> 20);
+    println!("[selftest] {name}: arena used {} of {} MiB", st.ctx.arena.get().used_bytes() >> 20, st.ctx.arena.get().capacity() >> 20);
     let mut lines = Vec::new();
     if do_bench && st.ntt.is_some() {
         for (nr, us) in bench(&mut st) {
@@ -2406,7 +3022,13 @@ fn main() {
             .map(|a| Instance::from_name(a).unwrap_or_else(|| panic!("unknown instance {a}")))
             .collect()
     };
-    let dev = Device::open().expect("Device::open");
+    let dev = if args.iter().any(|a| a == "--dry") {
+        DRY.store(true, std::sync::atomic::Ordering::Relaxed);
+        Device::open_host()
+    } else {
+        Device::open().expect("Device::open")
+    };
+    let do_bench = do_bench && !dry();
     neal_single_guard_census();
     let mut grand = 0;
     let mut table_lines = Vec::new();
@@ -2425,6 +3047,9 @@ fn main() {
         for l in &table_lines {
             println!("{l}");
         }
+    }
+    if dry() {
+        println!("[selftest] dry run: arguments and arenas only, no word was compared");
     }
     println!("[selftest] instances {:?}: total mismatches {grand}", insts.iter().map(|i| i.name()).collect::<Vec<_>>());
     if grand != 0 {

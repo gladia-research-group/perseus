@@ -13,6 +13,7 @@ use crate::context::{Context, DevStrategy, DevWord};
 use crate::ct::Ct;
 use crate::error::{shape, Result};
 use crate::executor::Executor;
+use crate::ntt;
 use crate::ks::{self, md_epilogue, DotIo, DotRows, KeyGroup, KskSource, View};
 use crate::rotate::KsCfg;
 use pc_cuda::launch_result;
@@ -96,7 +97,6 @@ pub(crate) fn relin_staged_view<W: DevWord, M: DevStrategy<W>>(
     }
     let lay = ctx.lay;
     let ext = View::of(&ex.ks.ext, 0);
-    ks::modup_from(ctx, &ex.compute, kc.plans, &mut ex.ks, &mut ex.bconv_work, d2, k, top)?;
     let io = DotIo {
         c1: d2.base,
         c0: std::ptr::null(),
@@ -107,6 +107,11 @@ pub(crate) fn relin_staged_view<W: DevWord, M: DevStrategy<W>>(
         out_rot_stride: 0,
         c0_mode: 0,
     };
+    // (the Q rows' dot is not split off: it may write over d2, which the ModUp reads)
+    if k == 1 && ks::switch_steps(ctx, ex, kc.plans, kc.source, &[ks::StepItem { group: key, key: 0, io }], dst, ks::MdOut::Add, top, false)? {
+        return Ok(());
+    }
+    ks::modup_from(ctx, &ex.compute, kc.plans, &mut ex.ks, &mut ex.bconv_work, d2, k, top)?;
     match kc.source {
         KskSource::Regen => {
             let ndig = kc.plans.ndig(top)?;
@@ -122,7 +127,23 @@ pub(crate) fn relin_staged_view<W: DevWord, M: DevStrategy<W>>(
                 let ndig = kc.plans.ndig(top)?;
                 ks::stage_key(ctx, &ex.compute, kc.plans, &mut ex.ks, key, 0, ndig, true)?;
             }
+            if k == 1 && crate::executor::ride_products() && !ks::md_one_on(ctx, kc.plans.level(top)?, k, top) {
+                // the special rows first; the Q rows (d2 in place: a row reads and writes only itself) beside their conversion
+                ex.ks.fenced(&ex.compute, || ks::dot(ctx, &ex.compute, kc.plans, &ex.ks, key, 0, 1, k, top, DotRows::P, io, staged))?;
+                let late = ex.ks.deferred(|| ks::dot(ctx, &ex.compute, kc.plans, &ex.ks, key, 0, 1, k, top, DotRows::Q, io, staged))?;
+                let join = ks::Join { late, ..ks::Join::NONE };
+                if dst.ct_stride == lay.ct_words() as u64 && dst.part_stride == lay.poly_words() as u64 && kc.plans.p_inv(ctx, top)? == ks::p_inv_at(ctx, top) {
+                    // `md_epilogue`'s step in the last transform's epilogue: the same words
+                    return ks::moddown_to_j(ctx, &ex.compute, kc.plans, &mut ex.ks.ext, &mut ex.ks.conv, dst, ks::MdOut::Add, k, top, join);
+                }
+                ks::moddown_conv_j(ctx, &ex.compute, kc.plans, &mut ex.ks.ext, &mut ex.ks.conv, k, top, join)?;
+                return md_epilogue(ctx, &ex.compute, dst, View::of(&ex.ks.ext, 0), View::of(&ex.ks.conv, 0), k, top);
+            }
             ks::dot(ctx, &ex.compute, kc.plans, &ex.ks, key, 0, 1, k, top, DotRows::All, io, staged)?;
+            if ks::epi_on() && dst.ct_stride == lay.ct_words() as u64 && dst.part_stride == lay.poly_words() as u64 && kc.plans.p_inv(ctx, top)? == ks::p_inv_at(ctx, top) {
+                // `md_epilogue`'s step in the last transform's epilogue: the same words
+                return ks::moddown_to_j(ctx, &ex.compute, kc.plans, &mut ex.ks.ext, &mut ex.ks.conv, dst, ks::MdOut::Add, k, top, ks::Join::NONE);
+            }
             ks::moddown_conv(ctx, &ex.compute, kc.plans, &mut ex.ks.ext, &mut ex.ks.conv, k, top)?;
             md_epilogue(ctx, &ex.compute, dst, View::of(&ex.ks.ext, 0), View::of(&ex.ks.conv, 0), k, top)
         }
@@ -296,6 +317,8 @@ struct RrTop<'a, W: DevWord> {
     beta: Scalars<'a, W>,
     /// `P c + dot` on the dropped tops: P mod q_t of each, then 1 each
     wtop: Scalars<'a, W>,
+    /// `alpha c + beta dot - beta conv` on rows 0..=top-g in one weighted sum (a Cached key's dot is stored)
+    wq: Scalars<'a, W>,
 }
 
 /// `RrTop` tables for every composite top the full special set serves, and on an alternating user region's chain
@@ -327,7 +350,7 @@ impl<'a, W: DevWord> RelinRescaler<'a, W> {
         for (top, g) in Self::tops(chain) {
             b += pc_cuda::Arena::bytes_for::<u32>(g + lay.kp) + pc_cuda::Arena::bytes_for::<u32>(top + 1 - g);
             b += crate::bts::cts::md_plan_bytes::<W>(&primes, k_max, 2, lay.kp + g, top + 1 - g, true)?;
-            b += 2 * Scalars::<W>::bytes(nq) + Scalars::<W>::bytes(2 * g);
+            b += 2 * Scalars::<W>::bytes(nq) + Scalars::<W>::bytes(2 * g) + Scalars::<W>::bytes(3 * (top + 1 - g));
         }
         Ok(b)
     }
@@ -351,6 +374,9 @@ impl<'a, W: DevWord> RelinRescaler<'a, W> {
             let be: Vec<u64> = (0..nq).map(|i| if i + g <= top { invmod(mulmod(qd(i), pmod[i], primes[i]), primes[i]) } else { 0 }).collect();
             let wp: Vec<u64> = dropped.iter().map(|&t| primes[t]).collect();
             let wv: Vec<u64> = dropped.iter().map(|&t| pmod[t]).chain(std::iter::repeat_n(1, g)).collect();
+            let lo = top + 1 - g;
+            let neg = (0..lo).map(|i| primes[i] - be[i]);
+            let wqv: Vec<u64> = al[..lo].iter().chain(&be[..lo]).copied().chain(neg).collect();
             tops.insert(
                 top,
                 RrTop {
@@ -361,6 +387,7 @@ impl<'a, W: DevWord> RelinRescaler<'a, W> {
                     alpha: Scalars::new(arena, s, &primes[..nq], &al)?,
                     beta: Scalars::new(arena, s, &primes[..nq], &be)?,
                     wtop: Scalars::new(arena, s, &wp, &wv)?,
+                    wq: Scalars::new(arena, s, &primes[..lo], &wqv)?,
                 },
             );
         }
@@ -373,21 +400,56 @@ impl<'a, W: DevWord> RelinRescaler<'a, W> {
     }
 
     /// `ct = rescale(c + KeySwitch(d2))` with the tensor staged by `tensor` (c in `ct` rows 0..=top, d2 in `ex.ks.ext`
-    /// part 1; doubled there on x2): rows 0..=top-g of `ct` (the caller sets the rescaled metadata). Regen key.
+    /// part 1; doubled there on x2): rows 0..=top-g of `ct` (the caller sets the rescaled metadata). A Regen key's
+    /// dots run fused; a Cached key's runs once over every row, its Q rows folded in by a weighted sum: the same words.
     pub fn relin_rescale<M: DevStrategy<W>>(&self, ctx: &Context<'_, W, M>, ex: &mut Executor<'_, W>, kc: KsCfg<'_, '_>, key: &KeyGroup<'_>, ct: &mut Ct<'_, W>, top: usize) -> Result<()> {
         let k = ct.k();
         let rr = self.tops.get(&top).ok_or_else(|| shape("relin_rescale", format!("no tables for top {top}")))?;
-        if k > self.k_max || kc.source != KskSource::Regen {
-            return Err(shape("relin_rescale", "a Regen key and at most k_max ciphertexts"));
+        if k > self.k_max {
+            return Err(shape("relin_rescale", "at most k_max ciphertexts"));
         }
         let lay = ctx.lay;
         let (pw, cw, nn) = (lay.poly_words() as u64, lay.ct_words() as u64, lay.n);
         let ext = View::of(&ex.ks.ext, 0);
-        ks::modup_from(ctx, &ex.compute, kc.plans, &mut ex.ks, &mut ex.bconv_work, ext.part::<W>(1), k, top)?;
         let io = DotIo { c1: ext.part::<W>(1).base, c0: std::ptr::null(), ct_stride: cw, out: ext.base, part_stride: pw, out_ct_stride: cw, out_rot_stride: 0, c0_mode: 0 };
         let g = rr.g;
+        // `cached` below: the last weighted sum in the last transform's epilogue
+        let lin = |ct: &Ct<'_, W>, ex: &Executor<'_, W>| ntt::Epi::Lin { out: View::of(&ct.buf, 0).base, x: ex.ks.ext.buf.vptr(), s: rr.beta.v.vptr(), ss: rr.beta.s.vptr(), w: rr.alpha.v.vptr(), ws: rr.alpha.s.vptr(), dbl: false, k: std::ptr::null(), nk: 0 };
+        if k == 1 && top < ks::mid_rows() && kc.source == KskSource::Cached && ntt::lazy_u32(ctx) {
+            let epi = lin(ct, ex);
+            let down = rr.md.args(ctx, &mut ex.ks.ext.buf, &mut ex.ks.conv.buf, Some(epi))?;
+            let it = ks::StepItem { group: key, key: 0, io };
+            if let Some(a) = ks::modup_dot_tops(ctx, ex, kc.plans, kc.source, &it, top, top + 1 - g, View::of(&ct.buf, 0), std::ptr::null(), &down)? {
+                return rr.md.run_mid(ctx, &ex.compute, &mut ex.ks.ext.buf, &mut ex.ks.conv.buf, (&a.0, a.1), Some(epi));
+            }
+        }
+        let stepped = k == 1 && ks::modup_dot_steps(ctx, ex, kc.plans, kc.source, &ks::StepItem { group: key, key: 0, io }, top)?;
+        if !stepped {
+            ks::modup_from(ctx, &ex.compute, kc.plans, &mut ex.ks, &mut ex.bconv_work, ext.part::<W>(1), k, top)?;
+        }
         // 1. the dot over the dropped tops and the special rows, raw into ks.ext
-        ks::dot_regen_ex(ctx, &ex.compute, kc.plans, &ex.ks, key, k, top, (rr.rows.dptr(), g + lay.kp), io, None)?;
+        //    (a Cached key: every row at once)
+        let cached = kc.source == KskSource::Cached;
+        let mut join = ks::Join::NONE;
+        if stepped {
+            // done with the ModUp, every row
+        } else if cached {
+            let staged = key.needs_stage() || !key.has_a();
+            if staged {
+                let ndig = kc.plans.ndig(top)?;
+                ks::stage_key(ctx, &ex.compute, kc.plans, &mut ex.ks, key, 0, ndig, true)?;
+            }
+            if k == 1 && crate::executor::ride_products() && !rr.md.one_launch(ctx, k) {
+                // the converted rows now, rows 0..=top-g beside the conversion (3.)
+                let dot = |rows| ks::dot(ctx, &ex.compute, kc.plans, &ex.ks, key, 0, 1, k, top, rows, io, staged);
+                ex.ks.fenced(&ex.compute, || dot(DotRows::Table(rr.rows.dptr(), g + lay.kp)))?;
+                join.late = ex.ks.deferred(|| dot(DotRows::Table(rr.qrows.dptr(), top + 1 - g)))?;
+            } else {
+                ks::dot(ctx, &ex.compute, kc.plans, &ex.ks, key, 0, 1, k, top, DotRows::All, io, staged)?;
+            }
+        } else {
+            ks::dot_regen_ex(ctx, &ex.compute, kc.plans, &ex.ks, key, k, top, (rr.rows.dptr(), g + lay.kp), io, None)?;
+        }
         // 2. the tops of the extended product: P c + dot
         let dst = View::of(&ct.buf, 0);
         let row = |v: View, r: usize| pc_kernels::PolyRef { base: (v.base as *mut W).wrapping_add(r * nn) as *mut std::ffi::c_void, ct_stride: v.ct_stride, part_stride: v.part_stride };
@@ -400,9 +462,20 @@ impl<'a, W: DevWord> RelinRescaler<'a, W> {
         // out aliasing src[1] index by index
         launch_result("wsum", unsafe { (ctx.table.wsum)(&w, ex.compute.raw()) })?;
         // 3. coefficient form of the source rows, the exact conversion to rows 0..=top-g, their NTT
-        rr.md.run(ctx, &ex.compute, &mut ex.ks.ext.buf, &mut ex.ks.conv.buf, k)?;
+        if cached && ks::epi_on() && ntt::lazy_u32(ctx) && !rr.md.one_launch(ctx, k) {
+            let epi = lin(ct, ex);
+            return rr.md.run_epi(ctx, &ex.compute, &mut ex.ks.ext.buf, &mut ex.ks.conv.buf, k, Some(epi), &join);
+        }
+        rr.md.run_j(ctx, &ex.compute, &mut ex.ks.ext.buf, &mut ex.ks.conv.buf, k, &join)?;
         // 4. the Q-row dot into ct = alpha c + beta (dot - conv)
         let conv = View::of(&ex.ks.conv, 0);
+        if cached {
+            let mut src = [pc_kernels::PolyRef::default(); 8];
+            (src[0], src[1], src[2]) = (dst.r(), ext.r(), conv.r());
+            let w = pc_kernels::WsumArgs { out: dst.r(), src, w: rr.wq.v.vptr(), ws: rr.wq.s.vptr(), pr: ctx.pr(), nsrc: 3, rowstride: lo as i32, n: lo as i32, k: k as i32 };
+            // SAFETY: rows 0..lo of k cts of ct, ks.ext and ks.conv; element-wise, out aliasing src[0] index by index
+            return launch_result("wsum", unsafe { (ctx.table.wsum)(&w, ex.compute.raw()) }).map_err(Into::into);
+        }
         let e = pc_kernels::EpiArgs { dst: dst.base, conv: conv.base, binv: rr.beta.v.vptr(), binvs: rr.beta.s.vptr(), k: std::ptr::null(), part_stride: pw, dbl: 0, pad: 0, alpha: rr.alpha.v.vptr(), alphas: rr.alpha.s.vptr() };
         ks::dot_regen_ex(ctx, &ex.compute, kc.plans, &ex.ks, key, k, top, (rr.qrows.dptr(), lo), io, Some((e, dst.ct_stride, conv.ct_stride)))
     }

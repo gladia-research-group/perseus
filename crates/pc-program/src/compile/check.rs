@@ -102,6 +102,10 @@ pub fn rule(sh: &Shadow, kind: &Kind, ins: &[CtMeta], pts: &[PtRef], sites: &[Bt
             one(1)?;
             sh.level_to(&ins[0], *t).map_err(e)?
         }
+        Kind::LevelLike(n) => {
+            one(2)?;
+            sh.level_like(&ins[0], &ins[1], *n).map_err(e)?
+        }
         Kind::DropTo(t) => {
             one(1)?;
             sh.drop_to_level(&ins[0], *t)

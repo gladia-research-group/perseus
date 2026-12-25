@@ -97,6 +97,37 @@ impl MemReq {
 
 // ── configuration ────────────────────────────────────────────────────────────────────────────────────────────────
 
+/// A second, deeper and cheaper EvalMod series for the raise variants whose raise is cut anyway (config
+/// `bts.em_low`): a variant of drop d in `drops` raises `s` levels higher and runs this series instead of
+/// `BtsSetup::evalmod_coeffs`, `s` the levels the series is deeper by. Landing, scale and keys stay the drop's own;
+/// drops below `s` keep the main series.
+#[derive(Clone, Debug, PartialEq)]
+pub struct EmLow {
+    /// Same K as the main series (`BtsSetup::boot_k`).
+    pub coeffs: Vec<f64>,
+    pub da_its: u32,
+    pub drops: Vec<u32>,
+}
+
+impl EmLow {
+    /// "<series>[@<drop>,...]": series 'w14' (`SPARSE_B_K16_W14`), 'frozen' (`EVALMOD_CHEB`) or deg:da
+    /// (`pc_shadow::evalmod::sine_base`), all at K = 16; drops default to 3, 4, 5 (picked from bench times: at drop 2
+    /// the refresh also goes back to the four-stage CtS, which costs what the shorter series saves, RTX PRO 6000 9.25 -> 9.28 ms).
+    pub fn parse(spec: &str) -> Option<EmLow> {
+        let (t, d) = match spec.trim().split_once('@') {
+            Some((t, d)) => (t, d.split(',').map(|x| x.trim().parse().ok()).collect::<Option<Vec<u32>>>()?),
+            None => (spec.trim(), (3..=5).collect()),
+        };
+        use pc_core::bts_setup as b;
+        let (coeffs, da_its) = match t {
+            "w14" => (b::SPARSE_B_K16_W14.to_vec(), b::SPARSE_B_DA_ITS),
+            "frozen" => (b::evalmod_coeffs().to_vec(), b::EVALMOD_DA_ITS),
+            _ => pc_shadow::evalmod::parse_em_table(t).map(|(d, r)| (pc_shadow::evalmod::sine_base(b::EVALMOD_K, r, d), r))?,
+        };
+        Some(EmLow { coeffs, da_its, drops: d })
+    }
+}
+
 /// What the bootstrap configuration fixes at setup (the `bts` part of the typed Config; names as perseus' env vars).
 #[derive(Clone, Debug, PartialEq)]
 pub struct BtsSetup {
@@ -120,6 +151,8 @@ pub struct BtsSetup {
     pub evalmod_coeffs: Vec<f64>,
     pub evalmod_da_its: u32,
     pub boot_k: f64,
+    /// The second series of the cut raise variants; None = every variant runs the one above.
+    pub em_low: Option<EmLow>,
     /// Functional bootstrapping (`PsPlan::fbs`): a Chebyshev series applied to EvalMod's sine at amplitude
     /// `evalmod_amp`; empty = the plain bootstrap.
     pub evalmod_post: Vec<f64>,
@@ -170,14 +203,15 @@ impl BtsSetup {
             evalmod_coeffs: pc_core::bts_setup::evalmod_coeffs().to_vec(),
             evalmod_da_its: pc_core::bts_setup::EVALMOD_DA_ITS,
             boot_k: pc_core::bts_setup::EVALMOD_K,
+            em_low: None,
             evalmod_post: vec![],
             evalmod_amp: 1.0,
             real: true,
             k_max: 8,
-            ks_source: KskSource::Regen,
-            em_relin: KskSource::Regen,
+            ks_source: crate::ks::key_source("ks"),
+            em_relin: crate::ks::key_source("relin"),
             lt_group: 0,
-            lt_baby: KskSource::Regen,
+            lt_baby: crate::ks::key_source("lt"),
             lt_regen_digits: cts::LT_REGEN_DIGITS,
             lt_tails: true,
             em_fuse_rescale: false,
@@ -534,6 +568,11 @@ pub trait BtsRoute<'a, W: DevWord, M: DevStrategy<W>> {
     /// Refresh every batch of `cts` in place (`route.iterations` > 1: the residual iterations of perseus
     /// `eval_bootstrap_iter`).
     fn run(&self, cx: &mut BtsCx<'_, 'a, W, M>, cts: &mut [Ct<'a, W>], route: &Route) -> Result<()>;
+    /// Refresh the k ciphertexts of `x` in place, member c on `routes[c]`: one route but for the correction factor. Every
+    /// member's words are those of its own refresh. Only the shipped-order dense route takes them.
+    fn run_members(&self, _cx: &mut BtsCx<'_, 'a, W, M>, _x: &mut Ct<'a, W>, _routes: &[Route]) -> Result<()> {
+        Err(shape("bts members", format!("route {:?} takes one correction factor a batch", self.kind())))
+    }
     /// Refresh two real payloads `x` on `rx` and `y` on `ry` (k ciphertexts each, one input metadata) as ONE complex
     /// refresh, in place; each output lands as its own refresh would (`landing`). Only the StC-first route pairs
     /// (`StcFirstRoute::pair_check`); the others refuse.

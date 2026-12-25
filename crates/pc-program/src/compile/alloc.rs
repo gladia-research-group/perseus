@@ -18,11 +18,17 @@ fn inplace_kind(k: &Kind) -> bool {
 /// fragments) and keep the smaller arena.
 pub fn alloc(p: &mut Program, n_q: u32, bytes_per_limb: u64) {
     let mut q = p.clone();
-    assign(p, n_q, bytes_per_limb, false);
-    assign(&mut q, n_q, bytes_per_limb, true);
+    assign(p, n_q, bytes_per_limb, false, None);
+    assign(&mut q, n_q, bytes_per_limb, true, None);
     if q.mem.bytes < p.mem.bytes {
         *p = q;
     }
+}
+
+/// Slots for a two-lane order (`compile::lanes`): full-size slots, new ones up to `cap` of them, then the one freed
+/// longest ago (a slot written again soon makes one lane wait for the other's last read of it).
+pub fn alloc_lanes(p: &mut Program, n_q: u32, bytes_per_limb: u64, cap: usize) {
+    assign(p, n_q, bytes_per_limb, true, Some(cap));
 }
 
 /// PC_ALLOC_FIFO=1: a new var takes, among the free slots of the best-fitting size, the one freed longest ago (else
@@ -45,7 +51,7 @@ fn spare() -> u64 {
     })
 }
 
-fn assign(p: &mut Program, n_q: u32, bytes_per_limb: u64, uniform: bool) {
+fn assign(p: &mut Program, n_q: u32, bytes_per_limb: u64, uniform: bool, lanes: Option<usize>) {
     let bytes_of = |p: &Program, v: VarId| -> u64 { 2 * (n_q.saturating_sub(p.vars[v as usize].meta.level)) as u64 * bytes_per_limb };
     let keep: BTreeSet<VarId> = p.outputs.iter().copied().collect();
     let mut last_use: BTreeMap<VarId, usize> = BTreeMap::new();
@@ -60,7 +66,7 @@ fn assign(p: &mut Program, n_q: u32, bytes_per_limb: u64, uniform: bool) {
     let mut free: BTreeSet<(u64, u64, u32)> = BTreeSet::new();
     let mut stamp: Vec<u64> = vec![];
     let mut spare = spare();
-    let spare_on = spare > 0;
+    let spare_on = spare > 0 || lanes.is_some();
     let fifo = fifo() || spare_on;
     let mut live: u64 = 0;
     let mut live_peak: u64 = 0;
@@ -68,7 +74,10 @@ fn assign(p: &mut Program, n_q: u32, bytes_per_limb: u64, uniform: bool) {
     let mut take = |p: &mut Program, v: VarId, slot_bytes: &mut Vec<u64>, free: &mut BTreeSet<(u64, u64, u32)>, live: &mut u64| {
         let need = bytes_of(p, v);
         // the spare bytes first (a new slot), then the slot of a fitting size freed longest ago
-        let fresh = spare >= need && need > 0;
+        let fresh = match lanes {
+            Some(cap) => slot_bytes.len() < cap,
+            None => spare >= need && need > 0,
+        };
         let held = if fresh {
             None
         } else if spare_on {
@@ -76,7 +85,7 @@ fn assign(p: &mut Program, n_q: u32, bytes_per_limb: u64, uniform: bool) {
         } else {
             free.range((need, 0, 0)..).next().copied()
         };
-        if fresh {
+        if fresh && lanes.is_none() {
             spare -= need;
         }
         let s = match held {
@@ -135,7 +144,9 @@ fn assign(p: &mut Program, n_q: u32, bytes_per_limb: u64, uniform: bool) {
         };
         let outs = p.ops[i].all_outs();
         let mut freed_inplace: Option<VarId> = None;
-        if single && inplace_kind(&p.ops[i].kind) && outs.len() == 1 {
+        // a negation in place goes through the block's scratch slot, compute's
+        let side_neg = matches!(p.ops[i].kind, Kind::Negate) && outs.first().is_some_and(|&o| p.var_lane.get(o as usize) == Some(&1));
+        if single && inplace_kind(&p.ops[i].kind) && outs.len() == 1 && !side_neg {
             let a = p.ops[i].ins[0];
             if dying.contains(&a) && bytes_of(p, outs[0]) <= bytes_of(p, a) {
                 if let Some(s) = p.vars[a as usize].slot {

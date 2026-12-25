@@ -122,7 +122,7 @@ pub fn run(dev: &Device, word: RingWord, do_bench: bool) -> (u64, Vec<String>) {
     let pbits = if wb == 4 { 31 } else { 62 };
     // the checks of every ring size (the bench has its own arenas): peak u32 107, u64 215 MiB
     let arena = crate::dev::arena(dev, 64 * wb);
-    let ctx = Ctx { dev, arena: &arena, s: Stream::<Compute>::new(dev).expect("stream"), wb };
+    let ctx = Ctx { dev, arena: std::cell::Cell::new(&arena), s: Stream::<Compute>::new(dev).expect("stream"), wb };
     let mut rng = Rng(0x5eed_0f_a11_5172e ^ wb as u64);
     let (mut grand, mut lines) = (0u64, Vec::new());
     for logn in RING_LOG_N {
@@ -199,7 +199,7 @@ pub fn run(dev: &Device, word: RingWord, do_bench: bool) -> (u64, Vec<String>) {
             println!("[selftest] {name} | {:<44} | {:>9} mismatches of {:>9}", r.name, r.bad, r.total);
         }
         println!("[selftest] {name}: {} checks, {bad} mismatches", res.len());
-        println!("[selftest] {name}: arena used {} of {} MiB", ctx.arena.used_bytes() >> 20, ctx.arena.capacity() >> 20);
+        println!("[selftest] {name}: arena used {} of {} MiB", ctx.arena.get().used_bytes() >> 20, ctx.arena.get().capacity() >> 20);
         grand += bad;
         if do_bench {
             // the same words per transform batch at every size: 2^16 x 324 (a 108-row chain, 3 ciphertext parts)

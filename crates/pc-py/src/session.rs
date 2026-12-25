@@ -544,6 +544,12 @@ fn dense_em_table(cfg: &pc_config::Config, setup: &mut BtsSetup) -> PyResult<()>
     Ok(())
 }
 
+/// bts.em_low: the second EvalMod series of the StC-first route's cut raise variants (pc-gpu `BtsSetup::em_low`).
+fn em_low(cfg: &pc_config::Config) -> PyResult<Option<pc_gpu::bts::EmLow>> {
+    let Some(v) = cfg.bts.em_low.as_deref().map(str::trim).filter(|v| !v.is_empty()) else { return Ok(None) };
+    pc_gpu::bts::EmLow::parse(v).map(Some).ok_or_else(|| crate::ConfigError::new_err(format!("bts.em_low = {v:?}: <w14|frozen|deg:da>[@drop,...]")))
+}
+
 /// bts.sb_em_table: SparseB's K = 16 EvalMod series ("w14": pc-core `SPARSE_B_K16_W14`, the frozen table's degree and
 /// products); unset or empty = the frozen table (an empty `SparseBCfg::em_coeffs`).
 /// "deg:da": `pc_shadow::evalmod::sine_base` at K = 16 with `da` double angles (fewer land shallower: the compile's
@@ -681,10 +687,11 @@ struct RouteNeeds {
 
 /// `PC_DENSE_BATCH`: `DenseRoute` takes the programs' refresh batches (see `RouteNeeds::plain_k`). Default: only with
 /// a remote refresh device (`PC_REMOTE_DEVICE`), which splits them; on one device a batch costs more per ciphertext
-/// than one refresh at a time (Llama-8B prefill +0.7 %).
+/// than one refresh at a time (Llama-8B prefill +0.7 % in fours). `2`..`4`: at most that many a launch
+/// (`pc_program::program::dense_batch`).
 fn dense_batch() -> bool {
-    match std::env::var("PC_DENSE_BATCH").ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
-        Some(v) => v != "0",
+    match pc_program::program::dense_batch() {
+        Some(k) => k > 1,
         None => crate::remote::requested().ok().flatten().is_some(),
     }
 }
@@ -726,7 +733,7 @@ fn route_needs(progs: &[Program], n: usize) -> RouteNeeds {
             let m = op.members();
             if let (true, Kind::Bootstrap(s)) = (m.len() > 1, &m[0].kind) {
                 if p.bts_sites.get(*s as usize).is_some_and(|x| RouteKind::of(&x.route, n) == RouteKind::Dense) {
-                    r.plain_k = r.plain_k.max(m.len().min(pc_program::program::GRID_INPUTS));
+                    r.plain_k = r.plain_k.max(m.len().min(pc_program::program::dense_cap()));
                 }
             }
         }
@@ -768,6 +775,31 @@ fn prog_steps(p: &Program, half: i64) -> BTreeSet<i64> {
                 Kind::RotateSum(v) => s.extend(v.iter().map(|k| k.rem_euclid(half))),
                 _ => {}
             }
+        }
+    }
+    s
+}
+
+/// `PC_LOW_KEYS=1` (default off): the programs' rotations at the lowest limb tops take level keys over the fewest
+/// special primes that cover the digit there (`KskShape::low`), carved beside the shared rotation keys.
+fn low_keys_on() -> bool {
+    std::env::var("PC_LOW_KEYS").is_ok_and(|v| v.trim() == "1")
+}
+
+/// (limb top, step) of every rotation of the programs at a top with a level key shape.
+fn low_rots(programs: &[Program], chain: &Chain) -> BTreeSet<(usize, i64)> {
+    let half = (chain.n / 2) as i64;
+    let mut s = BTreeSet::new();
+    for m in programs.iter().flat_map(|p| p.ops.iter().flat_map(move |op| op.members().iter().map(move |m| (p, m)))) {
+        let (p, m) = m;
+        let steps: &[i64] = match &m.kind {
+            Kind::Rotate(k) => std::slice::from_ref(k),
+            Kind::RotateSum(v) => v,
+            _ => continue,
+        };
+        let Some(top) = m.ins.first().and_then(|&v| chain.top_at(p.vars[v as usize].meta.level)) else { continue };
+        if KskShape::low(chain, top).is_some() {
+            s.extend(steps.iter().map(|k| (top, k.rem_euclid(half))).filter(|x| x.1 != 0));
         }
     }
     s
@@ -872,6 +904,9 @@ fn key_needs(cfg: &pc_config::Config, ks: &PyKeySource, chain: &Chain, plan: &Op
             steps.extend(prog_steps(p, half));
         }
         steps.extend(ps.dyn_rot.iter().map(|k| k.rem_euclid(half)));
+        if low_keys_on() {
+            extra.rots_low = low_rots(&ps.programs, chain).into_iter().collect();
+        }
         if rn.n_dense > 0 {
             let mut setup = BtsSetup::n32_shipped();
             setup.raise_drops = rn.dense_drops.iter().copied().collect();
@@ -882,6 +917,7 @@ fn key_needs(cfg: &pc_config::Config, ks: &PyKeySource, chain: &Chain, plan: &Op
             (setup.lt_tails, setup.em_fuse_rescale) = (lt_tails, em_fuse);
             (setup.merge_s2d, setup.stc_ps) = (merge_s2d, stc_ps);
             dense_em_table(cfg, &mut setup)?;
+            setup.em_low = em_low(cfg)?;
             let mut sfs = StcFirstSetup::n32_shipped();
             // FIDESLIB_BTS_STC_FIRST_CF: the route's default CF (a site's own Route::cf wins); 13 shipped
             if let Some(cf) = cfg.bts.stc_first_cf {
@@ -908,6 +944,11 @@ fn key_needs(cfg: &pc_config::Config, ks: &PyKeySource, chain: &Chain, plan: &Op
             // bts.pair_cf_max: pairs with members at or above the reference CF (their last stage at the larger CF + 1)
             sfs.pair_cf_max = cfg.bts.pair_cf_max.map(|v| v as u32);
             let mut sp = StcFirstPlan::new(chain, &setup, &sfs).map_err(e)?;
+            if setup.em_low.is_some() {
+                let low: Vec<u32> = sp.dense.variants.iter().filter(|v| v.low).map(|v| v.drop).collect();
+                let on = ps.programs.iter().flat_map(|p| &p.bts_sites).filter(|s| s.route.stc_first && low.contains(&s.route.raise_drop) && RouteKind::of(&s.route, n) == RouteKind::StcFirst).count();
+                eprintln!("[session] em_low: raise drops {low:?} run the second EvalMod series, {on} refreshes of {} programs", ps.programs.len());
+            }
             // refresh pairs (bts.pair): the compile pairs CFs up to PAIR_CF_MAX (a lean chain's: PAIR_CF_MAX_LEAN),
             // run_pair takes CFs below cf_ref
             let pair_max = if chain.lone_top().is_some() { pc_program::program::PAIR_CF_MAX_LEAN } else { pc_program::program::PAIR_CF_MAX };
@@ -956,6 +997,15 @@ fn key_needs(cfg: &pc_config::Config, ks: &PyKeySource, chain: &Chain, plan: &Op
             (setup.lt_tails, setup.em_fuse_rescale) = (lt_tails, em_fuse);
             // the programs' refresh batches on this route launch as K-batches with a remote device (`dense_batch`)
             setup.k_max = if dense_batch() { rn.plain_k } else { 1 };
+            if let Some(k) = pc_program::program::dense_batch().filter(|&k| k > 1) {
+                let mut h = [0usize; pc_program::program::GRID_INPUTS + 1];
+                for (p, m) in ps.programs.iter().flat_map(|p| p.ops.iter().map(move |o| (p, o.members()))) {
+                    if matches!(m[0].kind, Kind::Bootstrap(s) if pc_program::program::plain_dense(&p.bts_sites[s as usize].route)) {
+                        pc_program::program::batch_chunks_of(m.len(), true, k).iter().for_each(|(a, b)| h[b - a] += b - a);
+                    }
+                }
+                eprintln!("[session] dense refreshes by launch size 1..: {:?} (PC_DENSE_BATCH {k}, own CFs {})", &h[1..], pc_program::program::dense_cf());
+            }
             dense_em_table(cfg, &mut setup)?;
             let dp = pc_gpu::bts::dense::DensePlan::new(chain, &setup).map_err(e)?;
             let geoms: Vec<_> = dp.variants.iter().flat_map(|v| v.cts.iter().chain(&v.stc).chain(v.stc_real0.iter())).map(|h| h.geom).collect();
@@ -1132,6 +1182,9 @@ fn ksk_slot<'k>(keys: &'k mut KeySet<'static, W>, key: &pc_client::KeyReq, half:
         // a rotation of the StC-first input stages' shape (`rots_ps`) when carved so, else the rotation set's (a `LowP`
         // banded rotation is over a shorter special set too)
         R::Rot { step, .. } if keys.rots_ps.get(&step.rem_euclid(half)).is_some_and(|k| shape_req(&k.shape) == key.shape) => keys.rots_ps.get_mut(&step.rem_euclid(half)),
+        R::Rot { step, .. } if keys.rots_low.get(&(key.shape.q_top, step.rem_euclid(half))).is_some_and(|k| shape_req(&k.shape) == key.shape) => {
+            keys.rots_low.get_mut(&(key.shape.q_top, step.rem_euclid(half)))
+        }
         R::Rot { step, .. } => keys.rots.get_mut(&step.rem_euclid(half)),
         R::SparseRot { step, .. } => keys.sparse_rots.get_mut(&step.rem_euclid(half)),
         R::RelinLevel { top } => keys.relin_levels.get_mut(&top).map(|x| &mut x.1),
@@ -1269,6 +1322,28 @@ fn reg_layouts(chain: &Chain, lay: pc_gpu::Layout, ps: &PlanSpec) -> PyResult<Ve
     ps.reg_levels.iter().map(|&l| Ok(pc_gpu::Layout { n: lay.n, nq: level_rows(chain, l, "reg_levels")?, kp: 0 })).collect()
 }
 
+/// PC_LOW_KEYS: the level tables of every rotation group (`KeyGroup::set_low`): at each top of `low` the group's steps
+/// with a level key there.
+fn set_low_groups(a: &'static Arena, s: &pc_cuda::Stream<pc_cuda::Compute>, chain: &Chain, keys: &KeySet<'static, W>, low: &BTreeMap<usize, BTreeSet<i64>>, stage: Option<(*const std::ffi::c_void, *const std::ffi::c_void)>, groups: &mut Groups) -> PyResult<()> {
+    let e = gerr;
+    let n = chain.n;
+    let all = groups.all.iter_mut().chain(groups.low.iter_mut()).chain(groups.exact.values_mut());
+    for g in all {
+        for (&top, steps) in low {
+            let mut refs: Vec<&dyn KsKeyRef> = Vec::new();
+            for &st in steps {
+                if g.galois.contains(&pc_core::galois::rotation_galois(st, n).map_err(|x| e(x.into()))?) {
+                    refs.push(keys.rot_low(chain, top, st).ok_or_else(|| PyRuntimeError::new_err(format!("no level rotation key for step {st} at top {top}")))?);
+                }
+            }
+            if !refs.is_empty() {
+                g.set_low(top, KeyGroup::new(a, s, n, &refs, stage).map_err(e)?);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The key-switching tables of key set `keys` (`Groups`): the shared rotation group, `KeySource.groups`' exact ones,
 /// relinearization, conjugation, the dense -> sparse export key. Pointers only: valid before the keys are filled.
 fn build_groups(a: &'static Arena, s: &pc_cuda::Stream<pc_cuda::Compute>, n: usize, ks: &PyKeySource, keys: &KeySet<'static, W>, steps: &BTreeSet<i64>, stage: Option<(*const std::ffi::c_void, *const std::ffi::c_void)>) -> PyResult<Groups> {
@@ -1344,7 +1419,24 @@ fn setup(cfg: &pc_config::Config, ks: &PyKeySource, origin: &Origin, sizes: Size
     };
     let Needs { layout, steps, spec, shapes, needs, splan, dplan, sb_cfgs, spru_cfg, cplans, levels, extra } = nd;
     let mp = &mut mplan;
-    mp.reserve("ks.plans", KsPlans::bytes::<W>(&chain, k_max).map_err(e)?);
+    // PC_LOW_KEYS: the level keys' limb tops and steps
+    let mut low_steps: BTreeMap<usize, BTreeSet<i64>> = BTreeMap::new();
+    for &(t, s) in &extra.rots_low {
+        low_steps.entry(t).or_default().insert(s);
+    }
+    let low_tops: Vec<usize> = low_steps.keys().copied().collect();
+    if !low_tops.is_empty() {
+        let lk = extra.low_keys(&chain).map_err(e)?;
+        let gb = lk.iter().map(|(_, _, sh)| sh.bytes::<W>(n, layout)).sum::<usize>() as f64 / (1u64 << 30) as f64;
+        let by: Vec<String> = low_steps.iter().map(|(t, s)| format!("top {t}: {} steps over {} special primes", s.len(), KskShape::low(&chain, *t).map_or(0, |x| x.kp))).collect();
+        eprintln!("[session] level rotation keys (PC_LOW_KEYS): {} keys, {gb:.2} GiB ({})", lk.len(), by.join(", "));
+    }
+    mp.reserve("ks.plans", KsPlans::bytes::<W>(&chain, k_max).map_err(e)? + KsPlans::low_bytes::<W>(&chain, k_max, &low_tops).map_err(e)?);
+    // PC_ROTACC_K: the grouped key switches' plans
+    let acc_k = pc_gpu::rotate::rotacc_k();
+    if acc_k > 0 {
+        mp.reserve("ks.plans", KsPlans::group_bytes::<W>(&chain, acc_k, &low_tops).map_err(e)?);
+    }
     mp.reserve("keys", spec.bytes::<W>(&chain, layout).map_err(e)? + extra.bytes::<W>(&chain, layout).map_err(e)?);
     if matches!(origin, Origin::Generate) {
         mp.reserve("keygen", KeyGen::<W>::bytes(&lay, &shapes));
@@ -1360,6 +1452,7 @@ fn setup(cfg: &pc_config::Config, ks: &PyKeySource, origin: &Origin, sizes: Size
     }
     let nrot = steps.len() + ks.conj as usize;
     let gb: usize = ks.groups.iter().map(|g| KeyGroup::bytes(g.len().max(1), true)).sum::<usize>() + KeyGroup::bytes(nrot.max(1), true) + KeyGroup::bytes(ks.low_steps.len().max(1), true) + (2 + ks.sparse_out as usize) * KeyGroup::bytes(1, true);
+    let gb = gb + low_steps.values().map(|s| (2 + ks.groups.len()) * KeyGroup::bytes(s.len(), true)).sum::<usize>();
     mp.reserve("ks.groups", gb);
     if sizes.user_keys > 0 {
         let sh = pc_gpu::keys::KskShape::bottom(&chain).map_err(e)?;
@@ -1402,6 +1495,7 @@ fn setup(cfg: &pc_config::Config, ks: &PyKeySource, origin: &Origin, sizes: Size
     let mut wshape: Option<BtsWorkShape> = None;
     let mut fbs_hosts: BTreeMap<String, pc_gpu::bts::stc_first::FbsHost> = BTreeMap::new();
     let mut group_bytes = 0;
+    let mut store = 0;
     if let Some(ps) = &plan {
         let rplans = crate::routes::RoutePlans { splan: &splan, dplan: &dplan, sb_cfgs: &sb_cfgs, cplans: &cplans };
         wshape = crate::routes::reserve(mp, &chain, &lay, &rplans)?;
@@ -1459,6 +1553,12 @@ fn setup(cfg: &pc_config::Config, ks: &PyKeySource, origin: &Origin, sizes: Size
         let side_bytes = mp.ks_work + mp.bconv_work + mp.scratch + KsWork::<W>::regen_bytes(&lay, chain.dnum());
         mp.reserve("replay.side", side_bytes);
         Ops::<W>::reserve(mp, &ocfg);
+        if pc_program::schedule::side_products() {
+            mp.reserve("side.rr", pc_gpu::relin::RelinRescaler::<W>::bytes(&chain, &lay, k_max).map_err(e)?);
+        }
+        if pc_program::compile::lanes::on() {
+            mp.reserve("side.gather", pc_program::bind::Gather::<W>::bytes(&lay));
+        }
         if let Some(cp) = &ccmm {
             cp.reserve(mp, chain.q.len(), n)?;
         }
@@ -1481,6 +1581,14 @@ fn setup(cfg: &pc_config::Config, ks: &PyKeySource, origin: &Origin, sizes: Size
                 Some((rows, _)) => pc_gpu::encode_dev::HeldRows::bytes(n, rows),
                 None => pc_program::residency::StreamRing::bytes(n, &pc_program::residency::StreamRingCfg { frames: ps.stream_frames, frame_rows }),
             });
+            // PC_COEFF_MANY_STORE: expanded rows in what is still free, one GPU that keeps every row
+            if crate::remote::devices() == 1 && held_rows(ps)?.is_some() {
+                let free = device.mem_info().map_err(|x| e(x.into()))?.0.saturating_sub(mp.total());
+                store = pc_gpu::encode_dev::store_bytes(free);
+                if store > 0 {
+                    mp.reserve("coeff.store", store);
+                }
+            }
         }
     }
     let mem_report = mplan.report();
@@ -1503,7 +1611,13 @@ fn setup(cfg: &pc_config::Config, ks: &PyKeySource, origin: &Origin, sizes: Size
     if sizes.low_seeded > 0 {
         pool.add_low(a, &lay, sizes.low_seeded, sizes.low_rows, true, sizes.low_packed).map_err(e)?;
     }
-    let plans = KsPlans::new(a, &ex.compute, &ctx, k_max).map_err(e)?;
+    // the other devices keep the shared rotation keys only
+    let remote_extra = pc_gpu::keys::ExtraKeySpec { rots_low: Vec::new(), ..extra.clone() };
+    let mut plans = KsPlans::new(a, &ex.compute, &ctx, k_max).map_err(e)?;
+    plans.add_low(a, &ex.compute, &ctx, &low_tops).map_err(e)?;
+    if acc_k > 0 {
+        plans.add_groups(a, &ex.compute, &ctx, acc_k, &low_tops).map_err(e)?;
+    }
     let mut keys = KeySet::carve(a, &chain, &spec, layout).map_err(e)?;
     keys.carve_relin_levels(a, &levels).map_err(e)?;
     keys.carve_extra(a, &chain, &extra).map_err(e)?;
@@ -1550,7 +1664,8 @@ fn setup(cfg: &pc_config::Config, ks: &PyKeySource, origin: &Origin, sizes: Size
     };
     let keygen_s = tk.elapsed().as_secs_f64();
     let stage = ex.ks.stage_ptrs();
-    let groups = build_groups(a, &ex.compute, n, ks, &keys, &steps, stage)?;
+    let mut groups = build_groups(a, &ex.compute, n, ks, &keys, &steps, stage)?;
+    set_low_groups(a, &ex.compute, &chain, &keys, &low_steps, stage, &mut groups)?;
     let users = if sizes.user_keys > 0 {
         let sh = pc_gpu::keys::KskShape::bottom(&chain).map_err(e)?;
         let slots = (0..sizes.user_keys)
@@ -1720,6 +1835,9 @@ fn setup(cfg: &pc_config::Config, ks: &PyKeySource, origin: &Origin, sizes: Size
                 }
                 if let Some((rows, _)) = held {
                     c.held = Some(pc_gpu::encode_dev::HeldRows::new(a, n, rows).map_err(e)?);
+                    if store > 0 {
+                        c.store = Some(pc_gpu::encode_dev::RowStore::new(a, store).map_err(e)?);
+                    }
                     (Some(c), None)
                 } else {
                 let nb = pc_gpu::encode_dev::CoeffRowsDevice::<W>::ntt_bytes(&lay, coeff_rows, ps.coeff_ntt_gb);
@@ -1744,15 +1862,20 @@ fn setup(cfg: &pc_config::Config, ks: &PyKeySource, origin: &Origin, sizes: Size
             };
             let streams = StreamReg { rows: ps.streams.clone(), pinned: HashMap::new() };
             let side = {
-                let mut sx = Executor::<W>::new(&device, a, &mplan).map_err(e)?;
+                let mut sx = Executor::<W>::new_side(&device, a, &mplan).map_err(e)?;
                 sx.ks.carve_regen(a, &lay).map_err(e)?;
-                let sops = Ops::new(a, &device, &sx.compute, &ctx, ocfg).map_err(e)?;
+                let mut sops = Ops::new(a, &device, &sx.compute, &ctx, ocfg).map_err(e)?;
+                if pc_program::schedule::side_products() {
+                    sops.rr = Some(pc_gpu::relin::RelinRescaler::new(a, &sx.compute, &ctx, k_max).map_err(e)?);
+                }
                 let n_ev = ps.programs.iter().map(|p| p.ops.iter().map(|o| o.members().len()).sum::<usize>()).max().unwrap_or(0) + 16;
                 let ev = (0..n_ev).map(|_| Event::new(&device)).collect::<Result<Vec<_>, _>>().map_err(|x| e(x.into()))?;
                 let fork = Event::new(&device).map_err(|x| e(x.into()))?;
                 let join = Event::new(&device).map_err(|x| e(x.into()))?;
                 sx.compute.sync().map_err(|x| e(x.into()))?;
-                Some(SideLane { ex: sx, ops: sops, ev, fork, join })
+                // PC_LANE_ORDER: rotation and product units run on the side lane too, on gather buffers of its own
+                let gather = if pc_program::compile::lanes::on() { Some(pc_program::bind::Gather::new(a, lay).map_err(|x| PyRuntimeError::new_err(x.to_string()))?) } else { None };
+                Some(SideLane { ex: sx, ops: sops, ev, fork, join, gather })
             };
             // PC_REMOTE_DEVICE: a second device for the refresh batches (its own copy of the keys and the routes)
             let mut remote_pcmm = remote_pcmm.into_iter();
@@ -1761,7 +1884,7 @@ fn setup(cfg: &pc_config::Config, ks: &PyKeySource, origin: &Origin, sizes: Size
             let remote = match crate::remote::requested()? {
                 Some(ord) => {
                     let rplans = crate::routes::RoutePlans { splan: &splan, dplan: &dplan, sb_cfgs: &sb_cfgs, cplans: &cplans };
-                    Some(crate::remote::RemoteDev::build(ord, &device, &keys, &ex.compute, &chain, k_max, layout, &spec, &extra, &levels, ocfg, &rplans, side.as_ref().map_or(0, |sl| sl.ev.len()), remote_pcmm.next().flatten(), rspec(1), remote_ccmm.take())?)
+                    Some(crate::remote::RemoteDev::build(ord, &device, &keys, &ex.compute, &chain, k_max, layout, &spec, &remote_extra, &levels, ocfg, &rplans, side.as_ref().map_or(0, |sl| sl.ev.len()), remote_pcmm.next().flatten(), rspec(1), remote_ccmm.take())?)
                 }
                 None => None,
             };
@@ -1769,7 +1892,7 @@ fn setup(cfg: &pc_config::Config, ks: &PyKeySource, origin: &Origin, sizes: Size
             let mut helpers: Vec<crate::remote::RemoteDev> = vec![];
             for (hi, &ord) in crate::remote::helpers()?.iter().enumerate().skip(1) {
                 let rplans = crate::routes::RoutePlans { splan: &splan, dplan: &dplan, sb_cfgs: &sb_cfgs, cplans: &cplans };
-                helpers.push(crate::remote::RemoteDev::build(ord, &device, &keys, &ex.compute, &chain, k_max, layout, &spec, &extra, &levels, ocfg, &rplans, side.as_ref().map_or(0, |sl| sl.ev.len()), remote_pcmm.next().flatten(), rspec(hi as u8 + 1), None)?);
+                helpers.push(crate::remote::RemoteDev::build(ord, &device, &keys, &ex.compute, &chain, k_max, layout, &spec, &remote_extra, &levels, ocfg, &rplans, side.as_ref().map_or(0, |sl| sl.ev.len()), remote_pcmm.next().flatten(), rspec(hi as u8 + 1), None)?);
             }
             // the replicas copy between helpers too
             let all: Vec<&crate::remote::RemoteDev> = remote.iter().chain(&helpers).collect();
@@ -2295,7 +2418,14 @@ impl PySession {
             for k in ["stages", "reuses", "cold", "frames", "frame_rows"] {
                 d.set_item(k, 0)?;
             }
-            d.set_item("bytes", h.held() * self.dev.ctx.lay.n * 4)?;
+            d.set_item("bytes", h.uploads() * self.dev.ctx.lay.n * 4)?;
+            if let Some(st) = pl.coeff.as_ref().filter(|c| c.elastic()).and_then(|c| c.store.as_ref()) {
+                // PC_COEFF_MANY_STORE_ELASTIC: rows whose floats are held, rows stored expanded, their bytes
+                let (rows, bytes) = st.stats();
+                d.set_item("held_rows", h.held())?;
+                d.set_item("stored_rows", rows)?;
+                d.set_item("stored_bytes", bytes)?;
+            }
         }
         d.set_item("pinned_bytes", pl.streams.pinned.values().map(|b| b.len() * 4).sum::<usize>())?;
         if let Some(c) = pl.coeff.as_ref() {
@@ -2535,6 +2665,7 @@ impl PySession {
         d.set_item("stc_keys", stc.map_or(vec![], |c| c.keys().into_iter().map(|k| k.0.to_vec()).collect::<Vec<_>>()))?;
         d.set_item("bound", pl.bounds.len())?;
         d.set_item("group_bytes", pl.group_bytes)?;
+        d.set_item("rotacc_grouped", pc_gpu::rotate::acc_grouped())?;
         d.set_item("slab", pl.slab.slots.len().max(pl.bounds.iter().map(|b| b.n_slots).max().unwrap_or(0)))?;
         Ok(d.unbind())
     }

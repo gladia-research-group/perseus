@@ -98,6 +98,22 @@ pub extern "C" fn ew_sub_mul<W: Hw>(a: *const EwArgs, s: S) -> i32 {
 
 pub extern "C" fn ew_copy<W: Hw>(a: *const EwArgs, s: S) -> i32 {
     launch(a, s, |_| 0, |a| {
+        if a.sub == 2 {
+            // where a and b differ (elem.cuh, ew_diff)
+            return ew_rows::<W>(a, |a, c, part, y, _| {
+                let row = rs_row(&a.rs, y);
+                let (x, z) = (at::<W>(&a.a, c, part, row), at::<W>(&a.b, c, part, row));
+                let o = (a.out.base as *mut u32).wrapping_add(4 * ((c * a.nparts as usize + part) * (a.rs.nq + a.rs.np) as usize + y));
+                for i in (0..N).filter(|&i| rd(x, i) != rd(z, i)) {
+                    // SAFETY: four words per part and row, this task's alone
+                    unsafe {
+                        *o += 1;
+                        *o.add(1) = (*o.add(1)).min(i as u32);
+                        *o.add(2) = (*o.add(2)).max(i as u32 + 1);
+                    }
+                }
+            });
+        }
         ew_rows::<W>(a, |a, c, part, y, _| {
             let row = rs_row(&a.rs, y);
             let (x, o) = (at::<W>(&a.a, c, part, row), at::<W>(&a.out, c, part, row));

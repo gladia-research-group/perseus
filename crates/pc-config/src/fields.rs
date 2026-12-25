@@ -26,7 +26,7 @@ section! {
 }
 
 section! {
-    /// `bts` (31 legacy env names).
+    /// `bts` (32 legacy env names).
     BtsSection "bts" {
         #[doc = "`AUTO_BTS_LEVEL`. Default None. Read at impl/fakecap.py::make_session; plan/contract.py::current_contract/contract_mismatches [contract]."]
         #[doc = "Shipped plans: capture_env all 39; runtime= 6."]
@@ -52,6 +52,9 @@ section! {
         #[doc = "EvalMod: relinearization-rescales over level relinearization keys (P' = P x the Q primes idle above the level, fewer digits; pc-gpu `keys::LevelRelinSpec`; default off)."]
         #[doc = "Runtime switch `PC_EM_LEVEL_KEYS`: binds the key bundle (level relinearization keys), not the plan."]
         em_level_keys: Flag = "PC_EM_LEVEL_KEYS", "(unset)";
+        #[doc = "A second, deeper and cheaper EvalMod series for the StC-first dense refreshes whose raise is cut anyway: '<series>[@<drop>,...]', series 'w14' (pc-core `SPARSE_B_K16_W14`), 'frozen' or deg:da at K = 16, taken by the raise variants of the named drops (default 3,4,5) that leave it the room. Such a variant raises higher by the levels the series is deeper by and lands where its drop lands (pc-gpu `BtsSetup::em_low`), so plans, landings and keys stay; unset = one series."]
+        #[doc = "Runtime switch `PC_BTS_EM_LOW` [kernel]: binds no plan and no key bundle."]
+        em_low: Str = "PC_BTS_EM_LOW", "(unset)";
         #[doc = "`FIDESLIB_GPU_ENCODE`. Default (unset). Read at examples/gpt2/env.py::ENV; decoder/env.py::ENV."]
         #[doc = "Shipped plans: none."]
         gpu_encode: Flag = "FIDESLIB_GPU_ENCODE", "(unset)";
@@ -595,6 +598,9 @@ section! {
         #[doc = "`KV_PUSH_RAISE`. Default ''. Read at impl/attention.py::(module): block:drop of the K/V push refreshes."]
         #[doc = "Shipped plans: none."]
         kv_push_raise: List = "KV_PUSH_RAISE", "''";
+        #[doc = "`SM_NUM_RAISE`. Default ''. Read at impl/attention.py::_num_raise: block:which:drop of the softmax numerator refreshes."]
+        #[doc = "Shipped plans: none."]
+        sm_num_raise: List = "SM_NUM_RAISE", "''";
         #[doc = "`PF_PCMM_RAISE_UP`. Default '' / None. Read at impl/pcmm.py::(module)."]
         #[doc = "Shipped plans: runtime= pr9."]
         pcmm_raise_up: Str = "PF_PCMM_RAISE_UP", "'' / None";

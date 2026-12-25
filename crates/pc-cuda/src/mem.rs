@@ -80,6 +80,7 @@ unsafe fn copy<S: Lane>(s: &Stream<S>, dst: *mut c_void, src: *const c_void, byt
         pc_hostrt::submit(s.raw(), move || std::ptr::copy(x, d, bytes));
         return Ok(());
     }
+    crate::stream::after(s.raw());
     check(ffi::cudaMemcpyAsync(dst, src, bytes, kind, s.raw()), call)
 }
 
@@ -313,6 +314,7 @@ impl<'a, S: Lane, T: Pod> DBuf<'a, S, T> {
             unsafe { pc_hostrt::submit(s.raw(), move || std::ptr::write_bytes(pu as *mut u8, 0, b)) };
             return Ok(());
         }
+        crate::stream::after(s.raw());
         // SAFETY: range checked
         check(unsafe { ffi::cudaMemsetAsync(p as *mut c_void, 0, b, s.raw()) }, "cudaMemsetAsync")
     }
@@ -324,6 +326,7 @@ impl<'a, S: Lane, T: Pod> DBuf<'a, S, T> {
             unsafe { pc_hostrt::submit(s.raw(), move || std::ptr::write_bytes(p, 0, n)) };
             return Ok(());
         }
+        crate::stream::after(s.raw());
         // SAFETY: whole owned range
         check(
             unsafe { ffi::cudaMemsetAsync(self.ptr as *mut c_void, 0, self.len * std::mem::size_of::<T>(), s.raw()) },

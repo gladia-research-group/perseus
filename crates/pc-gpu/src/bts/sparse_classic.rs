@@ -79,10 +79,10 @@ impl ClassicCfg {
             cf_default: 6,
             cf_window: (2, 20),
             k_max: 1,
-            ks_source: KskSource::Regen,
-            em_relin: KskSource::Regen,
+            ks_source: crate::ks::key_source("ks"),
+            em_relin: crate::ks::key_source("relin"),
             lt_group: 0,
-            lt_baby: KskSource::Regen,
+            lt_baby: crate::ks::key_source("lt"),
             lt_regen_digits: super::cts::LT_REGEN_DIGITS,
         }
     }

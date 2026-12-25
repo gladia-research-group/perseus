@@ -38,6 +38,15 @@ pub trait RotKeys {
     fn group(&self, steps: &[i64]) -> Option<&KeyGroup<'_>>;
 }
 
+/// The plans and key tables a rotation by `gal` at `top` runs with: the level ones (`KsPlans::add_low`, `KeyGroup::set_low`:
+/// fewer special primes) where both exist for every automorphism, else the given ones.
+fn at_level<'p, 'a, 'g, 'k>(kc: KsCfg<'p, 'a>, group: &'g KeyGroup<'k>, top: usize, gal: &[u64]) -> (KsCfg<'p, 'a>, &'g KeyGroup<'k>) {
+    match (kc.plans.low(top), group.low(top, gal)) {
+        (Some(plans), Some(g)) => (KsCfg { plans, ..kc }, g),
+        _ => (kc, group),
+    }
+}
+
 fn top_of<W: DevWord, M: DevStrategy<W>>(ctx: &Context<'_, W, M>, x: &Ct<'_, W>) -> Result<usize> {
     x.top(ctx.shape)
 }
@@ -104,20 +113,26 @@ fn split_dot<W: DevWord, M: DevStrategy<W>>(
     if k != 1 || !crate::executor::split_rotations() {
         return ks::dot(ctx, &ex.compute, kc.plans, &ex.ks, group, r0, r, k, top, DotRows::All, io, staged);
     }
+    if crate::executor::ride_rotations() {
+        if ks::md_one_on(ctx, kc.plans.level(top)?, r, top) {
+            // a ModDown in one launch with its transforms leaves nothing to ride beside: every row now, one launch
+            return ks::dot(ctx, &ex.compute, kc.plans, &ex.ks, group, r0, r, k, top, DotRows::All, io, staged);
+        }
+        ex.ks.fenced(&ex.compute, || ks::dot(ctx, &ex.compute, kc.plans, &ex.ks, group, r0, r, k, top, DotRows::P, io, staged))?;
+        let q = ex.ks.deferred(|| ks::dot(ctx, &ex.compute, kc.plans, &ex.ks, group, r0, r, k, top, DotRows::Q, io, staged))?;
+        ex.late.extend(q);
+        return Ok(());
+    }
     ex.fork_aux()?;
     ks::dot(ctx, &ex.compute, kc.plans, &ex.ks, group, r0, r, k, top, DotRows::P, io, staged)?;
-    ks::dot(ctx, &ex.aux, kc.plans, &ex.ks, group, r0, r, k, top, DotRows::Q, io, staged)?;
+    ex.ks.forked(&ex.aux, |s| ks::dot(ctx, s, kc.plans, &ex.ks, group, r0, r, k, top, DotRows::Q, io, staged))?;
     ex.end_aux()
 }
 
-/// The pending aux join (cleared): handed to a `ks::moddown_*_j` that waits for it before its NTT.
+/// The pending aux join and late dots (cleared): handed to a `ks::moddown_*_j` that settles them before its NTT.
 macro_rules! join_of {
     ($ex:expr) => {
-        if std::mem::replace(&mut $ex.aux_pending, false) {
-            Some(&$ex.aux_join)
-        } else {
-            None
-        }
+        ks::Join { event: std::mem::replace(&mut $ex.aux_pending, false).then_some(&$ex.aux_join), late: std::mem::take(&mut $ex.late), settled: false }
     };
 }
 
@@ -190,9 +205,14 @@ fn switch_auto<W: DevWord, M: DevStrategy<W>>(
     if g == 1 {
         return copy_q(ctx, ex, x, out, top);
     }
+    let (kc, group) = at_level(kc, group, top, &[g]);
     let r = key_index(group, g)?;
-    ks::modup(ctx, &ex.compute, kc.plans, &mut ex.ks, &mut ex.bconv_work, &x.buf, 0, k, 1, top)?;
     let io = io_of(x, View::of(&out.buf, 0), 0);
+    let one = [ks::StepItem { group, key: r, io }];
+    if k == 1 && ks::switch_steps(ctx, ex, kc.plans, kc.source, &one, View::of(&out.buf, 0), ks::MdOut::Set, top, crate::executor::split_rotations())? {
+        return Ok(());
+    }
+    ks::modup(ctx, &ex.compute, kc.plans, &mut ex.ks, &mut ex.bconv_work, &x.buf, 0, k, 1, top)?;
     dots(ctx, ex, kc, group, r, 1, k, top, io)?;
     let v = View::of(&out.buf, 0);
     let join = join_of!(ex);
@@ -497,7 +517,7 @@ pub fn rotate_hoisted<W: DevWord, M: DevStrategy<W>>(
         ks::moddown_conv_j(ctx, &ex.compute, kc.plans, &mut ex.ks.ext, &mut ex.ks.conv, m * k, top, join)?;
         for t in 0..m {
             let o = &mut *outs[live[j + t].0];
-            ew(ctx, &ex.compute, Ew::SubMulPinv(top), View::of(&o.buf, 0), View::of(&ex.ks.ext, t * k), Some(View::of(&ex.ks.conv, t * k)), ctx.lay.rs_q(top), k, 2)?;
+            ew(ctx, &ex.compute, Ew::SubMul(kc.plans.p_inv(ctx, top)?), View::of(&o.buf, 0), View::of(&ex.ks.ext, t * k), Some(View::of(&ex.ks.conv, t * k)), ctx.lay.rs_q(top), k, 2)?;
         }
         j += m;
     }
@@ -512,6 +532,30 @@ pub enum SumForm {
     /// Every dot output in `ks.ext` at once, added inside the ModDown (`ks::moddown_sum_to`) when the keys are
     /// consecutive in the group and fit the extended workspace; Chunked otherwise. The same residues.
     InModDown,
+}
+
+/// The conjugation as a step of `rotate_grid` (its key in the group in place of a rotation's).
+pub const CONJ: i64 = i64::MIN;
+
+/// `PC_GRID_GROUP=1` (default 0 = off): a rotation grid stores all outputs of a chunk of keys (up to 8 ciphertexts) from one
+/// forward transform, whatever slots they lie in, in place of one transform per key. Same words, no extra memory.
+pub fn grid_group() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    FORCE_GRID.with(|f| f.get()).unwrap_or_else(|| *V.get_or_init(|| matches!(std::env::var("PC_GRID_GROUP").as_deref().map(str::trim), Ok("1") | Ok("on"))))
+}
+
+thread_local! {
+    static FORCE_GRID: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+/// `PC_GRID_GROUP` for this thread's next grids (tests and benches compare both in one process; None: the environment).
+pub fn force_grid_group(on: Option<bool>) {
+    FORCE_GRID.with(|f| f.set(on));
+}
+
+static GRID_GROUPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Rotations whose ModDown ended in a shared transform (`grid_group`) since the process started.
+pub fn grid_grouped() -> u64 {
+    GRID_GROUPED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// A grid of rotations of up to `KEY_KMAX` ciphertexts: `outs[j].2 = rot(xs[outs[j].0], steps[outs[j].1])`. One ModUp
@@ -547,16 +591,25 @@ pub fn rotate_grid<W: DevWord, M: DevStrategy<W>>(
             return Err(shape("rotate_grid", "inputs must be single ciphertexts of the context layout at one level"));
         }
     }
+    let gal: Vec<u64> = steps.iter().map(|&st| if st == CONJ { pc_core::galois::conj_galois(lay.n) } else { pc_core::galois::rotation_galois(st, lay.n) }).collect::<std::result::Result<_, _>>()?;
+    // the steps some output takes choose the special primes; the links of a chain share one ModUp, so all of them must
+    // choose alike (the level keys cover every step the programs take at a top, `ExtraKeySpec::rots_low`)
+    let used: Vec<u64> = gal.iter().enumerate().filter(|(s, _)| outs.iter().any(|o| o.1 == *s)).map(|(_, &g)| g).collect();
+    let (full, base) = (group, kc);
+    let (kc, group) = at_level(kc, group, top, &used);
+    if !fresh && std::ptr::eq(group, full) && base.plans.low(top).is_some() && full.low(top, &[]).is_some() {
+        return Err(shape("rotate_grid", format!("a reused ModUp at top {top} with a step outside the level keys")));
+    }
     let mut key = Vec::with_capacity(steps.len());
-    for &st in steps {
-        let g = pc_core::galois::rotation_galois(st, lay.n)?;
-        key.push(if g == 1 { None } else { Some(key_index(group, g)?) });
+    for (s, &g) in gal.iter().enumerate() {
+        // (a level table may leave out a step no output takes)
+        key.push(if g == 1 || !outs.iter().any(|o| o.1 == s) { None } else { Some(key_index(group, g)?) });
     }
     for (c, s, o) in outs.iter_mut() {
         if *c >= k || *s >= steps.len() || o.k() != 1 || o.buf.lay != lay {
             return Err(shape("rotate_grid", format!("output of input {c}, step {s}: {k} inputs, {} steps, one ciphertext each", steps.len())));
         }
-        o.meta = sh.rotate(&xs[*c].meta, steps[*s]).out;
+        o.meta = if steps[*s] == CONJ { sh.conjugate(&xs[*c].meta).out } else { sh.rotate(&xs[*c].meta, steps[*s]).out };
         if key[*s].is_none() {
             ew(ctx, &ex.compute, Ew::Copy, View::of(&o.buf, 0), View::of(&xs[*c].buf, 0), None, lay.rs_q(top), 1, 2)?;
         }
@@ -602,16 +655,23 @@ pub fn rotate_grid<W: DevWord, M: DevStrategy<W>>(
         dots(ctx, ex, kc, group, live[j].0, m, k, top, io)?;
         // a key whose k outputs (inputs 0..k, one each) lie in consecutive slots takes the ModDown's last step in the
         // conversion NTT's epilogue, written straight into them (no correction stored, no element-wise pass)
-        let heads: Vec<Option<View>> = live[j..j + m].iter().map(|&(r, _)| grid_head(outs, &key, r, k)).collect();
+        let each = if grid_group() && m * k > 1 && m * k <= pc_kernels::NTT_EOUTS { grid_each(outs, &key, &live[j..j + m], k) } else { None };
+        let heads: Vec<Option<View>> = live[j..j + m].iter().map(|&(r, _)| if each.is_some() { None } else { grid_head(outs, &key, r, k) }).collect();
         let join = join_of!(ex);
+        if let Some(to) = each {
+            ks::moddown_conv_coef(ctx, &ex.compute, kc.plans, &mut ex.ks.ext, &mut ex.ks.conv, m * k, top)?;
+            join.wait(&ex.compute, true)?;
+            ks::moddown_conv_each(ctx, &ex.compute, kc.plans, &ex.ks.ext, &mut ex.ks.conv, 0, &to, top)?;
+            GRID_GROUPED.fetch_add(to.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            j += m;
+            continue;
+        }
         if heads.iter().all(Option::is_none) {
             ks::moddown_conv_j(ctx, &ex.compute, kc.plans, &mut ex.ks.ext, &mut ex.ks.conv, m * k, top, join)?;
         } else {
             // the special rows only up to the conversion; the forked Q-row dot joins before the epilogues read ext
             ks::moddown_conv_coef(ctx, &ex.compute, kc.plans, &mut ex.ks.ext, &mut ex.ks.conv, m * k, top)?;
-            if let Some(e) = join {
-                ex.compute.wait(e)?;
-            }
+            join.wait(&ex.compute, true)?;
             for (t, h) in heads.iter().enumerate() {
                 ks::moddown_conv_out(ctx, &ex.compute, kc.plans, &ex.ks.ext, &mut ex.ks.conv, t * k, k, *h, top)?;
             }
@@ -623,13 +683,27 @@ pub fn rotate_grid<W: DevWord, M: DevStrategy<W>>(
             for (c, s, o) in outs.iter_mut() {
                 if key[*s] == Some(r) {
                     let e = t * k + *c;
-                    ew(ctx, &ex.compute, Ew::SubMulPinv(top), View::of(&o.buf, 0), View::of(&ex.ks.ext, e), Some(View::of(&ex.ks.conv, e)), lay.rs_q(top), 1, 2)?;
+                    ew(ctx, &ex.compute, Ew::SubMul(kc.plans.p_inv(ctx, top)?), View::of(&o.buf, 0), View::of(&ex.ks.ext, e), Some(View::of(&ex.ks.conv, e)), lay.rs_q(top), 1, 2)?;
                 }
             }
         }
         j += m;
     }
     Ok(())
+}
+
+/// The outputs of the keys `live` (key index, step) of a rotation grid, key by key and input by input: Some when every key
+/// has exactly one output per input `c < k`.
+fn grid_each<W: DevWord>(outs: &[(usize, usize, &mut Ct<'_, W>)], key: &[Option<usize>], live: &[(usize, usize)], k: usize) -> Option<Vec<View>> {
+    let mut at: Vec<Option<View>> = vec![None; live.len() * k];
+    for (c, s, o) in outs {
+        if let Some(t) = live.iter().position(|l| key[*s] == Some(l.0)) {
+            if at[t * k + *c].replace(View::of(&o.buf, 0)).is_some() {
+                return None;
+            }
+        }
+    }
+    at.into_iter().collect()
 }
 
 /// The outputs of key `r` in a rotation grid as one view: Some when they are exactly one per input `c < k`, in
@@ -712,6 +786,11 @@ fn rotate_sum_core<W: DevWord, M: DevStrategy<W>>(
     }
     if keys.is_empty() {
         return Err(shape("rotate_sum", "no steps"));
+    }
+    let gal: Vec<u64> = keys.iter().map(|&r| group.galois[r]).collect();
+    let (kc, group) = at_level(kc, group, top, &gal);
+    for (r, &g) in keys.iter_mut().zip(&gal) {
+        *r = key_index(group, g)?;
     }
     let lay = ctx.lay;
     let rs = lay.rs_qp(top);
@@ -857,12 +936,111 @@ pub fn rotate_sum_batch<W: DevWord, M: DevStrategy<W>>(
     Ok(())
 }
 
+/// `PC_ROTACC_K=<n>` (default 0 = off; at most 16): a rotation accumulation runs the ModUps of up to n of its inputs in one
+/// launch per stage, then their inner products summed in one launch. Same words, one-digit levels, u32.
+pub fn rotacc_k() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PC_ROTACC_K").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&k| k > 1).map_or(0, |k| k.min(pc_kernels::PAIRS_MAX)))
+}
+
+static GROUPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Key switches that ran grouped (`rotacc_k`) since the process started.
+pub fn acc_grouped() -> u64 {
+    GROUPED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// PC_ROTACC_K on and not one key switch grouped so far, at the end of a program that has rotation accumulations: one
+/// line, once per process.
+pub fn warn_ungrouped(label: &str) {
+    static SAID: std::sync::Once = std::sync::Once::new();
+    if rotacc_k() > 0 && acc_grouped() == 0 {
+        SAID.call_once(|| eprintln!("[perseus] PC_ROTACC_K={} grouped nothing: {label}'s rotation sums ran one by one (needs one-digit levels, 32-bit words, keys in one stored form, inputs in the bound slots)", rotacc_k()));
+    }
+}
+
+/// Where the inputs of one `rotate_acc` lie, for an INTT that reads all of them (setup): input j is `at[j]` limbs past the
+/// lowest one.
+pub struct AccSrc<'a> {
+    top: usize,
+    at: Vec<usize>,
+    soff: pc_cuda::ConstBuf<'a, u32>,
+}
+
+impl<'a> AccSrc<'a> {
+    /// `at`: the inputs' limb offsets from any common base.
+    pub fn new<S: pc_cuda::Lane>(arena: &'a pc_cuda::Arena, s: &pc_cuda::Stream<S>, lay: &crate::poly::Layout, top: usize, at: &[usize]) -> Result<Self> {
+        let lo = at.iter().min().copied().unwrap_or(0);
+        let at: Vec<usize> = at.iter().map(|a| a - lo).collect();
+        let c1 = lay.poly_words() / lay.n;
+        let soff: Vec<u32> = at.iter().flat_map(|&a| (0..=top).map(move |t| (a + c1 + t) as u32)).collect();
+        Ok(AccSrc { top, at, soff: pc_cuda::ConstBuf::new(arena, "ks.keygroup", s, &soff)? })
+    }
+    /// Arena bytes for `m` inputs of a one-digit level (at most `rows` limbs).
+    pub fn bytes(m: usize, rows: usize) -> usize {
+        pc_cuda::Arena::bytes_for::<u32>(m * rows)
+    }
+    /// The base address when the inputs lie where the table says.
+    fn base<W: DevWord>(&self, xs: &[&Ct<'_, W>], n: usize) -> Option<*const W> {
+        let p: Vec<usize> = xs.iter().map(|x| x.buf.buf.dptr() as usize).collect();
+        let lo = p.iter().min().copied()?;
+        (p.len() == self.at.len() && p.iter().zip(&self.at).all(|(&a, &w)| a - lo == w * n * std::mem::size_of::<W>())).then_some(lo as *const W)
+    }
+}
+
+/// `rotate_acc`'s key switches summed into `ex.ks.ext` by groups of inputs (`rotacc_k`); false = nothing launched (no
+/// plan or table for these inputs, or keys of different forms).
+#[allow(clippy::too_many_arguments)]
+fn acc_groups<W: DevWord, M: DevStrategy<W>>(ctx: &Context<'_, W, M>, ex: &mut Executor<'_, W>, kc: KsCfg<'_, '_>, keys: &[&KeyGroup<'_>], xs: &[&Ct<'_, W>], gal: &[u64], src: &AccSrc<'_>, top: usize) -> Result<bool> {
+    let n = ctx.lay.n;
+    let g = kc.plans.group_max(top, &ex.scratch.buf, &ex.ks.digits);
+    let Some(base) = src.base(xs, n).filter(|_| W::BITS == 32 && g > 1 && xs.len() > 1 && src.top == top) else { return Ok(false) };
+    // every key in one stored form (each may stop at its own limb); keys only some of which store `a` are read from seeds
+    let kp = kc.plans.group_kp(top);
+    let with = |source| -> Result<Option<(Vec<pc_kernels::KsPair>, ks::KeyForm, bool)>> {
+        let mut pairs = Vec::with_capacity(xs.len());
+        let mut first: Option<(ks::KeyForm, bool)> = None;
+        for ((x, k), &e) in xs.iter().zip(keys).zip(gal) {
+            let Some((mut p, f, stored)) = k.pair(key_index(k, e)?, source, n, top, kp) else { return Ok(None) };
+            let (f0, s0) = *first.get_or_insert((f, stored));
+            if (f0.bits, f0.row_words, s0) != (f.bits, f.row_words, stored) {
+                return Ok(None);
+            }
+            let v = View::of(&x.buf, 0);
+            (p.c0, p.c1) = (v.base, v.part::<W>(1).base);
+            pairs.push(p);
+        }
+        Ok(first.map(|(f, s)| (pairs, f, s)))
+    };
+    let found = match with(kc.source)? {
+        None if kc.source == KskSource::Cached => with(KskSource::Regen)?,
+        r => r,
+    };
+    let Some((pairs, form, stored)) = found else { return Ok(false) };
+    let out = View::of(&ex.ks.ext, 0).base;
+    for (i, ps) in pairs.chunks(g).enumerate() {
+        // the previous group's Q rows (aux) are the ones this group adds onto
+        ex.join_aux()?;
+        ks::modup_group(ctx, &ex.compute, kc.plans, &mut ex.ks, &mut ex.scratch.buf, base as *const _, src.soff.dptr_at(i * g * (top + 1))?, ps.len(), top)?;
+        if crate::executor::split_rotations() {
+            ex.fork_aux()?;
+            let dot = |s, rows| ks::dot_pairs(ctx, s, kc.plans, &ex.ks, ps, form, stored, top, rows, out, i > 0);
+            dot(&ex.compute, DotRows::P)?;
+            ex.ks.forked(&ex.aux, |_| dot(&ex.aux, DotRows::Q))?;
+            ex.end_aux()?;
+        } else {
+            ks::dot_pairs(ctx, &ex.compute, kc.plans, &ex.ks, ps, form, stored, top, DotRows::All, out, i > 0)?;
+        }
+    }
+    GROUPED.fetch_add(pairs.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    Ok(true)
+}
+
 /// `out = acc + sum_j sigma_j(xs[j])` (`acc` None: `out` holds it; `gal[j]`: the automorphism, a rotation or the
 /// conjugation, `steps[j]` its step, None = conjugation), the key switches of different inputs summed in the extended
 /// basis (each input's ModUp and inner product, the later products added onto the first's) and ModDowned ONCE onto the
 /// accumulator by the ModDown's epilogue. One input: bit-identical to the key switch and then the add. Several: the
 /// same sum up to the ModDown's rounding (one ModDown and no adds in place of one of each per input). `keys[j]` holds
-/// automorphism j's key; every input single, at one level with `acc`; `out` may be the slot of `acc` or of any input
+/// automorphism j's key; `src`: the inputs' places for grouped key switches (`rotacc_k`; the same words); every input single, at one level with `acc`; `out` may be the slot of `acc` or of any input
 /// (it is written last).
 #[allow(clippy::too_many_arguments)]
 pub fn rotate_acc<W: DevWord, M: DevStrategy<W>>(
@@ -875,26 +1053,23 @@ pub fn rotate_acc<W: DevWord, M: DevStrategy<W>>(
     xs: &[&Ct<'_, W>],
     gal: &[u64],
     steps: &[Option<i64>],
+    src: Option<&AccSrc<'_>>,
     out: &mut Ct<'_, W>,
 ) -> Result<()> {
     if xs.is_empty() || xs.len() != gal.len() || keys.len() != gal.len() || steps.len() != gal.len() {
         return Err(shape("rotate_acc", format!("{} inputs, {} automorphisms, {} key groups", xs.len(), gal.len(), keys.len())));
     }
     let top = top_of(ctx, xs[0])?;
+    // one ModDown for all of them: the level keys only when every input has its own there
+    let low: Vec<_> = keys.iter().zip(gal).map(|(g, &x)| at_level(kc, g, top, &[x])).collect();
+    let all = low.iter().zip(keys).all(|(l, g)| !std::ptr::eq(l.1, *g));
+    let kc = if all { low[0].0 } else { kc };
+    let keys: Vec<&KeyGroup<'_>> = low.iter().zip(keys).map(|(l, &g)| if all { l.1 } else { g }).collect();
     let mut meta = acc.map_or(out.meta, |a| a.meta);
     for (j, x) in xs.iter().enumerate() {
         if x.k() != 1 || out.k() != 1 || top_of(ctx, x)? != top || gal[j] == 1 {
             return Err(shape("rotate_acc", "inputs must be single ciphertexts at one level, no identity"));
         }
-        let r = key_index(keys[j], gal[j])?;
-        // the previous input's Q-row dot (aux) reads the ModUp digits this one overwrites
-        ex.join_aux()?;
-        ks::modup(ctx, &ex.compute, kc.plans, &mut ex.ks, &mut ex.bconv_work, &x.buf, 0, 1, 1, top)?;
-        let mut io = io_of(x, View::of(&ex.ks.ext, 0), 1);
-        if j > 0 {
-            io.c0_mode |= pc_kernels::KS_ACC;
-        }
-        dots(ctx, ex, kc, keys[j], r, 1, 1, top, io)?;
         let y = match steps[j] {
             Some(k) => sh.rotate(&x.meta, k).out,
             None => sh.conjugate(&x.meta).out,
@@ -906,6 +1081,35 @@ pub fn rotate_acc<W: DevWord, M: DevStrategy<W>>(
         None => ks::MdOut::Add,
     };
     let o = View::of(&out.buf, 0);
+    let grouped = match src {
+        Some(t) => acc_groups(ctx, ex, kc, &keys, xs, gal, t, top)?,
+        None => false,
+    };
+    if !grouped {
+        let mut items = Vec::with_capacity(xs.len());
+        for (j, x) in xs.iter().enumerate() {
+            let mut io = io_of(x, View::of(&ex.ks.ext, 0), 1);
+            if j > 0 {
+                io.c0_mode |= pc_kernels::KS_ACC;
+            }
+            items.push(ks::StepItem { group: keys[j], key: key_index(keys[j], gal[j])?, io });
+        }
+        if ks::switch_steps(ctx, ex, kc.plans, kc.source, &items, o, mode, top, crate::executor::split_rotations())? {
+            out.meta = meta;
+            return Ok(());
+        }
+    }
+    for (j, x) in xs.iter().enumerate().filter(|_| !grouped) {
+        let r = key_index(keys[j], gal[j])?;
+        // the previous input's Q-row dot (aux) reads the ModUp digits this one overwrites
+        ex.join_aux()?;
+        ks::modup(ctx, &ex.compute, kc.plans, &mut ex.ks, &mut ex.bconv_work, &x.buf, 0, 1, 1, top)?;
+        let mut io = io_of(x, View::of(&ex.ks.ext, 0), 1);
+        if j > 0 {
+            io.c0_mode |= pc_kernels::KS_ACC;
+        }
+        dots(ctx, ex, kc, keys[j], r, 1, 1, top, io)?;
+    }
     let join = join_of!(ex);
     ks::moddown_sum_to_j(ctx, &ex.compute, kc.plans, &mut ex.ks.ext, 1, 1, &mut ex.ks.conv, o, mode, 1, top, join)?;
     out.meta = meta;

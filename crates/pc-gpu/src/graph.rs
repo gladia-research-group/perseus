@@ -7,14 +7,14 @@
 //! route caches refuse a miss during capture (`CaptureLock`); details: docs/ARCHITECTURE.md "pc-gpu CUDA graphs".
 //! The first call of a key computes its result eagerly (a capture records without executing), then captures;
 //! later calls replay.
-use crate::bts::batch::{BatchKey, BatchSlots, BtsBatch};
-use crate::bts::{BtsCx, BtsRoute};
+use crate::bts::batch::{put, take, BatchKey, BatchSlots, BtsBatch};
+use crate::bts::{BtsCx, BtsRoute, RouteKind};
 use crate::context::{DevStrategy, DevWord};
 use crate::ct::Ct;
 use crate::error::{shape, Error, Result};
 use crate::poly::Layout;
 use pc_cuda::{Arena, Compute, GraphExec, Stream};
-use pc_shadow::CtMeta;
+use pc_shadow::{CtMeta, Route};
 use std::time::Instant;
 
 /// A cache a refresh fills on demand: locked while a capture runs, watched for evictions.
@@ -210,5 +210,198 @@ impl<'a, W: DevWord> BtsGraphs<'a, W> {
         self.stats.captures += 1;
         self.entries.push(Entry { key, exec, out, lease });
         Ok(Served::Captured)
+    }
+}
+
+/// PC_BTS_GRAPHS (read once; off by default): the single refreshes of a program that is issued eagerly run from graphs of
+/// their own (`RefreshGraphs`). `1`: up to 256 of them, `<n>` > 1: up to n.
+pub fn refresh_graphs() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("PC_BTS_GRAPHS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(0) {
+        1 => 256,
+        n => n,
+    })
+}
+
+/// Level, degree, scale (bits) and slots of a refresh's input.
+type RefreshKey = (u32, u8, u64, u32);
+
+/// PC_BTS_GRAPHS_CHECK=1 (diagnostic): every replay also runs eagerly from the same input; differing words are an error.
+fn refresh_check() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PC_BTS_GRAPHS_CHECK").is_ok_and(|v| v.trim() == "1"))
+}
+
+struct Refresh {
+    route: Route,
+    key: RefreshKey,
+    exec: GraphExec,
+    out: CtMeta,
+}
+
+/// Graphs of single refreshes inside an eagerly issued program. A block's own constants change with the token, a refresh's
+/// follow from its route and its input's metadata, so one graph per such key serves every block and token. The input is
+/// copied into one fixed ciphertext, refreshed there and copied out: the same launches on the same words.
+///
+/// What a graph bakes besides that buffer: constant-ring units (leased, never returned while the graph lives) and the
+/// entries of the on-demand caches (`locks`). An eviction from one of them rebuilds an entry some graph may read, so the
+/// first one seen drops every graph and the refreshes run eagerly from then on: size the caches for every key.
+pub struct RefreshGraphs {
+    list: Vec<Refresh>,
+    cap: usize,
+    /// the caches' evictions at the first call; the stream the graphs were captured on; the fixed buffer
+    base: Option<(u64, pc_cuda::RawStream, *const std::ffi::c_void)>,
+    lease: Vec<usize>,
+    /// no further captures (table full, memory, ring); no graphs at all
+    full: bool,
+    off: bool,
+    /// keys whose landing does not follow from the input's metadata: always eager
+    skip: Vec<(Route, RefreshKey)>,
+    /// Set while whole blocks replay from graphs of their own (their eager first run needs none of these).
+    pub paused: bool,
+    pub stats: GraphStats,
+    /// Refreshes left to the caller while switched on.
+    pub eager: usize,
+}
+
+impl RefreshGraphs {
+    pub fn new(cap: usize) -> Self {
+        RefreshGraphs { list: Vec::new(), cap, base: None, lease: Vec::new(), full: false, off: cap == 0, skip: Vec::new(), paused: false, stats: GraphStats::default(), eager: 0 }
+    }
+    pub fn len(&self) -> usize {
+        self.list.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    fn say(&self, what: &str) {
+        eprintln!("[bts graphs] {what}; {} graphs, {} replays, {} eager", self.list.len(), self.stats.replays, self.eager);
+    }
+
+    /// Drop every graph (after the lane drained), return their constants.
+    pub fn clear<W: DevWord, M: DevStrategy<W>>(&mut self, cx: &mut BtsCx<'_, '_, W, M>) -> Result<()> {
+        cx.ex.compute.sync()?;
+        self.list.clear();
+        cx.ops.ring.release(&std::mem::take(&mut self.lease));
+        Ok(())
+    }
+
+    /// `x` = the refresh of `src` (None: of `x` itself) on `r` through the fixed buffer `slot` (one that nothing else holds
+    /// words in across this call). False: not done, the caller runs the route itself.
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh<'a, W: DevWord, M: DevStrategy<W>>(&mut self, r: &dyn BtsRoute<'a, W, M>, cx: &mut BtsCx<'_, 'a, W, M>, slot: &mut Ct<'a, W>, src: Option<&Ct<'a, W>>, x: &mut Ct<'a, W>, route: &Route, locks: &[&dyn CaptureLock]) -> Result<bool> {
+        let lay = cx.ctx.lay;
+        let fits = |c: &Ct<'a, W>| c.k() == 1 && c.buf.lay == lay;
+        // under a block's own capture the refresh is part of that graph; SPRU holds state of its own
+        if self.off || self.paused || !fits(x) || !src.map_or(true, fits) || matches!(r.kind(), RouteKind::Spru { .. }) || cx.ops.ring.leasing() {
+            return Ok(false);
+        }
+        let evictions = locks.iter().map(|l| l.evictions()).sum::<u64>();
+        let here = (cx.ex.compute.raw(), slot.buf.buf.vptr());
+        let &mut (ev, stream, buf) = self.base.get_or_insert((evictions, here.0, here.1));
+        if evictions != ev {
+            self.clear(cx)?;
+            self.stats.invalidations += 1;
+            self.off = true;
+            self.say("a cached stage was evicted (raise --stc-cache): off");
+            return Ok(false);
+        }
+        let m = src.map_or(x.meta, |c| c.meta);
+        let key = (m.level, m.deg, m.nf.to_bits(), m.slots);
+        let at = self.list.iter().position(|e| e.route == *route && e.key == key);
+        if (stream, buf) != here || (at.is_none() && (self.full || self.list.len() >= self.cap || self.skip.contains(&(*route, key)))) {
+            self.eager += 1;
+            return Ok(false);
+        }
+        // work forked off compute may still use the workspaces, and a graph waits for compute's tail only
+        cx.ex.join_aux()?;
+        slot.buf.k = 1;
+        slot.meta = m;
+        put(cx.ctx, &cx.ex.compute, slot, 0, src.unwrap_or(x))?;
+        let landing = |out: CtMeta| CtMeta { tag: r.landing(cx.sh, &m, route).map_or(out.tag, |l| l.tag), ..out };
+        if let Some(e) = at.and_then(|i| self.list.get(i)) {
+            let words = |cx: &BtsCx<'_, 'a, W, M>, c: &Ct<'a, W>, m: &CtMeta| -> Result<[Vec<W>; 2]> {
+                let rows: Vec<usize> = (0..=pc_shadow::meta::top_limb(cx.ctx.shape, m.level)? as usize).collect();
+                Ok([c.buf.download_rows(&cx.ex.compute, 0, 0, &rows)?, c.buf.download_rows(&cx.ex.compute, 0, 1, &rows)?])
+            };
+            let want = if refresh_check() {
+                r.run(cx, std::slice::from_mut(slot), route)?;
+                cx.ex.join_aux()?;
+                let w = words(cx, slot, &e.out)?;
+                slot.meta = m;
+                put(cx.ctx, &cx.ex.compute, slot, 0, src.unwrap_or(x))?;
+                Some(w)
+            } else {
+                None
+            };
+            e.exec.launch(&cx.ex.compute)?;
+            if want.is_some_and(|w| words(cx, slot, &e.out).map_or(true, |g| g != w)) {
+                return Err(shape("refresh graph", format!("PC_BTS_GRAPHS_CHECK: {:?} at level {}: a replay's words differ from its eager run's", r.kind(), m.level)));
+            }
+            take(cx.ctx, &cx.ex.compute, x, slot, 0, landing(e.out))?;
+            self.stats.replays += 1;
+            return Ok(true);
+        }
+        r.run(cx, std::slice::from_mut(slot), route)?;
+        cx.ex.join_aux()?;
+        let out = slot.meta;
+        take(cx.ctx, &cx.ex.compute, x, slot, 0, out)?;
+        self.eager += 1;
+        if landing(out) != out {
+            self.skip.push((*route, key));
+            return Ok(true);
+        }
+        // the caches moved under this refresh: the next call sees it
+        if locks.iter().map(|l| l.evictions()).sum::<u64>() != ev {
+            return Ok(true);
+        }
+        let reserve = std::env::var("PC_GRAPH_RESERVE_GB").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0);
+        if !cx.ex.compute.is_host() && pc_cuda::device::mem_info_current().is_ok_and(|(free, _)| (free as f64) < reserve * 1e9) {
+            self.full = true;
+            self.say(&format!("under {reserve} GB of device memory free: no more captures"));
+            return Ok(true);
+        }
+        let t = Instant::now();
+        slot.meta = m;
+        cx.ops.ring.lease_begin(&cx.ex.compute)?;
+        locks.iter().for_each(|l| l.set_locked(true));
+        let sp: *const Stream<Compute> = &cx.ex.compute;
+        let got = capture(sp, || {
+            r.run(cx, std::slice::from_mut(slot), route)?;
+            cx.ex.join_aux()
+        });
+        locks.iter().for_each(|l| l.set_locked(false));
+        let lease = cx.ops.ring.lease_end(&cx.ex.compute)?;
+        let landed = slot.meta;
+        match got {
+            Ok((exec, ())) if landed == out => {
+                self.lease.extend(lease);
+                self.list.push(Refresh { route: *route, key, exec, out });
+                self.stats.captures += 1;
+                self.stats.capture_ms += t.elapsed().as_secs_f64() * 1e3;
+                if std::env::var_os("PC_GRAPH_LOG").is_some() {
+                    let free = pc_cuda::device::mem_info_current().map_or(-1.0, |f| f.0 as f64 / 1e9);
+                    let nodes = self.list.last().map_or(0, |e| e.exec.nodes());
+                    self.say(&format!("captured {:?} level {} deg {} ({nodes} nodes, {:.0} ms), constants {:?} units, device free {free:.2} GB", r.kind(), m.level, m.deg, t.elapsed().as_secs_f64() * 1e3, cx.ops.ring.leased_units()));
+                }
+                Ok(true)
+            }
+            Ok(_) => {
+                cx.ops.ring.release(&lease);
+                Err(shape("refresh graph", format!("captured refresh lands at {landed:?}, its eager run at {out:?}")))
+            }
+            Err(e) => {
+                cx.ops.ring.release(&lease);
+                let s = e.to_string();
+                let known = matches!(&e, Error::Cuda(pc_cuda::Error::Cuda { code: 2, .. } | pc_cuda::Error::GraphTooLarge { .. })) || s.contains("OpsCfg::const_slots") || s.contains("while locked");
+                if !known {
+                    return Err(e);
+                }
+                self.full = true;
+                self.say(&format!("not captured ({s}): no more captures"));
+                Ok(true)
+            }
+        }
     }
 }

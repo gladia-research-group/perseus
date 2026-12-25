@@ -21,3 +21,23 @@ extern "C" unsigned long long* pc_stamp_alloc(size_t n) {
     }
     return (unsigned long long*)p;
 }
+
+// PC_FORK_SOLID: an empty plain launch. It starts when every grid before it on the stream is complete, whatever those let
+// start early, and lets nothing start early itself: an event recorded behind it stands for finished work.
+__global__ void pc_solid_k() {}
+extern "C" int pc_solid(void* stream) {
+    pc_solid_k<<<1, 1, 0, (cudaStream_t)stream>>>();
+    return (int)cudaGetLastError();
+}
+
+// PC_FORK_DELAY: one thread that holds its stream for `us` microseconds (a test: a join that is honoured does not notice).
+__global__ void pc_spin_k(unsigned us) {
+    unsigned long long t0, t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t0));
+    do asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    while (t - t0 < 1000ull * us);
+}
+extern "C" int pc_spin(unsigned us, void* stream) {
+    pc_spin_k<<<1, 1, 0, (cudaStream_t)stream>>>(us);
+    return (int)cudaGetLastError();
+}

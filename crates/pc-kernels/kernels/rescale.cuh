@@ -133,16 +133,16 @@ __global__ void __launch_bounds__(256) cols_rs(NttArgs T, RescaleArgs A) {
 
 // cols_rs at u32 with the column pass of ntt_fwd_cols_d: the prime's twiddle pairs 1..255 staged in shared memory
 // before the wait on rescale_prep, ALU addressing (the same words)
-template <class MM, int L>
-__global__ void __launch_bounds__(256) cols_rs_d(NttArgs T, RescaleArgs A) {
+template <class MM, int L, int CB = 16>
+__global__ void __launch_bounds__(16 * CB) cols_rs_d(NttArgs T, RescaleArgs A) {
     using W = uint32_t;
-    __shared__ W s[256 * 16];
+    __shared__ W s[256 * CB];
     __shared__ uint2 st[256];
     pdl_trigger();
     const int row = blockIdx.y;
     const int r = T.rprime[row];
-    st[threadIdx.x] = ntt::tw2((const W*)T.fw + (size_t)r * N, (const W*)T.fws + (size_t)r * N, threadIdx.x);
-    W* const base = (W*)T.base + (size_t)T.roff[row] * N + blockIdx.x * 16;
+    if (CB <= 16 || threadIdx.x < 256) st[threadIdx.x] = ntt::tw2((const W*)T.fw + (size_t)r * N, (const W*)T.fws + (size_t)r * N, threadIdx.x);
+    W* const base = (W*)T.base + (size_t)T.roff[row] * N + blockIdx.x * CB;
     const W* ya = base + (size_t)(A.top - r) * N;
     const W* yp = base + (size_t)(A.top - 1 - r) * N;
     const PrimeConst& pq = A.pr[r];
@@ -152,7 +152,7 @@ __global__ void __launch_bounds__(256) cols_rs_d(NttArgs T, RescaleArgs A) {
     const W ha = (W)A.pr[A.top].p >> 1, hb = (W)A.pr[A.top - 1].p >> 1;
     const W av = ((const W*)A.A)[r], as = ((const W*)A.As)[r], bv = ((const W*)A.B)[r], bs = ((const W*)A.Bs)[r];
     const W qam = ((const W*)A.qam)[r], qbm = ((const W*)A.qbm)[r];
-    const uint32_t c = threadIdx.x & 15, g = threadIdx.x >> 4;
+    const uint32_t c = threadIdx.x % CB, g = threadIdx.x / CB;
     W x[16];
     pdl_wait();
 #pragma unroll
@@ -177,10 +177,10 @@ __global__ void __launch_bounds__(256) cols_rs_d(NttArgs T, RescaleArgs A) {
             }
     }
 #pragma unroll
-    for (int j = 0; j < 16; ++j) s[(g + 16 * j) * 16 + c] = x[j];
+    for (int j = 0; j < 16; ++j) s[(g + 16 * j) * CB + c] = x[j];
     __syncthreads();
 #pragma unroll
-    for (int u = 0; u < 16; ++u) x[u] = s[(16 * g + u) * 16 + c];
+    for (int u = 0; u < 16; ++u) x[u] = s[(16 * g + u) * CB + c];
 #pragma unroll
     for (int sg = 0; sg < 4; ++sg) {
         const int h = 8 >> sg, m = 16 << sg;
@@ -195,11 +195,20 @@ __global__ void __launch_bounds__(256) cols_rs_d(NttArgs T, RescaleArgs A) {
     for (int u = 0; u < 16; ++u) *ntt::boff(base, ((16 * g + u) * 256 + c) << 2) = x[u];
 }
 
+// the column pass of m of its rows, on 16- or 32-column blocks (PC_TUNE_COLS32)
+template <class MM, int L>
+void launch_cols_rs(const NttArgs& b, const RescaleArgs& R, int m, cudaStream_t s) {
+    if (cols32(m, 4)) ntt::launch_pdl_t(cols_rs_d<MM, L, 32>, dim3(8, m), 512, s, b, R);
+    else ntt::launch_pdl(cols_rs_d<MM, L>, dim3(16, m), s, b, R);
+}
+
 template <class W, class MM>
 int fwd_l(const RescaleNttArgs* a, cudaStream_t s) {
     const RescaleArgs& R = a->rs;
     const NttArgs& T = a->ntt;
-    if (R.ndrop != 2 || T.soff || T.epi < 0 || T.epi > 3 || (T.epi && (!T.eout || !T.ex || !T.es || !T.ess))) return -1;
+    if (R.ndrop != 2 || T.soff) return -1;
+    const bool each = T.epi == 4;
+    if (each ? sizeof(W) != 4 || !ntt::epi_each_ok(T) : T.erows > 0 || T.epi < 0 || T.epi > 3 || (T.epi && (!T.eout || !T.ex || !T.es || !T.ess))) return -1;
     {
         cudaLaunchConfig_t cfg = {};
         cfg.gridDim = dim3(N / BX, 1, 2 * R.K);
@@ -217,19 +226,29 @@ int fwd_l(const RescaleNttArgs* a, cudaStream_t s) {
     b.xnum = max(T.xnum, 1);
     // the transform's lazy level (ntt::fwd): 2 when every prime < 2^28; the row pass by programmatic dependent launch
     const int lz = ntt::LAZY<W, 1> ? T.lazy : 0;
-    const int ch = T.chunk > 0 ? T.chunk : T.nrows;
+    const int ch = ntt_chunk(T.chunk, T.nrows);
     for (int i = 0; i < T.nrows; i += ch) {
         const int m = min(ch, T.nrows - i);
         b.roff = T.roff + i;
+        b.chunk = ntt::trig();
         b.rprime = T.rprime + i;
+        b.erow0 = T.erow0 + i;
+        if constexpr (sizeof(W) == 4) {
+            if (each) {
+                if (lz >= 2) launch_cols_rs<MM, 2>(b, R, m, s), ntt::fwd_rows_each<2>(b, m, s);
+                else if (lz) launch_cols_rs<MM, 1>(b, R, m, s), ntt::fwd_rows_each<1>(b, m, s);
+                else ntt::launch_pdl(cols_rs<W, MM, 0>, dim3(16, m), s, b, R), ntt::fwd_rows_each<0>(b, m, s);
+                continue;
+            }
+        }
         if constexpr (sizeof(W) == 4) {
             if (lz >= 1) {
                 if (lz >= 2) {
-                    ntt::launch_pdl(cols_rs_d<MM, 2>, dim3(16, m), s, b, R);
-                    ntt::launch_pdl_t(ntt::ntt_fwd_rows_d<2>, dim3(256 / ntt::ROWS_D, m), 32 * ntt::ROWS_D, s, b);
+                    launch_cols_rs<MM, 2>(b, R, m, s);
+                    if (T.nrows > ch || !ntt::launch_pair<2, false>(b, m, s)) ntt::fwd_rows_x<2>(b, m, s);
                 } else {
-                    ntt::launch_pdl(cols_rs_d<MM, 1>, dim3(16, m), s, b, R);
-                    ntt::launch_pdl_t(ntt::ntt_fwd_rows_d<1>, dim3(256 / ntt::ROWS_D, m), 32 * ntt::ROWS_D, s, b);
+                    launch_cols_rs<MM, 1>(b, R, m, s);
+                    ntt::fwd_rows_x<1>(b, m, s);
                 }
                 continue;
             }

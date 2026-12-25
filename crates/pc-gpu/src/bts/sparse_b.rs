@@ -53,7 +53,7 @@ pub struct SparseBCfg {
 
 impl SparseBCfg {
     pub fn n32(slots: u32, raise_drop: u32) -> Self {
-        SparseBCfg { slots, raise_drop, cts0_t: 12, raise_k: pc_core::bts_setup::EVALMOD_K, acc_bstep: 4, b_step: 0, k_max: 8, ks_source: KskSource::Regen, lt_tails: true, em_fuse_rescale: false, evalmod_k: pc_core::bts_setup::SPARSE_B_K, em_coeffs: Vec::new(), em_da: SPARSE_B_DA_ITS, merge_s2d: false }
+        SparseBCfg { slots, raise_drop, cts0_t: 12, raise_k: pc_core::bts_setup::EVALMOD_K, acc_bstep: 4, b_step: 0, k_max: 8, ks_source: crate::ks::key_source("ks"), lt_tails: true, em_fuse_rescale: false, evalmod_k: pc_core::bts_setup::SPARSE_B_K, em_coeffs: Vec::new(), em_da: SPARSE_B_DA_ITS, merge_s2d: false }
     }
 
     /// The EvalMod series' Paterson-Stockmeyer plan for `evalmod_k`.
@@ -263,6 +263,13 @@ impl<'a, W: DevWord> SparseBPrecomp<'a, W> {
         EvalModPlan::<W>::table_bytes(st, lay, input, &cfg.em_series()?, cfg.em_da, cfg.k_max)
     }
 
+    /// Bytes the level relinearization keys `levels` add to the variant's tables (`EvalModPlan::level_table_bytes`;
+    /// `bytes` leaves them out).
+    pub fn level_table_bytes(chain: &Chain, st: &ScaleTables, cfg: &SparseBCfg, levels: &[crate::keys::LevelRelinSpec]) -> Result<usize> {
+        let em_in = Self::tops(chain, st, cfg)?.1;
+        EvalModPlan::<W>::level_table_bytes(chain, st, em_in, &cfg.em_series()?, cfg.em_da, cfg.k_max, levels, crate::ks::key_source("relin") == crate::ks::KskSource::Cached)
+    }
+
     fn lt_geom(g: &SparseBGeom) -> LtGeom {
         LtGeom { b: g.b_step as usize, g: g.g_step as usize, stride: 1, npts: g.s as usize, offset: 0 }
     }
@@ -332,7 +339,7 @@ impl<'a, W: DevWord> SparseBPrecomp<'a, W> {
         mark("cts", &mut parts);
         let cts_acc = AccRounds::new(arena, s, n, keys, stage, r_cts)?;
         mark("cts_acc", &mut parts);
-        let mut em = EvalModPlan::new(arena, s, ctx, EmMode::Real, em_in, &cfg.em_series()?, cfg.em_da, keys.conj()?, keys.relin()?, stage, cfg.k_max, KskSource::Regen)?;
+        let mut em = EvalModPlan::new(arena, s, ctx, EmMode::Real, em_in, &cfg.em_series()?, cfg.em_da, keys.conj()?, keys.relin()?, stage, cfg.k_max, crate::ks::key_source("relin"))?;
         em.fuse_rescale = cfg.em_fuse_rescale;
         // level relinearization keys: only when the key ring carries them
         em.attach_level_keys(arena, s, ctx, keys, stage)?;

@@ -5,6 +5,7 @@
 // u32 words) runs a kernel of that body alone.
 #pragma once
 #include "arith.cuh"
+#include "tune.cuh"
 
 namespace pc {
 namespace bconv {
@@ -53,7 +54,8 @@ __host__ __device__ __forceinline__ uint64_t centre_u(int ns, int idx) {
 
 // NS > 0: every job of the launch path has exactly NS sources (a compile-time count: no predicated source steps)
 // EXM: 0 plain jobs, 1 exact jobs, 2 either (J.exact at run time)
-template <class W, class MM, int NS, int EXM>
+// BT: threads (coefficients) of the block
+template <class W, class MM, int NS, int EXM, int BT = BX>
 __device__ __forceinline__ void bconv_body(const BconvJob& J, const W* __restrict__ src, W* __restrict__ dst,
                                            const W* __restrict__ pool, const PrimeConst* __restrict__ pr) {
     W* const sm = (W*)sh_m;
@@ -78,7 +80,7 @@ __device__ __forceinline__ void bconv_body(const BconvJob& J, const W* __restric
     // (R = 2^32 mod p, Rs = floor(R 2^32 / p), m = floor(2^32 / p)) from shared memory: the same canonical residue
     // (not the dispatch kernels' exact jobs: measured slower there)
     const bool fast = sizeof(W) == 4 && J.split && (EXM != 2 || !J.exact);
-    for (int x = threadIdx.x; x < ns * TG; x += BX) {
+    for (int x = threadIdx.x; x < ns * TG; x += BT) {
         const int i = x / TG, k = x % TG;
         sm[x] = k < nt ? M[i * J.ntgt + t0 + k] : (W)0;
     }
@@ -104,7 +106,7 @@ __device__ __forceinline__ void bconv_body(const BconvJob& J, const W* __restric
     __syncthreads();
     // the predecessor's rows (the INTT's) are read from here on; the job tables above are setup constants
     pdl_wait();
-    const int idx = blockIdx.x * BX + threadIdx.x;
+    const int idx = blockIdx.x * BT + threadIdx.x;
     W y[NY];
     double v = 0.0;
 #pragma unroll
@@ -225,6 +227,139 @@ __global__ void __launch_bounds__(BX, 12) bconv_exact_kernel12(const W* __restri
                                                                const W* __restrict__ pool, const PrimeConst* __restrict__ pr) {
     pdl_trigger();
     bconv_body<W, MM, NS, 1>(jobs[blockIdx.z], src, dst, pool, pr);
+}
+
+// The conversion with its quotients in doubles (u32 words, split jobs; PC_TUNE_BCONV_FP = 2). A target's sum
+// S = sum_i y_i m_i is needed mod p only: r = S - Q p with Q = round(S / p) fits in 32 bits, so S and Q p are taken mod
+// 2^32 (one low product each) and Q = round(sum_i y_i (m_i / p)) from doubles. The estimate is within 2^-14 of S / p
+// (below 2^34, at most 18 roundings and the stored quotients' own), so r lies in (-0.51 p, 0.51 p) and one conditional
+// addition gives the canonical residue: the words of `bconv_body`. Per source and target one 32 x 32 -> 64 product
+// becomes a low product and a double multiply-add, which sm_100 issues on another pipe at the full double rate; the
+// reduction's two high products go. The exact jobs' u is the source-order double estimate itself, and u (p - B mod p)
+// joins the sum as one more source.
+template <class MM, int NS, int EXM>
+__device__ __forceinline__ void bconv_body_f(const BconvJob& J, const uint32_t* __restrict__ src, uint32_t* __restrict__ dst,
+                                             const uint32_t* __restrict__ pool, const PrimeConst* __restrict__ pr) {
+    using W = uint32_t;
+    constexpr int NT = NS + (EXM ? 1 : 0);  // terms of a target's sum
+    __shared__ __align__(16) double sd[NT * TG];
+    __shared__ __align__(16) double srb[NS];
+    W* const sm = (W*)sh_m;  // room for 32 rows of u32 words
+    const int per = (((int)J.ntgt + (int)gridDim.y - 1) / (int)gridDim.y + 3) & ~3;
+    const int t0 = blockIdx.y * per;
+    if (t0 >= (int)J.ntgt) return;
+    const int nt = min(per, (int)J.ntgt - t0);
+    const W* P = pool + J.pool_off;
+    const W* srow = P;
+    const W* sprime = P + NS;
+    const W* pre = P + 2 * NS;
+    const W* trow = P + 3 * NS;
+    const W* tprime = trow + J.ntgt;
+    const W* M = tprime + J.ntgt;
+    const W* rbw = M + NS * J.ntgt;
+    while ((uintptr_t)rbw & 7) ++rbw;
+    const double* rb = (const double*)rbw;
+    const W* bmod = (const W*)(rb + NS);
+    {
+        const int k = threadIdx.x % TG;
+        const bool in = k < nt;
+        const W p = (W)pr[tprime[t0 + (in ? k : 0)]].p;
+        const double pinv = 1.0 / (double)p;
+        for (int x = threadIdx.x; x < NT * TG; x += BX) {
+            const int i = x / TG;
+            const W m = !in ? (W)0 : i < NS ? M[i * J.ntgt + t0 + k] : (W)(p - bmod[t0 + k]);
+            sm[x] = m;
+            sd[x] = (double)m * pinv;
+        }
+        if (threadIdx.x < TG) sk[k] = make_uint4(p, in ? (uint32_t)trow[t0 + k] : 0u, 0u, 0u);
+        if (EXM && threadIdx.x < NS) srb[threadIdx.x] = rb[threadIdx.x];
+    }
+    __syncthreads();
+    pdl_wait();
+    const int idx = blockIdx.x * BX + threadIdx.x;
+    constexpr double TWO52 = 4503599627370496.0;
+    W y[NT];
+    double yd[NT];
+#pragma unroll
+    for (int i = 0; i < NS; ++i) {
+        const W x = src[(size_t)(J.src_off + srow[i]) * N + idx];
+        y[i] = J.prescaled ? x : MM::mul(x, pre[i], pr[sprime[i]]);
+        yd[i] = __hiloint2double(0x43300000, (int)y[i]) - TWO52;
+    }
+    if constexpr (EXM != 0) {
+        W u;
+        if (J.exact == 2) {
+            u = (W)centre_u(NS, idx);
+        } else {
+            double v = 0.0;
+#pragma unroll
+            for (int i = 0; i < NS; ++i) v = __fma_rn(yd[i], srb[i], v);
+            u = (W)floor(v + 0.5);
+        }
+        y[NS] = u;
+        yd[NS] = (double)u;
+    }
+    for (int k = 0; k < nt; k += 4) {
+        W a[4] = {0, 0, 0, 0};
+        double Q[4] = {0.0, 0.0, 0.0, 0.0};
+#pragma unroll
+        for (int i = 0; i < NT; ++i) {
+            const V4<W> m = load4<W>(sm + i * TG + k);
+            const double2 d0 = *(const double2*)(sd + i * TG + k), d1 = *(const double2*)(sd + i * TG + k + 2);
+            const double d[4] = {d0.x, d0.y, d1.x, d1.y};
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                a[e] += y[i] * m.v[e];
+                Q[e] = __fma_rn(yd[i], d[e], Q[e]);
+            }
+        }
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            if (k + e < nt) {
+                const uint4 c = sk[k + e];  // p, row
+                const W r = a[e] - (W)__double2loint(__dadd_rn(Q[e], 1.5 * TWO52)) * c.x;  // in (-0.51 p, 0.51 p) mod 2^32
+                dst[(size_t)(J.dst_off + c.y) * N + idx] = min(r, r + c.x);
+            }
+        }
+    }
+}
+// a job's body by its number of sources: the loop above runs 16 predicated steps for any count but 13
+template <class MM, bool FP, int NS>
+__device__ __forceinline__ void bconv_plain_ns(const BconvJob& J, const uint32_t* __restrict__ src, uint32_t* __restrict__ dst,
+                                               const uint32_t* __restrict__ pool, const PrimeConst* __restrict__ pr) {
+    if constexpr (FP) bconv_body_f<MM, NS, 0>(J, src, dst, pool, pr);
+    else bconv_body<uint32_t, MM, NS, 0>(J, src, dst, pool, pr);
+}
+template <class MM, bool FP>
+__global__ void __launch_bounds__(BX, FP ? 8 : 10) bconv_ns_kernel(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst, const BconvJob* __restrict__ jobs,
+                                                      const uint32_t* __restrict__ pool, const PrimeConst* __restrict__ pr) {
+    pdl_trigger();
+    const BconvJob J = jobs[blockIdx.z];
+    if (!J.exact && J.split) {
+        switch (J.nsrc) {
+            case 4: return bconv_plain_ns<MM, FP, 4>(J, src, dst, pool, pr);
+            case 5: return bconv_plain_ns<MM, FP, 5>(J, src, dst, pool, pr);
+            case 6: return bconv_plain_ns<MM, FP, 6>(J, src, dst, pool, pr);
+            case 7: return bconv_plain_ns<MM, FP, 7>(J, src, dst, pool, pr);
+            case 8: return bconv_plain_ns<MM, FP, 8>(J, src, dst, pool, pr);
+            case 9: return bconv_plain_ns<MM, FP, 9>(J, src, dst, pool, pr);
+            case 10: return bconv_plain_ns<MM, FP, 10>(J, src, dst, pool, pr);
+            case 11: return bconv_plain_ns<MM, FP, 11>(J, src, dst, pool, pr);
+            case 12: return bconv_plain_ns<MM, FP, 12>(J, src, dst, pool, pr);
+            case 13: return bconv_plain_ns<MM, FP, 13>(J, src, dst, pool, pr);
+            default: break;
+        }
+    }
+    bconv_body<uint32_t, MM, 0, 2>(J, src, dst, pool, pr);
+}
+// jobs all exact with NS sources (BconvArgs::kind) in doubles; a job past the split bound runs the integer body
+template <class MM, int NS>
+__global__ void __launch_bounds__(BX) bconv_exact_f_kernel(const uint32_t* __restrict__ src, uint32_t* __restrict__ dst, const BconvJob* __restrict__ jobs,
+                                                           const uint32_t* __restrict__ pool, const PrimeConst* __restrict__ pr) {
+    pdl_trigger();
+    const BconvJob J = jobs[blockIdx.z];
+    if (J.split) bconv_body_f<MM, NS, 1>(J, src, dst, pool, pr);
+    else bconv_body<uint32_t, MM, NS, 1>(J, src, dst, pool, pr);
 }
 
 // Wide jobs (ABI 20): up to MW sources (u32 words: 48; u64: 16): each thread's first 16 y_i in registers, the rest
@@ -373,14 +508,55 @@ inline int num_sms() {
     return n;
 }
 
+}  // namespace bconv
+}  // namespace pc
+#include "bconv_tc.cuh"
+#include "bconv_tcl.cuh"
+namespace pc {
+namespace bconv {
 template <class W, class MM>
 int launch(const BconvArgs* a, cudaStream_t s) {
     if (a->njobs == 0) return 0;
     dim3 grid(N / BX, (a->max_tgt + TG - 1) / TG, a->njobs);
     // a launch short of one wave at 12 blocks per SM: each job's targets over more blocks (down to 8 each), so the
     // wave fills and every thread's chain is shorter (the sources are read once more per extra block, from L2)
-    const long wave = 12L * num_sms(), per_y = (long)grid.x * grid.z;
-    const int most = (a->max_tgt + 7) / 8;
+    const Tune& tn = tune();
+    if constexpr (sizeof(W) == 4) {
+        if (tn.bconv_tc05 > 0 && a->njobs >= tn.bconv_tc05_min && (a->pad & 1)) {
+            const int rc = pc_bconv_tc05(a, tn.bconv_tc05, s);
+            if (rc != -2) return rc;
+        }
+        if (tn.bconv_tc > 0 && a->max_tgt >= tn.bconv_tc_min) {
+            dim3 g(N / TCX, grid.y, grid.z);
+            const long wv = (long)tn.bconv_tc * num_sms(), py = (long)g.x * g.z;
+            const int m = (a->max_tgt + tn.bconv_min - 1) / tn.bconv_min;
+            if ((long)g.y * py < wv && (int)g.y < m) g.y = (unsigned)max((long)g.y, min((long)m, wv / py));
+            cudaLaunchAttribute pa[1];
+            pa[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            pa[0].val.programmaticStreamSerializationAllowed = 1;
+            cudaLaunchConfig_t c = {};
+            c.gridDim = g, c.blockDim = dim3(TCX), c.stream = s, c.attrs = pa, c.numAttrs = 1;
+            if (tn.bconv_loop > 0 && (a->pad & 1)) {
+                c.gridDim.x = tcl_blocks((long)g.y * g.z, 4l * num_sms());
+                const int rows = (int)(g.y * g.z);
+                if (rows <= tn.bconv_quick && a->hjobs) {
+                    const int rc = pc_bconv_quick(a, (tn.bconv_quick_fp & 3) | (tn.bconv_quick_fill > 0 && (int)c.gridDim.x > num_sms() ? 8 : 0), tn.bconv_quick_fill > 0 ? min((int)c.gridDim.x, num_sms()) : (int)c.gridDim.x, (int)g.y, s);
+                    if (rc != -2) return rc;
+                }
+                const bool line = rows <= tn.bconv_line, tab = rows <= tn.bconv_tab && (a->pad & 2);
+                if (line || tab) {
+                    const int rc = pc_bconv_line(a, line, tab, (int)c.gridDim.x, (int)g.y, s);
+                    if (rc != -2) return rc;
+                }
+                cudaLaunchKernelEx(&c, bconv_tcl_kernel<MM>, (const uint32_t*)a->src, (uint32_t*)a->dst, a->jobs, (const uint32_t*)a->pool, a->pr);
+                return (int)cudaGetLastError();
+            }
+            cudaLaunchKernelEx(&c, bconv_tc_kernel<MM, 1>, (const uint32_t*)a->src, (uint32_t*)a->dst, a->jobs, (const uint32_t*)a->pool, a->pr);
+            return (int)cudaGetLastError();
+        }
+    }
+    const long wave = (long)tn.bconv_wave * num_sms(), per_y = (long)grid.x * grid.z;
+    const int most = (a->max_tgt + tn.bconv_min - 1) / tn.bconv_min;
     if ((long)grid.y * per_y < wave && (int)grid.y < most) grid.y = (unsigned)max((long)grid.y, min((long)most, wave / per_y));
     cudaLaunchConfig_t cfg = {};
     cfg.gridDim = grid;
@@ -391,11 +567,33 @@ int launch(const BconvArgs* a, cudaStream_t s) {
     at[0].val.programmaticStreamSerializationAllowed = 1;
     cfg.attrs = at;
     cfg.numAttrs = 1;
-    const bool big = (long)grid.x * grid.y * grid.z > 10L * num_sms();
+    const bool big = (long)grid.x * grid.y * grid.z > (long)tn.bconv_big * num_sms();
     const W* sp = (const W*)a->src;
     W* dp = (W*)a->dst;
     const W* pp = (const W*)a->pool;
     if constexpr (sizeof(W) == 4) {
+        if (tn.bconv_fp >= 2 && a->kind) {
+            void (*k)(const W*, W*, const BconvJob*, const W*, const PrimeConst*) = nullptr;
+            switch (a->kind) {
+                case 1: k = bconv_exact_f_kernel<MM, 1>; break;
+                case 2: k = bconv_exact_f_kernel<MM, 2>; break;
+                case 3: k = bconv_exact_f_kernel<MM, 3>; break;
+                case 4: k = bconv_exact_f_kernel<MM, 4>; break;
+                case 13: k = bconv_exact_f_kernel<MM, 13>; break;
+                case 14: k = bconv_exact_f_kernel<MM, 14>; break;
+                case 15: k = bconv_exact_f_kernel<MM, 15>; break;
+                default: break;
+            }
+            if (k) {
+                cudaLaunchKernelEx(&cfg, k, sp, dp, a->jobs, pp, a->pr);
+                return (int)cudaGetLastError();
+            }
+        }
+        if (tn.bconv_fp && !a->kind) {
+            if (tn.bconv_fp >= 2) cudaLaunchKernelEx(&cfg, bconv_ns_kernel<MM, true>, sp, dp, a->jobs, pp, a->pr);
+            else cudaLaunchKernelEx(&cfg, bconv_ns_kernel<MM, false>, sp, dp, a->jobs, pp, a->pr);
+            return (int)cudaGetLastError();
+        }
         switch (a->kind) {
             case 13:
                 if (big) cudaLaunchKernelEx(&cfg, bconv_exact_kernel12<W, MM, 13>, sp, dp, a->jobs, pp, a->pr);

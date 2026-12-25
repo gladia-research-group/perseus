@@ -19,7 +19,7 @@ use super::{common_meta, no_stage, BtsCx, BtsKeyRing, BtsPrecomp, BtsRoute, BtsS
 use crate::context::{Context, DevStrategy, DevWord};
 use crate::ct::Ct;
 use crate::error::{shape, Error, Result};
-use crate::ks::{self, DotIo, DotRows, KeyGroup, KsPlans, KskSource, View};
+use crate::ks::{self, DotIo, KeyGroup, KsPlans, KskSource, View};
 use crate::ntt::{self, Dir, RowList};
 use crate::poly::{CtBuf, Layout};
 use pc_core::bts_setup::{cts_stc_factors, stc_first_mode2_factor, C64};
@@ -442,6 +442,61 @@ fn shape_err(i: usize) -> Error {
     shape("stage cache", format!("no re-levelling source {i}"))
 }
 
+/// `PC_STC_BATCH=<n>` (2..=4; default off): single ciphertexts that enter an StC-first stage together (a matrix product's
+/// inputs) and lie back to back run it as batches of up to n: one launch per kernel, a key read or regenerated once for
+/// `CtsArgs::kmax` of them. The same words.
+fn stc_batch() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PC_STC_BATCH").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| (2..=4).contains(n)).unwrap_or(1))
+}
+
+static STC_BATCHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Single ciphertexts that went through a stage in a batch since the process started (`PC_STC_BATCH`; eager issues and captures).
+pub fn stc_batched() -> u64 {
+    STC_BATCHED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Ciphertexts of `x[0..]` one launch of a stage takes: 1, or up to `most` singles of one metadata back to back.
+fn stage_run<W: DevWord>(lay: crate::Layout, x: &[Ct<'_, W>], most: usize) -> usize {
+    let same = |a: &CtMeta, b: &CtMeta| a.level == b.level && a.deg == b.deg;
+    let mut n = 1;
+    while n < most.min(x.len()) && x[0].k() == 1 && same(&x[0].meta, &x[n].meta) {
+        let m: Vec<&Ct<'_, W>> = x[..=n].iter().collect();
+        // SAFETY: only whether the members are adjacent; the view is dropped here
+        if unsafe { crate::ct::run_view(lay, &m) }.is_none() {
+            break;
+        }
+        n += 1;
+    }
+    n
+}
+
+/// `stage` on every ciphertext of `cts` (the metadata untouched), in the batches `PC_STC_BATCH` allows.
+fn run_stage<'a, W: DevWord, M: DevStrategy<W>>(cx: &mut BtsCx<'_, 'a, W, M>, stage: &LtStage<'a, W>, cts: &mut [Ct<'a, W>], source: KskSource) -> Result<()> {
+    let (lay, most) = (cx.ctx.lay, stc_batch().min(stage.k_max()));
+    let mut i = 0;
+    while i < cts.len() {
+        let n = stage_run(lay, &cts[i..], most);
+        let m: Vec<&Ct<'_, W>> = cts[i..i + n].iter().collect();
+        // SAFETY: the members are borrowed mutably by this call and used only through the view until it is dropped
+        match if n > 1 { unsafe { crate::ct::run_view(lay, &m) } } else { None } {
+            Some(mut v) => {
+                stage.run(cx, &mut v.buf, n, source)?;
+                STC_BATCHED.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
+            }
+            None => {
+                for x in &mut cts[i..i + n] {
+                    let k = x.k();
+                    stage.run(cx, &mut x.buf, k, source)?;
+                }
+            }
+        }
+        i += n;
+    }
+    Ok(())
+}
+
 /// One LT stage on every batch: pay a pending rescale, check the top, run, metadata through the Shadow.
 pub fn run_lt<'a, W: DevWord, M: DevStrategy<W>>(cx: &mut BtsCx<'_, 'a, W, M>, stage: &LtStage<'a, W>, cts: &mut [Ct<'a, W>], source: KskSource) -> Result<()> {
     let ctx = cx.ctx;
@@ -453,8 +508,9 @@ pub fn run_lt<'a, W: DevWord, M: DevStrategy<W>>(cx: &mut BtsCx<'_, 'a, W, M>, s
         if top != stage.top {
             return Err(shape("LT stage", format!("input top {top}, stage plaintexts at {}", stage.top)));
         }
-        let k = x.k();
-        stage.run(cx, &mut x.buf, k, source)?;
+    }
+    run_stage(cx, stage, cts, source)?;
+    for x in cts.iter_mut() {
         let pt = PtMeta { level: pc_shadow::meta::level_from_top_limb(ctx.shape, stage.top as u32)?, deg: 1, nf: stage.pt_nf, tag: Default::default() };
         let m = cx.sh.mult_pt(&x.meta, &pt)?.out;
         let (_, od) = stage.out_top_deg(ctx.chain.level_unit);
@@ -473,8 +529,10 @@ pub(crate) fn run_lt_thin<'a, W: DevWord, M: DevStrategy<W>>(cx: &mut BtsCx<'_, 
         if x.meta.deg != 1 || top != stage.top {
             return Err(shape("thin LT stage", format!("input top {top} degree {}, stage plaintexts at {}", x.meta.deg, stage.top)));
         }
-        let k = x.k();
-        stage.run(cx, &mut x.buf, k, source)?;
+    }
+    run_stage(cx, stage, cts, source)?;
+    for x in cts.iter_mut() {
+        let top = stage.top;
         let nf = x.meta.nf * pt_nf;
         x.meta = if rescale {
             cx.ops.rescaler.rescale_one(ctx, &cx.ex.compute, &mut x.buf, top)?;
@@ -717,7 +775,7 @@ impl StcFirstPlan {
         let mut variants = Vec::new();
         for v in &self.dense.variants {
             let em_k = |mode| {
-                let mut em = EvalModPlan::new(arena, s, ctx, mode, v.em_in, &self.dense.ps, setup.evalmod_da_its, keys.conj()?, keys.relin()?, stage_ptrs, k_max, setup.em_relin)?;
+                let mut em = EvalModPlan::new(arena, s, ctx, mode, v.em_in, self.dense.em_of(v).0, self.dense.em_of(v).1, keys.conj()?, keys.relin()?, stage_ptrs, k_max, setup.em_relin)?;
                 em.fuse_rescale = setup.em_fuse_rescale;
                 // level relinearization keys: only when the key ring carries them
                 em.attach_level_keys(arena, s, ctx, keys, stage_ptrs)?;
@@ -978,8 +1036,8 @@ impl<'a, W: DevWord, M: DevStrategy<W>> StcFirstRoute<'a, W, M> {
                 let ndig = cx.ks.ndig(top)?;
                 ks::stage_key(ctx, &ex.compute, cx.ks, &mut ex.ks, conj, 0, ndig, true)?;
             }
-            ks::dot(ctx, &ex.compute, cx.ks, &ex.ks, conj, 0, 1, k, top, DotRows::All, io, staged)?;
-            ks::moddown_to(ctx, &ex.compute, cx.ks, &mut ex.ks.ext, &mut ex.ks.conv, v, ks::MdOut::Add, k, top)?;
+            let join = ks::dot_for_moddown(ctx, ex, cx.ks, conj, 1, k, top, io, staged)?;
+            ks::moddown_to_j(ctx, &ex.compute, cx.ks, &mut ex.ks.ext, &mut ex.ks.conv, v, ks::MdOut::Add, k, top, join)?;
         }
         Ok(())
     }
@@ -1672,6 +1730,9 @@ impl StcFirstPlan {
         fbs_chain_check(&self.dense.chain)?;
         let variant = self.dense.variants.iter().position(|v| v.drop == spec.drop).ok_or_else(|| shape("fbs", format!("raise drop {} has no variant", spec.drop)))?;
         let v = &self.dense.variants[variant];
+        if v.low {
+            return Err(shape("fbs", format!("raise drop {} runs the second EvalMod series (BtsSetup::em_low), raised higher than an FBS of that drop", spec.drop)));
+        }
         let ps = spec.ps_plan()?;
         let st = ScaleTables::precompute(&self.dense.chain)?;
         let (_, out, em_slots) = EvalModPlan::<u32>::program(&st, v.em_in, &ps, spec.da_its)?;

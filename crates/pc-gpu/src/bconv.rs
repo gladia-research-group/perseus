@@ -48,6 +48,13 @@ pub struct BconvPlan<'a> {
     /// `BconvArgs::kind`: 1 to 4 (the low-P key switches' conversions), 13, 14 or 15 when every job is exact with that
     /// many sources (u32 words: a kernel of that body alone), else 0.
     kind: i32,
+    /// `BconvArgs::pad` bit 0: every job is one of the tensor-core kernels' (split, at most 16 sources with an exact job's u) with
+    /// source primes below 2^31.
+    tc: bool,
+    /// `BconvArgs::pad` bit 1: every job has its table in the pool (`add_line_tables`).
+    tabs: bool,
+    /// `BconvArgs::hjobs`; empty: none.
+    hjobs: Vec<BconvJob>,
     /// Largest limb read in src / written in dst + 1 (bounds checks at launch).
     pub src_limbs: usize,
     pub dst_limbs: usize,
@@ -142,9 +149,77 @@ pub fn build_tables<W: DevWord>(primes: &[u64], specs: &[JobSpec]) -> Result<(Ve
     Ok((pool, jobs, max_tgt))
 }
 
+/// PC_TUNE_BCONV_TAB or PC_TUNE_BCONV_QUICK > 0: plans carry the tables of the short launches' kernels (`kernels/bconv_table.cuh`).
+fn tables_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| ["PC_TUNE_BCONV_TAB", "PC_TUNE_BCONV_QUICK"].iter().any(|k| std::env::var(k).ok().and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0) > 0))
+}
+
+/// `BconvArgs::pad` bit 0 of these jobs (`BconvPlan::tc`).
+fn all_tc<W: DevWord>(primes: &[u64], specs: &[JobSpec], jobs: &[[u32; 8]]) -> bool {
+    std::mem::size_of::<W>() == 4
+        && jobs.iter().all(|j| j[7] & 1 == 1 && j[2] + (j[5] != 0) as u32 <= MAX_SRC as u32)
+        && specs.iter().flat_map(|j| &j.src).all(|&(_, p)| primes[p as usize] < 1 << 31)
+}
+
+/// Appends every job's table to the pool, one for all jobs of the same rows, and its place to the job (`split >> 1`, in
+/// 16 bytes from the pool's start).
+fn add_line_tables<W: DevWord>(primes: &[u64], specs: &[JobSpec], pool: &mut Vec<W>, jobs: &mut [[u32; 8]]) {
+    let words: Vec<u32> = pool.iter().map(|w| w.to_u64() as u32).collect();
+    let mut at = std::collections::HashMap::new();
+    for (j, r) in specs.iter().zip(jobs) {
+        let place = *at.entry((&j.src, &j.tgt, j.exact, j.prescaled)).or_insert_with(|| {
+            while pool.len() % 4 != 0 {
+                pool.push(W::ZERO);
+            }
+            let place = (pool.len() / 4) as u32;
+            // SAFETY: r[4] is where build_tables put this job's words; the table is as long as the kernels' side says
+            let t = unsafe {
+                let mut t = vec![0u32; pc_kernels::pc_bconv_table_words(r[3] as i32) as usize];
+                pc_kernels::pc_bconv_table(words[r[4] as usize..].as_ptr(), r[2] as i32, r[3] as i32, j.exact as i32, j.prescaled as i32, primes.as_ptr(), t.as_mut_ptr());
+                t
+            };
+            pool.extend(t.into_iter().map(|v| W::from_u64(v as u64)));
+            place
+        });
+        r[7] = 1 | place << 1;
+    }
+}
+
+/// `BconvArgs::hjobs` (`kernels/bconv_quick.cuh`) of jobs with their tables: the records with
+/// `src_off` the first source's row and `prescaled` the table's shift; empty unless every job is prescaled and reads
+/// consecutive rows.
+fn host_jobs<W: DevWord>(specs: &[JobSpec], pool: &[W], jobs: &[[u32; 8]]) -> Vec<BconvJob> {
+    if !specs.iter().all(|j| j.prescaled && j.src.windows(2).all(|w| w[1].0 == w[0].0 + 1)) {
+        return Vec::new();
+    }
+    specs
+        .iter()
+        .zip(jobs)
+        .map(|(j, r)| BconvJob {
+            src_off: r[0] + j.src[0].0,
+            dst_off: r[1],
+            nsrc: r[2],
+            ntgt: r[3],
+            pool_off: r[4],
+            exact: r[5],
+            prescaled: if j.exact { pool[4 * (r[7] >> 1) as usize + TAB_SHIFT].to_u64() as u32 } else { 0 },
+            split: r[7],
+        })
+        .collect()
+}
+/// kernels/bconv_table.cuh TAB_SHIFT.
+const TAB_SHIFT: usize = 94;
+
 impl<'a> BconvPlan<'a> {
     pub fn new<S: Lane, W: DevWord>(arena: &'a Arena, s: &Stream<S>, primes: &[u64], specs: &[JobSpec]) -> Result<Self> {
-        let (pool, jobs, max_tgt) = build_tables::<W>(primes, specs)?;
+        let (mut pool, mut jobs, max_tgt) = build_tables::<W>(primes, specs)?;
+        let tc = all_tc::<W>(primes, specs, &jobs);
+        let tabs = tc && tables_on();
+        if tabs {
+            add_line_tables(primes, specs, &mut pool, &mut jobs);
+        }
+        let hjobs = if tabs { host_jobs(specs, &pool, &jobs) } else { Vec::new() };
         // the pool travels as bytes so the ConstBuf element type does not depend on W
         let bytes: Vec<u8> = pool.iter().flat_map(|w| w.to_u64().to_le_bytes()[..std::mem::size_of::<W>()].to_vec()).collect();
         let src_limbs = specs.iter().flat_map(|j| j.src.iter().map(move |r| (j.src_off + r.0) as usize + 1)).max().unwrap_or(0);
@@ -166,15 +241,26 @@ impl<'a> BconvPlan<'a> {
                 Some(f) if std::mem::size_of::<W>() == 4 && (f.src.len() <= 4 || (13..=15).contains(&f.src.len())) && specs.iter().all(|j| j.exact && j.src.len() == f.src.len()) => f.src.len() as i32,
                 _ => 0,
             },
+            tc,
+            tabs,
+            hjobs,
             src_limbs,
             dst_limbs,
             prefix_limbs,
         })
     }
 
+    /// The job records and their pool, for a launch that runs jobs `[0, n)` inside its transforms (`ntt::conv_ntt`).
+    pub(crate) fn tables(&self) -> (*const BconvJob, *const std::ffi::c_void) {
+        (self.jobs.dptr() as *const BconvJob, self.pool.vptr())
+    }
+
     /// Device bytes of a plan (MemPlan sections for owners that size ahead).
     pub fn bytes<W: DevWord>(primes: &[u64], specs: &[JobSpec]) -> Result<usize> {
-        let (pool, jobs, _) = build_tables::<W>(primes, specs)?;
+        let (mut pool, mut jobs, _) = build_tables::<W>(primes, specs)?;
+        if tables_on() && all_tc::<W>(primes, specs, &jobs) {
+            add_line_tables(primes, specs, &mut pool, &mut jobs);
+        }
         Ok(Arena::bytes_for::<[u32; 8]>(jobs.len()) + Arena::bytes_for::<W>(pool.len()))
     }
 
@@ -211,22 +297,88 @@ impl<'a> BconvPlan<'a> {
         if src_at + sl * n > src.len() || dst_at + dl * n > dst.len() {
             return Err(shape("bconv run", format!("plan spans {sl}/{dl} limbs at {src_at}/{dst_at}, buffers hold {}/{} words", src.len(), dst.len())));
         }
+        // offsets checked against the buffer lengths above
+        let (src, dst) = unsafe { (src.dptr().add(src_at) as *const std::ffi::c_void, dst.dptr_mut().add(dst_at) as *mut std::ffi::c_void) };
+        self.launch(ctx, s, src, dst, njobs)
+    }
+
+    /// `run_prefix` with the source at `src`: the caller's to know that it holds `prefix_limbs` limbs.
+    pub(crate) fn run_from<W: DevWord, M: DevStrategy<W>>(&self, ctx: &Context<'_, W, M>, s: &Stream<Compute>, src: *const std::ffi::c_void, dst: &mut DBuf<'_, Compute, W>, njobs: usize) -> Result<()> {
+        let (_, dl) = *self.prefix_limbs.get(njobs.wrapping_sub(1)).ok_or_else(|| shape("bconv run", format!("{njobs} jobs of a {}-job plan", self.njobs)))?;
+        if dl * ctx.lay.n > dst.len() {
+            return Err(shape("bconv run", format!("plan spans {dl} limbs, buffer holds {} words", dst.len())));
+        }
+        self.launch(ctx, s, src, dst.vptr_mut(), njobs)
+    }
+
+    fn launch<W: DevWord, M: DevStrategy<W>>(&self, ctx: &Context<'_, W, M>, s: &Stream<Compute>, src: *const std::ffi::c_void, dst: *mut std::ffi::c_void, njobs: usize) -> Result<()> {
         const _: () = assert!(std::mem::size_of::<BconvJob>() == std::mem::size_of::<[u32; 8]>());
         let a = BconvArgs {
-            // SAFETY (pointer arithmetic): offsets checked against the buffer lengths above
-            src: unsafe { src.dptr().add(src_at) } as *const std::ffi::c_void,
-            dst: unsafe { dst.dptr_mut().add(dst_at) } as *mut std::ffi::c_void,
+            src,
+            dst,
             jobs: self.jobs.dptr() as *const BconvJob,
             pool: self.pool.vptr(),
             pr: ctx.pr(),
             njobs: njobs as i32,
             max_tgt: self.max_tgt as i32,
             kind: self.kind,
-            pad: 0,
+            pad: self.tc as i32 | (self.tabs as i32) << 1,
+            hjobs: if self.hjobs.is_empty() { std::ptr::null() } else { self.hjobs.as_ptr() },
         };
         // SAFETY: job records are BconvJob-sized u32 octets; limb ranges checked above; src/dst are distinct borrows
         let f = if self.max_src > MAX_SRC { ctx.table.bconv_wide } else { ctx.table.bconv };
         launch_result("bconv", unsafe { f(&a, s.raw()) })?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `add_line_tables`: each job finds its own rows, primes and constants at its place; jobs of the same rows share one.
+    #[test]
+    fn line_tables() {
+        let primes: Vec<u64> = vec![268369921, 268238849, 267780097, 267714561, 267386881, 266993665, 266797057, 266600449];
+        let job = |off: u32, src: &[u32], tgt: &[u32], exact: bool| JobSpec {
+            src_off: off,
+            dst_off: off + 1,
+            src: src.iter().map(|&t| (t + 3, t)).collect(),
+            tgt: tgt.iter().map(|&t| (t + 5, t)).collect(),
+            exact,
+            prescaled: true,
+            centre: false,
+        };
+        let specs = [job(0, &[0, 1, 2], &[3, 4, 5, 6, 7], true), job(9, &[4], &[1, 2], false), job(20, &[0, 1, 2], &[3, 4, 5, 6, 7], true)];
+        let (mut pool, mut jobs, _) = build_tables::<u32>(&primes, &specs).unwrap();
+        let before = pool.clone();
+        assert!(all_tc::<u32>(&primes, &specs, &jobs));
+        add_line_tables(&primes, &specs, &mut pool, &mut jobs);
+        assert_eq!(pool[..before.len()], before[..]);
+        assert!(all_tc::<u32>(&primes, &specs, &jobs));
+        assert_eq!(jobs[0][7], jobs[2][7]);
+        assert_ne!(jobs[0][7], jobs[1][7]);
+        // the host's copy: the first source's row in src_off, the shift of u where the job is exact; none for scattered sources
+        let h = host_jobs(&specs, &pool, &jobs);
+        assert_eq!(h.iter().map(|j| (j.src_off, j.dst_off, j.prescaled, j.split)).collect::<Vec<_>>(), [(3, 1, 27, jobs[0][7]), (16, 10, 0, jobs[1][7]), (23, 21, 27, jobs[2][7])]);
+        assert!(host_jobs(&[job(0, &[0, 2], &[3], true)], &pool, &jobs[..1]).is_empty());
+        for (j, r) in specs.iter().zip(&jobs) {
+            let t = &pool[4 * (r[7] >> 1) as usize..];
+            let (ns, nt) = (j.src.len(), j.tgt.len());
+            for (i, &(row, p)) in j.src.iter().enumerate() {
+                assert_eq!(t[4 * i..4 * i + 4], [row, pool[r[4] as usize + 2 * ns + i], 0, primes[p as usize] as u32]);
+                let c = t[64 + 2 * i] as u64 | (t[65 + 2 * i] as u64) << 32;
+                assert_eq!(c, if j.exact { (1 << 59) / primes[p as usize] } else { 0 });
+            }
+            let bytes = 96 + 4 * nt.next_multiple_of(4);
+            for (k, &(row, tp)) in j.tgt.iter().enumerate() {
+                let p = primes[tp as usize];
+                assert_eq!(t[96 + 4 * k..100 + 4 * k], [p as u32, ((1u64 << 48) / p) as u32, row, (p as u32).wrapping_neg()]);
+                // source 0's constant back from its bytes: byte e of w 2^(8 a) mod p sits at byte a of the (e)th word
+                let at = |e: usize| t[bytes + ((k >> 2) * 32 + 4 * (2 * (k & 3) + (e & 1))) * 8 + (e >> 1) * 2];
+                let w = (0..4).fold(0u32, |v, e| v | (at(e) & 255) << (8 * e));
+                assert_eq!(w, pool[r[4] as usize + 3 * ns + 2 * nt + k]);
+            }
+        }
     }
 }

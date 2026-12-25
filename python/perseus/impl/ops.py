@@ -141,6 +141,25 @@ class FheOps:
         # rescale and leaves degree 2, a level for nothing (the prefill join a - i b, the Goldschmidt / Newton 2 - E, the
         # norm's centering)
         self.neg_free = os.environ.get("PF_NEG_FREE", "0") not in ("", "0")
+        # RMS_AFFINE_FOLD=1: rms_norm's seed takes its input already on [-1, 1], the band's map folded into the mask in
+        # front of the square (norm._rms_inv_folded): one level less per norm, one plaintext product more
+        self.rms_affine_fold = os.environ.get("RMS_AFFINE_FOLD", "0") not in ("", "0")
+        # RMS_LANE0=1 (with RMS_AFFINE_FOLD): the squares summed over token lane 0 alone, one hoisted rotation sum less a norm
+        self.rms_lane0 = os.environ.get("RMS_LANE0", "0") not in ("", "0")
+        # SM_PV_BESIDE=1: P.V on the last reciprocal round's squared scores, beside the round's reciprocal, which takes
+        # the output mask as its numerator; one product joins them (attention._softmax_recip): one level less
+        # after the softmax, and the sum over V leaves the chain of products
+        self.pv_beside = os.environ.get("SM_PV_BESIDE", "0") not in ("", "0")
+        # PF_SM_BESIDE=1: the prefill's P.V reads the last round's scores, its sum takes their reciprocal (prefill.py)
+        self.pf_sm_beside = os.environ.get("PF_SM_BESIDE", "0") not in ("", "0")
+        # PF_SM_RECIP_HINT=k: a hint on the reciprocal of every softmax round but the last (one periodic ciphertext a chunk)
+        # at k units of headroom: refreshed there, the scores it multiplies stay low and need no refresh of their own
+        self.pf_sm_recip_hint = int(os.environ.get("PF_SM_RECIP_HINT", "0") or 0)
+        # PF_NORM_FOLD=1: the blocked norm's seed takes its input map from the statistic's masks (blocked.norm_blocked)
+        self.pf_norm_fold = os.environ.get("PF_NORM_FOLD", "0") not in ("", "0")
+        # RMS_LATE=1: the second RMSNorm's inverse root is applied to the gate and up projections' outputs, refreshed
+        # from the residual as it is (norm.rms_norm_late, examples/llama/block.py): that residual needs no refresh
+        self.rms_late = os.environ.get("RMS_LATE", "0") not in ("", "0")
         # (SM_HRS_PACK and CUTMAX_PAIR need a complex payload; a real-slot session runs both unpacked)
         # CUTMAX_PAIR (default 1): two inverse-sigma cascade passes share one 1-slot refresh (examples/.../head.py)
         self.cutmax_pair = _on(cfg, "model.cutmax_pair", 1)

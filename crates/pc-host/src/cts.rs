@@ -169,7 +169,7 @@ fn run<W: Hw>(r: &CtsRegenArgs, regen: bool) {
         }
         for c in 0..k {
             for j in 0..g {
-                let at = if a.pair_cts > 0 { (j >> 1) * a.pair_cts as usize + (j & 1) } else { c * g + j };
+                let at = if a.pair_cts > 0 { (j >> 1) * a.pair_cts as usize + c * (g - (j & !1)).min(2) + (j & 1) } else { c * g + j };
                 let res = (a.res as *mut W).wrapping_add(at * a.ct_stride as usize + rowoff + o0);
                 let base = (c * g + j) * CH;
                 // SAFETY: the chunk of the result rows of (c, j), both parts
@@ -238,19 +238,21 @@ fn fetch_keys<W: Hw>(r: &CtsRegenArgs, regen: bool, i: usize, d: usize, t: usize
         }
     } else {
         let kap = el::<*const std::ffi::c_void>(a.ka as _, i - 1);
-        let ra = rowp::<W>(kap, rowoff + d * a.key_digit_stride as usize);
+        // (stored in slot order: KEY_STORED)
+        let at = if kt.nregen == KEY_STORED { slot_t * N } else { rowoff };
+        let ra = rowp::<W>(kap, at + d * a.key_digit_stride as usize);
         for (bi, &sb) in sblk.iter().enumerate() {
             ka[bi * BL..(bi + 1) * BL].copy_from_slice(&ra[sb..sb + BL]);
         }
     }
 }
 
-/// The launcher's checks (cts.cuh launch_any): G <= 2, or <= 4 for the K = 1 regen launch with a pair layout.
+/// The launcher's checks (cts.cuh launch_any): G <= 2, or <= 4 for a regen launch with a pair layout (K = 1, or a batch).
 fn check<W: Hw>(r: &CtsRegenArgs, regen: bool) -> i32 {
     let a = &r.cts;
     let dmax = if W::BITS == 32 { 6 } else { 8 };
     let km = if a.kmax <= 1 { 1 } else if a.kmax <= 2 { 2 } else if a.kmax <= 4 { 4 } else { 8 };
-    let g4 = regen && W::BITS == 32 && km == 1 && a.k == 1 && a.pair_cts > 0;
+    let g4 = regen && W::BITS == 32 && a.pair_cts > 0 && if a.k == 1 { km == 1 } else { a.x0.is_null() };
     if a.g > if g4 { 4 } else { 2 } || a.ndig > dmax || (a.pair_cts > 0 && !g4) {
         return -1;
     }

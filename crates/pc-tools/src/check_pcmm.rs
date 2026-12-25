@@ -67,6 +67,11 @@ pub fn named_shapes() -> Vec<(&'static str, PcmmShape)> {
         ("blk64.down_half", s(64, 28, 4, 3)),
         ("blk64.qkv", s(64, 8, 12, 3)),
         ("blk64.qkv_half", s(64, 8, 6, 3)),
+        // a block of the shipped 128-token prefill (16-bit weights), 32 of each
+        ("pf128.qkv", s(64, 8, 12, 2)),
+        ("pf128.out", s(64, 8, 8, 2)),
+        ("pf128.gate_up", s(64, 8, 56, 2)),
+        ("pf128.down", s(64, 28, 8, 2)),
     ]
 }
 

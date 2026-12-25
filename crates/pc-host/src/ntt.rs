@@ -183,9 +183,29 @@ fn table<W: Hw>(t: *const std::ffi::c_void, pid: usize) -> &'static [W] {
     unsafe { std::slice::from_raw_parts((t as *const W).add(pid * N), N) }
 }
 
+/// `ntt_epi::MUL_ADD_EACH`: at most NTT_EOUTS / 2 ciphertexts, each with its own output and x.
+pub(crate) fn each_ok(a: &NttArgs) -> bool {
+    let half = NTT_EOUTS / 2;
+    a.erows > 0 && a.erow0 >= 0 && !a.es.is_null() && !a.ess.is_null() && {
+        let (lo, hi) = ((a.erow0 / a.erows) as usize, ((a.erow0 + a.nrows - 1) / a.erows) as usize);
+        hi < half && (lo..=hi).all(|c| !a.eouts[c].is_null() && !a.eouts[half + c].is_null())
+    }
+}
+
+/// `ntt_epi::LIN`: one output, x and d.
+fn lin_ok(a: &NttArgs) -> bool {
+    a.erows <= 0 && a.erow0 >= 0 && a.xnum <= 2 && !a.eout.is_null() && !a.ex.is_null() && !a.es.is_null() && !a.ess.is_null() && a.eouts[0].is_null() == a.eouts[1].is_null()
+}
+
 pub extern "C" fn fwd<W: Hw>(a: *const NttArgs, s: S) -> i32 {
     let bad = |a: &NttArgs| {
-        if a.epi < 0 || a.epi > 3 || (a.epi != 0 && (a.eout.is_null() || a.ex.is_null() || a.es.is_null() || a.ess.is_null())) {
+        if a.epi == ntt_epi::MUL_ADD_EACH {
+            return if each_ok(a) { 0 } else { -1 };
+        }
+        if a.epi == ntt_epi::LIN {
+            return if W::BITS == 32 && lin_ok(a) { 0 } else { -1 };
+        }
+        if a.epi < 0 || a.epi > 3 || (a.epi != 0 && ((a.eout.is_null() && a.erows <= 0) || a.ex.is_null() || a.es.is_null() || a.ess.is_null())) || (a.erows > 0 && (a.erow0 < 0 || (a.erow0 + a.nrows - 1) / a.erows >= NTT_EOUTS as i32)) {
             -1
         } else {
             0
@@ -235,24 +255,44 @@ pub(crate) fn fwd_with<W: Hw>(a: &NttArgs, src: &(dyn Fn(&NttArgs, usize, W, &mu
                 row.copy_from_slice(&x);
                 return;
             }
-            epilogue::<W>(a, roff, pid, p, 0, &x);
+            epilogue::<W>(a, i, roff, pid, p, 0, &x);
         })
     }
 }
 
-/// The forward epilogue of the transform values `vals` of row words [lo, lo + vals.len()) (NttArgs::epi).
-fn epilogue<W: Hw>(a: &NttArgs, roff: usize, pid: usize, p: W, lo: usize, vals: &[W]) {
+/// The forward epilogue of the transform values `vals` of row i's words [lo, lo + vals.len()) (NttArgs::epi).
+fn epilogue<W: Hw>(a: &NttArgs, i: usize, roff: usize, pid: usize, p: W, lo: usize, vals: &[W]) {
     let (sc, ss) = (el::<W>(a.es, pid), el::<W>(a.ess, pid));
     let r = roff * N + lo;
-    for (e, &v) in vals.iter().enumerate() {
-        let mut xs = el::<W>(a.ex, r + e);
-        for j in 1..a.xnum.max(1) as usize {
-            xs = W::add(xs, el::<W>(a.ex, r + e + j * a.xstride as usize), p);
+    let ct = if a.erows > 0 { (a.erow0 as usize + i) / a.erows as usize } else { 0 };
+    let eout = if a.erows > 0 { a.eouts[ct] } else { a.eout };
+    let ex = if a.epi == ntt_epi::MUL_ADD_EACH { a.eouts[NTT_EOUTS / 2 + ct] as *const std::ffi::c_void } else { a.ex };
+    if a.epi == ntt_epi::LIN {
+        let one = |t: usize| a.eouts[t] as *const std::ffi::c_void;
+        let w = (!a.eouts[0].is_null()).then(|| (el::<W>(one(0), pid), el::<W>(one(1), pid)));
+        let k = if !a.eouts[2].is_null() && a.erow0 as usize + i < a.xstride as usize { el::<W>(one(2), pid) } else { W::from_u64(0) };
+        let k = if k.u64() >= p.u64() { W::from_u64(k.u64() - p.u64()) } else { k };
+        for (e, &v) in vals.iter().enumerate() {
+            let o = (eout as *mut W).wrapping_add(r + e);
+            // SAFETY: the accumulated term, read before the store
+            let d = if a.ed.is_null() { unsafe { *o } } else { el::<W>(a.ed, r + e) };
+            let d = w.map_or(d, |(w, ws)| W::mul_shoup(d, w, ws, p));
+            let y = W::add(d, W::mul_shoup(W::sub(el::<W>(ex, r + e), v, p), sc, ss, p), p);
+            let y = if a.xnum == 2 { W::add(y, y, p) } else { y };
+            // SAFETY: as above
+            unsafe { *o = W::add(y, k, p) };
         }
-        // SAFETY: word r + e of the epilogue output
-        let o = unsafe { (a.eout as *mut W).add(r + e) };
+        return;
+    }
+    for (e, &v) in vals.iter().enumerate() {
+        let mut xs = el::<W>(ex, r + e);
+        for j in 1..a.xnum.max(1) as usize {
+            xs = W::add(xs, el::<W>(ex, r + e + j * a.xstride as usize), p);
+        }
+        // word r + e of the epilogue output
+        let o = (eout as *mut W).wrapping_add(r + e);
         let y = match a.epi {
-            3 => W::add(W::mul_shoup(xs, sc, ss, p), v, p),
+            3 | ntt_epi::MUL_ADD_EACH => W::add(W::mul_shoup(xs, sc, ss, p), v, p),
             1 => W::mul_shoup(W::sub(xs, v, p), sc, ss, p),
             _ => {
                 // SAFETY: the accumulated term, read before the store
@@ -326,7 +366,7 @@ fn phased(a: &NttArgs, fwd: bool) {
                 let mut y = crate::raw::buf::<u32>(BLOCK);
                 y.copy_from_slice(xb);
                 block(&mut y, w, ws, p, true, lo, MID, BLOCK_STAGES, true);
-                epilogue::<u32>(a, roff, pid, p, lo, &y);
+                epilogue::<u32>(a, i, roff, pid, p, lo, &y);
             }
         }
     };

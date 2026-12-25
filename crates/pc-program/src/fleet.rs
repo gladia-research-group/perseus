@@ -1,7 +1,7 @@
 //! Several helper devices behind one remote lane (`RemoteLane`), for runs on more than two GPUs: `first`, the helper
-//! of a two-device run with everything it does there (the asynchronous lane, split CCMM products, row splits), and
+//! of a two-device run with everything it does there (the asynchronous lane, its half of split CCMM products, row splits), and
 //! `more`, helpers that take a share of what splits into independent refreshes: refresh batches, PCMM finish groups,
-//! joint linears (inputs' stage, far outputs' product and finishes) and the CCMM's output refreshes. Every helper has a
+//! joint linears (inputs' stage, far outputs' product and finishes), the CCMM's operand conversions and output refreshes. Every helper has a
 //! replica lane (`replica`: device d = helper d - 1's). The far part a caller hands over is dealt to the helpers in order (`even_parts`; a PCMM finish: the
 //! groups per helper of `finish_groups_parts`), each on its own stream, forked from this device's and joined back by
 //! events. Same words as one helper: every ciphertext is refreshed by the same kernels wherever it runs.
@@ -266,6 +266,32 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Fleet<'r, '
         self.busy[0] |= back;
         self.first.ccmm_operands_far(here, sh, side, xs, spec, back)
     }
+    fn ccmm_operands_deal(&mut self, here: &Stream<Compute>, sh: &Shadow, xs: [&mut [Ct<'a, W>]; 2], spec: [&StcHigh; 2], back: bool) -> pc_gpu::Result<Option<usize>> {
+        if self.more.is_empty() {
+            return Ok(None);
+        }
+        let (n, rest) = operand_parts(1 + self.helpers());
+        for (side, (xs, spec)) in xs.into_iter().zip(spec).enumerate() {
+            let h = xs.len() / 2;
+            self.busy[0] |= back;
+            self.first.ccmm_operands_far(here, sh, side, &mut xs[h..h + n], spec, back)?;
+            for (e, r) in &rest {
+                self.busy[*e] = true;
+                self.at(*e).stc_high_far(here, sh, &mut xs[r.clone()], spec)?;
+            }
+        }
+        Ok(Some(n))
+    }
+    fn ccmm_operands_dealt(&mut self, here: &Stream<Compute>, n: usize, xs: [&[Ct<'a, W>]; 2]) -> pc_gpu::Result<()> {
+        self.join(here)?;
+        for (side, xs) in xs.into_iter().enumerate() {
+            let h = xs.len() / 2;
+            if n < h {
+                self.first.ccmm_operands_take(here, side, n, &xs[h + n..])?;
+            }
+        }
+        Ok(())
+    }
     fn ccmm_split_on(&self) -> bool {
         self.first.ccmm_split_on()
     }
@@ -415,5 +441,72 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Fleet<'r, '
             let mine: Vec<usize> = pushes.iter().filter(|&&x| x >> HELPER_SHIFT == h).map(|&x| x & ((1 << HELPER_SHIFT) - 1)).collect();
             self.at(h).ring_release(&mine);
         }
+    }
+}
+
+/// A split product's 16 operands a side on `devs` > 2 devices: how many this device converts (0 ..) and the first helper
+/// (8 ..), and the runs the other helpers do (helper index, operands).
+fn operand_parts(devs: usize) -> (usize, Vec<(usize, std::ops::Range<usize>)>) {
+    let half = pc_core::ccmm_keys::NBIG / 2;
+    let n = (2 * half).div_ceil(devs).clamp(1, half);
+    let rest: Vec<usize> = (n..half).chain(half + n..2 * half).collect();
+    let mut at = 0;
+    let mut runs = vec![];
+    for (e, k) in even_parts(rest.len(), devs - 2).into_iter().enumerate() {
+        for r in rest[at..at + k].chunk_by(|a, b| a + 1 == *b) {
+            runs.push((e + 1, r[0]..r[0] + r.len()));
+        }
+        at += k;
+    }
+    (n, runs)
+}
+
+/// The device that refreshes each of a run's `n` CCMM outputs on `devs` devices (0 = the session's): as even a deal as
+/// the device's batch limit allows. Two devices: the last half on the second. More: a split product (PC_CCMM_SPLIT)
+/// leaves the last half of the outputs on the first helper, so this device and that one each keep the front of their
+/// half and the others take what is left of both.
+pub fn output_devices(n: usize, devs: usize) -> Vec<u8> {
+    let mut of = vec![0u8; n];
+    if devs < 2 || n < 2 {
+        return of;
+    }
+    if devs == 2 {
+        of[n - (n / 2).min(crate::program::GRID_INPUTS)..].fill(1);
+        return of;
+    }
+    let quota: Vec<usize> = even_parts(n, devs);
+    let h = n - n / 2;
+    let q1 = quota[1].min(crate::program::GRID_INPUTS).min(n - h);
+    of[h..h + q1].fill(1);
+    // (what the others' batch limit leaves over stays here)
+    let mut left = (quota[0]..h).chain(h + q1..n);
+    for (d, &q) in quota.iter().enumerate().skip(2) {
+        for i in left.by_ref().take(q.min(crate::program::GRID_INPUTS)) {
+            of[i] = d as u8;
+        }
+    }
+    // an output no helper took, behind this device's range: the front of the run is this device's, so swap it there
+    while let Some(i) = (0..n).rev().find(|&i| of[i] == 0).filter(|&i| of[..i].iter().any(|&d| d != 0)) {
+        let j = of.iter().position(|&d| d != 0).unwrap_or(0);
+        of.swap(i, j);
+    }
+    of
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn operands_are_dealt_once() {
+        for devs in 3..=8 {
+            let (n, rest) = operand_parts(devs);
+            let mut seen: Vec<usize> = (0..n).chain(8..8 + n).chain(rest.iter().flat_map(|(_, r)| r.clone())).collect();
+            seen.sort_unstable();
+            assert_eq!(seen, (0..16).collect::<Vec<_>>(), "{devs} devices");
+            let most = (1..devs - 1).map(|e| rest.iter().filter(|x| x.0 == e).map(|x| x.1.len()).sum::<usize>()).max().unwrap_or(0);
+            assert!(most <= n && rest.iter().all(|x| x.0 >= 1 && x.0 < devs - 1), "{devs} devices: {n}, {rest:?}");
+        }
+        assert_eq!(operand_parts(4), (4, vec![(1, 4..8), (2, 12..16)]));
     }
 }

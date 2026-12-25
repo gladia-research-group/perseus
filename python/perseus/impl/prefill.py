@@ -734,10 +734,39 @@ def recip_lanes(rt, D, a_vals, b_vals, iters: int, key, cheb=None, upper=None):
 
 def _sm_active(d, cfg, ch: Chunks, c: int, prefix: bool, m: int, valid, f: float = 1.0, periodic=None):
     """(key, build) of score ciphertext m's active mask: 0.5 / kc per lane on the valid slots, times f."""
-    lane_scale = [f * 0.5 / kc for kc in _kcs_of(ch, c)]
-    key = ("pf.sm.active", c, m) + ch.key_tag + (prefix,) + ((f,) if f != 1.0 else ()) + \
+    lane_scale = [f * (0.5 if cfg.shift_vec else 0.5 / kc) for kc in _kcs_of(ch, c)]
+    key = ("pf.sm.active" + (".sh" if cfg.shift_vec else ""), c, m) + ch.key_tag + (prefix,) + ((f,) if f != 1.0 else ()) + \
         (("per",) if m == periodic else ()) + _layout_tag(ch)
     return key, (lambda: np.where(valid, _lane_vec(d, lane_scale, upper=_upper_of(d, ch, c)), 0.0))
+
+
+def shift_keys(rt, K, cfg, ch: Chunks):
+    """SoftmaxCfg.shift_vec: every chunk's keys minus the head's public vector a_h, so q.K^T returns s - q.a_h, a move of
+    the whole row the softmax does not see. A plaintext sum: no level, no product (the slots of no real score are
+    masked by the score placing)."""
+    d = rt.dims
+    a = np.asarray(cfg.shift_vec, dtype=np.float64).reshape(d.H_real, d.d_head_real)
+
+    def build():
+        full = np.zeros((d.d_head, d.H))
+        full[:d.d_head_real, :d.H_real] = -a.T
+        return np.resize(np.repeat(full.ravel(), d.t), d.N)
+    key = ("pf.kshift", "%08x" % (hash(cfg.shift_vec) & 0xffffffff))
+    return [None if k is None else rt.add_mask(k, key, build) for k in K]
+
+
+def _score_mean(d, cfg, c, mean: float, kcs):
+    """(key part, value) taken off chunk c's real scores: the clip range's middle, plus on a shifted softmax the head's
+    b_h + g_h ln kc (a head-packed pair: chunk c0 + 1's heads moved half a group up)."""
+    if not cfg.shift_vec:
+        return (), mean
+    h = (np.arange(d.N) % d.tH) // d.t
+    if _hp_pair(c) is not None:
+        h = h % (d.H // 2)
+    b, g = np.zeros(d.H), np.zeros(d.H)
+    b[:d.H_real], g[:d.H_real] = cfg.shift_bias, cfg.shift_lnkc or 0.0
+    tag = "%08x" % (hash((cfg.shift_bias, cfg.shift_lnkc)) & 0xffffffff)
+    return ("sh", tag), mean + b[h] + g[h] * math.log(kcs[0])
 
 
 def _sm_cheb(rt, S, cfg, ch: Chunks, c: int, prefix: bool, m0: int = 0, periodic=None):
@@ -748,13 +777,17 @@ def _sm_cheb(rt, S, cfg, ch: Chunks, c: int, prefix: bool, m0: int = 0, periodic
     mean = (cfg.clip_hi + cfg.clip_lo) / 2.0
     sf = 2.0 ** (-cfg.log2delta1 - cfg.log2delta2)
     pw = 2 ** cfg.log2delta1
+    kcs = _kcs_of(ch, c)
+    if cfg.shift_vec and (prefix or len(set(kcs)) > 1):
+        raise ValueError("a shifted softmax in the prefill: bidirectional prompts (one key count), no prefix key")
+    tag, off = _score_mean(d, cfg, c, mean, kcs)
     out = []
     for m, s in enumerate(S, m0):
         per = m == periodic
         valid = _periodic_valid(d, ch, c) if per else _valid_of(d, ch, c, m, prefix)
         s = rt.add_mask(s, ("pf.sm.score", c, m, cfg.clip_lo, mean) + ch.key_tag + (prefix,) + (("per",) if per else ())
-                        + _layout_tag(ch),
-                        lambda valid=valid: np.where(valid, -mean, cfg.clip_lo - mean))
+                        + _layout_tag(ch) + tag,
+                        lambda valid=valid: np.where(valid, -off, cfg.clip_lo - mean))
         if cfg.exp_mask_fold:
             key, build = _sm_active(d, cfg, ch, c, prefix, m, valid, periodic=periodic)
             root = lambda sc, build=build: (lambda: sc * build() ** (1.0 / pw))
@@ -806,11 +839,12 @@ def _sm_joint(rt, za, zb, cfg):
     return fa, fb
 
 
-def prefill_softmax(rt, S, cfg, ch: Chunks, c: int, prefix: bool = False, Z=None, periodic=None):
+def prefill_softmax(rt, S, cfg, ch: Chunks, c: int, prefix: bool = False, Z=None, periodic=None,
+                    beside: bool = False):
     """softmax_thor over chunk c's packed scores S with per-lane (kc-dependent) reciprocal seeds.
     `Z`: precomputed masked exps (the joint path). A config centred on key 0 takes scores whose keys came off key 0
-    (prefill_attention's centre_keys)."""
-    sink_only(cfg, "prefill_softmax")
+    (prefill_attention's centre_keys). `beside`: (z, 1 / s) of the last round instead of their products."""
+    sink_only(cfg, "prefill_softmax", shift=True)
     ops, d = rt.ops, rt.dims
     c0 = _pair_of(c)
     pos = ch.lanes(c if c0 is None else c0)
@@ -856,6 +890,10 @@ def prefill_softmax(rt, S, cfg, ch: Chunks, c: int, prefix: bool = False, Z=None
                 per = np.real(D.vec).reshape(-1, d.tH)[0].reshape(d.H, d.t)[:d.H_real, :len(pos)]
                 print("      D>8 at (head,pos):", [(int(h), int(pos[l])) for h, l in zip(*np.nonzero(per > 8))][:20])
             print(f"      round {k} c={c} D [{dvv.min():.3g},{dvv.max():.3g}] a {min(a_vals):.3g}..{max(a_vals):.3g} b {min(b_vals):.3g}..{max(b_vals):.3g} iters {iters} R*D [{np.nanmin(np.real(R.vec*D.vec)[hv]):.3g},{np.nanmax(np.real(R.vec*D.vec)[hv]):.3g}]")
+        if beside and k == len(per_lane[0]) - 1:
+            return Z, R
+        if getattr(ops, "pf_sm_recip_hint", 0) and k < len(per_lane[0]) - 1:
+            ops.bootstrap_hint(R, ops.headroom(ops.pf_sm_recip_hint))
         Y = [ops.mult(z, R) for z in Z]
     return Y
 
@@ -901,6 +939,8 @@ def prefill_attention(rt, Qd, Kd, Vd, cfg, ch: Chunks, kv=None, rope=None, prefi
         if prefix is not None:
             raise ValueError("prefill_attention: a softmax centred on key 0 with a public prefix key runs on the CCMM")
         K = centre_keys(rt, K, ch)
+    if cfg.shift_vec:
+        K = shift_keys(rt, K, cfg, ch)
     gscale = 1.0 / math.sqrt(d.d_head_real)
     rotK, rotV = {}, {}
 
@@ -1342,7 +1382,9 @@ def prefill_attention(rt, Qd, Kd, Vd, cfg, ch: Chunks, kv=None, rope=None, prefi
         return [dict(S=S, offs=offs, nq=nq, u_pre=u_pre, pre=pre, groups=groups, per=per_m, qs=qset[id(Q)])
                 for S, Q in zip(SL, QL)]
 
-    def pv_stage(c, sts, PL):
+    def pv_stage(c, sts, PL, RL=None):
+        """P.V of chunk c for each query set; RL (PF_SM_BESIDE): PL holds the last round's scores and RL the reciprocals
+        of their sums, tH-periodic as the output's (head, lane), so the sum over the keys takes them."""
         st = sts[0]
         nq, u_pre, pre, groups = st["nq"], st["u_pre"], st["pre"], st["groups"]
         with rt.step("softmax_v"):
@@ -1401,12 +1443,15 @@ def prefill_attention(rt, Qd, Kd, Vd, cfg, ch: Chunks, kv=None, rope=None, prefi
                         accs[i] = prod
                     else:
                         ops.inplace_add(accs[i], prod)
-            return [im_cleanse(ops, acc) for acc in accs]
+            outs = [im_cleanse(ops, acc) for acc in accs]
+            return outs if RL is None else [ops.mult(o, r) for o, r in zip(outs, RL)]
 
     hpack = (_SM_HPACK and not _SM_JOINT and prefix is None and 2 * d.H_real <= d.H
              and (nc % 2 == 0 if ch.bidir else nc == 2))
     kpack = (_SM_KPACK and not hpack and not _SM_JOINT and score_map is None
              and not isinstance(prefix, PublicPrefix) and _kp_fits(d, ch, prefix is not None))
+
+    beside = getattr(ops, "pf_sm_beside", False) and prefix is None and not _SM_JOINT and not kpack
 
     def attend(QL):
         outs = [[None] * nc for _ in QL]
@@ -1429,17 +1474,21 @@ def prefill_attention(rt, Qd, Kd, Vd, cfg, ch: Chunks, kv=None, rope=None, prefi
             h2 = d.tH // 2
             for k in range(0, nc, 2):
                 sts = [qkt_stage(c, QL) for c in (k, k + 1)]
-                PL = [[], []]
+                PL, RL = [[], []], [[], []]
                 for s0, s1 in zip(*sts):
                     with rt.step("softmax"):
                         n0 = len(s0["S"])
                         S = [ops.add(a, ops.rotate(b, d.N - h2)) for a, b in zip(s0["S"], s1["S"])] + \
                             [ops.rotate(x, d.N - h2) for x in s1["S"][n0:]]
-                        P = prefill_softmax(rt, S, cfg, ch, _hp(k // 2))
+                        P = prefill_softmax(rt, S, cfg, ch, _hp(k // 2), beside=beside)
+                        if beside:
+                            P, r = P
+                            RL[0].append(r)
+                            RL[1].append(ops.rotate(r, h2))
                     PL[0].append(P[:n0])
                     PL[1].append([ops.rotate(x, h2) for x in P])
                 for j, c in enumerate((k, k + 1)):
-                    for i, o in enumerate(pv_stage(c, sts[j], PL[j])):
+                    for i, o in enumerate(pv_stage(c, sts[j], PL[j], RL[j] if beside else None)):
                         outs[i][c] = o
         elif kpack:
             sh = _kp_shift(d, ch)
@@ -1462,8 +1511,9 @@ def prefill_attention(rt, Qd, Kd, Vd, cfg, ch: Chunks, kv=None, rope=None, prefi
                 PL = []
                 for st in sts:
                     with rt.step("softmax"):
-                        PL.append(prefill_softmax(rt, st["S"], cfg, ch, c, st["pre"], periodic=st["per"]))
-                for i, o in enumerate(pv_stage(c, sts, PL)):
+                        PL.append(prefill_softmax(rt, st["S"], cfg, ch, c, st["pre"], periodic=st["per"], beside=beside))
+                RL = [r for _, r in PL] if beside else None
+                for i, o in enumerate(pv_stage(c, sts, [z for z, _ in PL] if beside else PL, RL)):
                     outs[i][c] = o
         return [[join(ops, o[2 * c], o[2 * c + 1] if ch.has(2 * c + 1) else None) for c in range(ch.n_ct)]
                 for o in outs]

@@ -14,6 +14,17 @@ pub const MEMCPY_D2D: i32 = 3;
 /// cudaMemcpyDefault: the direction from unified addresses (also across devices).
 pub const MEMCPY_DEFAULT: i32 = 4;
 pub const STREAM_NON_BLOCKING: u32 = 1;
+/// cudaLaunchAttributeMemSyncDomainMap, valid for streams.
+pub const ATTR_SYNC_DOMAIN_MAP: i32 = 9;
+/// cudaDevAttrMemSyncDomainCount.
+pub const DEV_SYNC_DOMAINS: i32 = 126;
+/// cudaLaunchAttributeValue holding a cudaLaunchMemSyncDomainMap (the ids of the default and the remote domain); the
+/// union is 64 bytes.
+#[repr(C, align(8))]
+pub struct StreamAttrValue {
+    pub domains: [u8; 2],
+    pub pad: [u8; 62],
+}
 pub const EVENT_DISABLE_TIMING: u32 = 2;
 pub const CAPTURE_MODE_GLOBAL: i32 = 0;
 /// cudaErrorPeerAccessAlreadyEnabled (not sticky, but left in the last-error slot the launchers read).
@@ -31,6 +42,7 @@ extern "C" {
     pub fn cudaMemsetAsync(dst: *mut c_void, v: i32, n: usize, s: cudaStream_t) -> cudaError_t;
     pub fn cudaStreamCreateWithFlags(s: *mut cudaStream_t, flags: u32) -> cudaError_t;
     pub fn cudaStreamCreateWithPriority(s: *mut cudaStream_t, flags: u32, priority: i32) -> cudaError_t;
+    pub fn cudaStreamSetAttribute(s: cudaStream_t, attr: i32, value: *const StreamAttrValue) -> cudaError_t;
     pub fn cudaDeviceGetStreamPriorityRange(least: *mut i32, greatest: *mut i32) -> cudaError_t;
     pub fn cudaDeviceGetAttribute(v: *mut i32, attr: i32, dev: i32) -> cudaError_t;
     pub fn cudaStreamDestroy(s: cudaStream_t) -> cudaError_t;

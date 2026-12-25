@@ -35,6 +35,10 @@ type S = CudaStream;
 
 /// Run `f` on a copy of the arguments when the stream passes this point (0, or the argument check's code).
 fn launch<A: Copy + 'static>(a: *const A, s: S, check: impl FnOnce(&A) -> i32, f: fn(&A)) -> i32 {
+    launch_if(a, s, check, |_| false, f)
+}
+/// `launch`; `dependent`: the card may issue it as a dependent launch (`pc_hostrt::submit_dependent`).
+fn launch_if<A: Copy + 'static>(a: *const A, s: S, check: impl FnOnce(&A) -> i32, dependent: impl FnOnce(&A) -> bool, f: fn(&A)) -> i32 {
     // SAFETY: the launcher ABI hands a valid argument struct; launches copy it (a CUDA launch takes it by value)
     let a = unsafe { *a };
     let rc = check(&a);
@@ -53,6 +57,8 @@ fn launch<A: Copy + 'static>(a: *const A, s: S, check: impl FnOnce(&A) -> i32, f
                 f(&a);
                 prof_add(std::any::type_name::<A>(), t.elapsed().as_secs_f64());
             })
+        } else if dependent(&a) {
+            pc_hostrt::submit_dependent(s, move || f(&a))
         } else {
             pc_hostrt::submit(s, move || f(&a))
         }
@@ -146,6 +152,10 @@ const fn build<W: Hw>(inst: Instance) -> KernelTable {
         submul_many: elem::submul_many::<W>,
         pack_split: ks::pack_split::<W>,
         pack_dot: ks::pack_dot::<W>,
+        coeff_many: coeffrows::coeff_many::<W>,
+        ks_dot_pairs: ks::ks_dot_pairs::<W>,
+        conv_ntt: rescale::conv_ntt::<W>,
+        ks_steps: rescale::ks_steps::<W>,
         tfhe: tfhe::tfhe,
     }
 }

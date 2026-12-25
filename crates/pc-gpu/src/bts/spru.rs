@@ -392,8 +392,8 @@ impl<'a, W: DevWord> Spru<'a, W> {
             atob_group: None,
             groups: BTreeMap::new(),
             relin: None,
-            rot_source: KskSource::Regen,
-            relin_source: KskSource::Regen,
+            rot_source: crate::ks::key_source("spru"),
+            relin_source: crate::ks::key_source("spru"),
             cs,
             ept_ptrs,
             ev,
@@ -604,7 +604,7 @@ impl<'a, W: DevWord> Spru<'a, W> {
             let g = self.groups.get(&vec![st]).ok_or_else(|| shape("spru", format!("no key group for rotation {st}")))?;
             rotate::rotate(ctx, ex, kc, sh, g, a, st, tmp)?;
             let top = a.top(ctx.shape)?;
-            match ops.rr.as_ref().filter(|rr| rr.serves(top, kb) && kc_relin.source == KskSource::Regen) {
+            match ops.rr.as_ref().filter(|rr| rr.serves(top, kb)) {
                 Some(rr) => {
                     let r = sh.mult(&a.meta, &tmp.meta)?;
                     if !r.pre.is_empty() {

@@ -278,6 +278,26 @@ def eval_chebyshev_bsgs(ops, x, coeffs, a: float, b: float, eps: float | None = 
     return _cheb_rec(ops, T, y, m, coeffs, leaves)
 
 
+def cheb_top_split(ops, y, coeffs, eps: float | None = None):
+    """(Q, T_k, R) with sum_i c_i T_i(y) = Q T_k + R, k the largest power of two <= the degree, y on [-1, 1]: the series
+    short of its last product. A factor w multiplied into it as Q (T_k w) + R w costs no level beyond the series' own."""
+    coeffs = _cheb_trim(coeffs, eps)
+    n = len(coeffs) - 1
+    L = n.bit_length()
+    m = 1 << ((L + 1) // 2)
+    k = 1 << (L - 1)
+    if k < m or n == k:
+        raise ValueError(f"cheb_top_split: degree {n}")
+    T = {1: y}
+    for i in list(range(2, m)) + [m << j for j in range(L) if m << j <= k]:
+        p = ops.square(T[i // 2]) if i % 2 == 0 else ops.mult(T[i // 2 + 1], T[i // 2])
+        T[i] = ops.add(ops.add(p, p), -1.0) if i % 2 == 0 else ops.sub(ops.add(p, p), y)
+        if getattr(ops, "realize_shared", False):
+            ops.realize(T[i])
+    q, r = _cheb_split(coeffs, k)
+    return _cheb_rec(ops, T, y, m, q, None), T[k], _cheb_rec(ops, T, y, m, r, None)
+
+
 class _AlignedBabies:
     """CHEB_ALIGN=1: the leaves' view of the babies. A leaf sums c_i T_i over babies of 3-4 different depths, and the
     runtime's add re-aligns (scalar product + rescale) the running sum at every depth step, in every leaf. Here each
@@ -650,17 +670,19 @@ def goldschmidt_recip(ops, D, alpha: float, beta: float, iters: int, scale: floa
     `num` (SM_CHEB_GS on a complex payload only): a real numerator N the reciprocal multiplies, folded into the seed
     product, P = -i (G (i D + mu N)): the recursion's imaginary part carries N R, so the result is N / D with no final
     product (one level and one product less) and the running state is the one ciphertext P throughout (a refresh
-    anywhere inside the recursion refreshes all of it)."""
+    anywhere inside the recursion refreshes all of it). A callable `num(ct, mu)` adds mu times a plaintext numerator to ct
+    instead (a mask: the result is mask / D, one product with a value made beside the recursion finishes the division)."""
     a, b = alpha * scale, beta * scale * scale        # scale F_init(scale D) = a - b D
     if cheb is not None:
         kap, mu = cheb
         if ops.complex_payload:
             G = ops.add(ops.mult(D, 0.5 * b), -0.5 * a) if Dh is None else ops.add(Dh, -0.5 * a)
-            if num is None:
-                m = mu
+            if callable(num):
+                X = num(ops.mult_i(D), mu)
             else:
-                m = num if mu == 1.0 else ops.mult(num, mu)
-            P = ops.negate(ops.mult_i(ops.mult(G, ops.add(ops.mult_i(D), m))))   # -kappa_0 D F / 2 + i mu kappa_0 F / 2 (x N)
+                m = mu if num is None else (num if mu == 1.0 else ops.mult(num, mu))
+                X = ops.add(ops.mult_i(D), m)
+            P = ops.negate(ops.mult_i(ops.mult(G, X)))   # -kappa_0 D F / 2 + i mu kappa_0 F / 2 (x N)
             for j in range(iters - 1):
                 P = ops.mult(P, ops.add(ops.add(P, ops.conjugate(P)), 2.0 * kap[j]))
             return ops.mult_i(ops.sub(ops.conjugate(P), P))

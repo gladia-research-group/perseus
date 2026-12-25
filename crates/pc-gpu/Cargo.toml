@@ -23,6 +23,9 @@ pc-tfhe = { path = "../pc-tfhe" }
 rayon = { workspace = true }
 thiserror = { workspace = true }
 
+[dev-dependencies]
+pc-hostrt = { path = "../pc-hostrt" }
+
 [[bin]]
 name = "pc-gpu-smoke"
 path = "src/bin/smoke.rs"

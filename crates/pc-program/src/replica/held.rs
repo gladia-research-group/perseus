@@ -12,9 +12,10 @@ pub(super) const ROW_OVER_MS: f64 = 0.05;
 
 /// PC_STREAM_HELD=auto: each device keeps the streamed weight rows its own sums read after their first upload, every row
 /// on one device: this device's share of them, what its memory has room for beside the rest of the session
-/// (`set_auto_share`), the devices alike at most; None = off (weight frames).
+/// (`set_auto_share`), the devices alike at most; None = off (weight frames). One device keeps every row or none.
 pub fn held_share(devs: usize) -> Option<f64> {
-    (held_auto() && devs > 1).then(|| f64::from_bits(AUTO_SHARE.load(std::sync::atomic::Ordering::Relaxed)).min(1.0 / devs as f64))
+    let s = f64::from_bits(AUTO_SHARE.load(std::sync::atomic::Ordering::Relaxed));
+    (held_auto() && (devs > 1 || s >= 1.0)).then(|| s.min(1.0 / devs as f64))
 }
 
 static AUTO_SHARE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0x3FF0_0000_0000_0000); // 1.0

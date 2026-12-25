@@ -262,6 +262,32 @@ __device__ __forceinline__ void pdl_wait() {
 #endif
 }
 
+// For kernels that are launched dependent only when asked (tune.cuh DepLaunch). Declared first: the next grid may be placed.
+// `wait()` stands before the first access, read or write, to anything an earlier launch touches; the tables built at setup
+// (rows, primes, key pointers, seeds) are loaded before it, while the grid before this one drains. Every path of a kernel
+// goes through it (bench/emu/deps.cpp checks both). `ride` (KS_RIDE): this grid shares no word with the one before it and does
+// not wait; its last block alone waits, at the end, so this grid is complete only when that one is, and a grid that waits
+// for this one waits for both. (One block, not all: blocks that wait hold their place on an SM.) The waits are no-ops in a
+// grid launched without the attribute.
+struct DepScope {
+    const bool ride;
+    __device__ __forceinline__ explicit DepScope(bool r = false, bool quiet = false) : ride(r) {
+        if (!quiet) pdl_trigger();
+    }
+    __device__ __forceinline__ void wait() const {
+        if (!ride) pdl_wait();
+    }
+    __device__ __forceinline__ ~DepScope() {
+        if (ride && blockIdx.x + 1 == gridDim.x && blockIdx.y + 1 == gridDim.y) pdl_wait();
+    }
+};
+
+// `bytes` (a multiple of 16) from a 16-byte aligned address on into L2, by one lane; nothing below sm_90
+__device__ __forceinline__ void prefetch_l2_run(const void* a, uint32_t bytes) {
+#if __CUDA_ARCH__ >= 900
+    asm volatile("cp.async.bulk.prefetch.L2.global [%0], %1;" ::"l"(a), "r"(bytes) : "memory");
+#endif
+}
 // One 128-byte line (16-byte aligned) into L2 under the cache policy `pol` (a bulk prefetch, sm_90+; below it a plain
 // L2 prefetch of the line, without the policy).
 __device__ __forceinline__ void prefetch_l2_line(const char* q16, uint64_t pol) {

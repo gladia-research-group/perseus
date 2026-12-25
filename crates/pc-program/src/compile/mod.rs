@@ -11,16 +11,21 @@ pub mod alloc;
 pub mod apply_plan;
 pub mod batch;
 pub mod check;
+pub mod clones;
+pub mod lanes;
+pub mod macs;
 pub mod msum;
 pub mod resolve;
 pub mod rotacc;
 pub mod rotcancel;
 pub mod rr;
+pub mod rsgroup;
 pub mod share;
 pub mod sink;
 pub mod stream;
 pub mod tree;
 pub mod two;
+pub mod weave;
 
 use crate::error::{Error, Result};
 use crate::graph::BlockGraph;
@@ -695,7 +700,30 @@ fn compile_block_with(
         Some(4) => 4,
         Some(v) => return Err(Error::Config { knob: "exec.pull_rr", msg: format!("PC_PULL_RR={v}: unset / 0 (off) or 4 (batches of four)") }),
     };
+    // PC_MAC_SINK: plaintext products next to the one add that reads them
+    if macs::on() {
+        let n = macs::sink(&mut p);
+        eprintln!("[mac-sink] {label}: {n} plaintext products moved next to their add");
+    }
+    // PC_DROP_CLONES: the `x + 0` copies of the model code
+    if clones::on() {
+        let n = clones::drop(&mut p);
+        eprintln!("[drop-clones] {label}: {n} copies dropped");
+    }
     batch::batch(&mut p, k_max, opts.schedule, opts.batch_cf_free, pair, rr_k);
+    // PC_PULL_KS: conjugations and products joined with independent siblings further on
+    if batch::pull_ks_on() {
+        let n = batch::pull_ks(&mut p, k_max as usize);
+        p.batch_report = batch::report(&p, k_max, p.batch_report.pair);
+        eprintln!("[pull-ks] {label}: {n} key switches joined");
+    }
+    // PC_RS_GROUP: independent rescales in one launch sequence
+    if rsgroup::size() > 1 {
+        use pc_shadow::group::{rs_rows, GroupBy};
+        let (n, b) = rsgroup::group(&mut p, &sh, ChainShape::of(&chain_of(cfg)?), GroupBy { k: rsgroup::size(), rows: rs_rows() });
+        p.batch_report = batch::report(&p, k_max, p.batch_report.pair);
+        eprintln!("[rs-group] {label}: {n} rescales in {b} batches");
+    }
     let word_bytes = 4u64;
     // PC_SCHED2: the ops reordered by a two-device list schedule, each op's device as a hint for the replica lane
     if two::on() {
@@ -723,7 +751,21 @@ fn compile_block_with(
             eprintln!("[sched2] {label}: regions: spans {:.1} ms, sum max(cp, w/2) {:.1}, sum w/2 {:.1}; {} chain-bound regions spanning {:.1} ms; idle copy {:.1} dep {:.1} join {:.1} ms, copies {:.1} ms (from inputs {:.1}, light {:.1}, heavy {:.1}, finishes {:.1})", r.spans, r.bound, r.half, r.chain_regions, r.chain_spans, r.idle[0], r.idle[1], r.idle[2], r.copies_ms, r.copies_by[0], r.copies_by[1], r.copies_by[2], r.copies_by[3]);
         }
     }
-    alloc::alloc(&mut p, sh.cfg.chain.n_q, env.ring_dim as u64 * word_bytes);
+    // PC_INTERLEAVE=list:<n>: the ops in the order an ideal schedule on n devices starts them
+    if weave::lanes() > 0 && !two::on() {
+        weave::list(&mut p, weave::lanes());
+    }
+    // PC_LANE_ORDER: the ops reordered for the compute and the side lane of one device, with their slots
+    if lanes::on() && !two::on() && weave::lanes() == 0 {
+        let q = p.clone();
+        let r = lanes::schedule(&mut p, sh.cfg.chain.n_q, env.ring_dim as u64 * word_bytes, lanes::extra_slots());
+        eprintln!("[lane-order] {label}: {} ops in {} atoms, {} on the side lane, slots {} -> {}{}{}", r.ops, r.atoms, r.side, r.slots0, r.slots, if r.kept { "" } else { " (no order fits: program order)" }, if r.kept && !r.units_same { " (rotation units differ)" } else { "" });
+        if let Ok(dir) = std::env::var("PC_LANE_DUMP") {
+            lanes::dump(&dir, label, &q, &p, sh.cfg.chain.n_q);
+        }
+    } else {
+        alloc::alloc(&mut p, sh.cfg.chain.n_q, env.ring_dim as u64 * word_bytes);
+    }
     let mut rep = check::verify(&sh, &p);
     let mut errors = lower_errors;
     errors.extend(user_region_sites(&ChainShape::of(&chain_of(cfg)?), &p.bts_sites));

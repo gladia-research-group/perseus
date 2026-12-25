@@ -1,11 +1,16 @@
 //! The user ops at every level of the user region, on one chain: device ms per op (median) and decrypted bits.
 //!
-//!   pc-bench ops [--reps 20] [--seeds 2]          (chain: PC_BENCH_CHAIN, default n32a4)
+//!   pc-bench ops [--reps 20] [--seeds 2] [--levels 28,36,44]          (chain: PC_BENCH_CHAIN, default n32a4)
 //!
 //! From the dense landing down to the StC-first entry and the level below it, on a fresh encryption at the level's
 //! scale: a rotation (one key, K = 1), the relinearized product x * x and its rescale, a scalar product (element-wise),
 //! an add. Bits: -log2 of the worst real-part error of x * x (after the rescale) and of rot(x), relative to 1, over
-//! `seeds` inputs of |x| <= 1. What an alternating user region (n32sp) changes against n32a4 is the limbs live at a
+//! `seeds` inputs of |x| <= 1. `--stress R`: no times; every one of R outputs per level and op is compared on the device with the first
+//! output (the first with the hash `--ref FILE` names: lines `ref ..` of a `--hashes` run with plain settings), half of them issued on
+//! an idle card, half behind other work; exit 1 on any wrong output. Bits there: as above. `--queued M`: after each
+//! line a second one, `queued | level | ..`, with the ms per op of M issued one behind the other while the stream is held, so that the
+//! host's time to issue a launch (about 3 us; the small levels' ops are short enough to wait for it) does not count; the first line
+//! times one op at a time on an idle card. What an alternating user region (n32sp) changes against n32a4 is the limbs live at a
 //! level and its scale.
 use pc_core::encode::{Complex, Encoder, Payload};
 use pc_core::keys::SecretKey;
@@ -23,6 +28,7 @@ use pc_gpu::rotate::{rotate, KsCfg};
 use pc_gpu::{Context, Ct, Executor, MemCfg, MemPlan, PoolClass};
 use pc_shadow::{BtsConfig, CtMeta, Quirks, Shadow, ShadowConfig};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 type W = u32;
@@ -41,19 +47,43 @@ fn vals(seed: u64, n: usize) -> Vec<Complex> {
         .collect()
 }
 
+extern "C" {
+    fn cudaLaunchHostFunc(s: pc_cuda::RawStream, f: extern "C" fn(*mut std::ffi::c_void), data: *mut std::ffi::c_void) -> i32;
+}
+/// 0: the stream waits here; 1: it goes on; 2: nobody let it go on for 50 ms
+static GATE: AtomicU32 = AtomicU32::new(1);
+extern "C" fn held(_: *mut std::ffi::c_void) {
+    let t = std::time::Instant::now();
+    while GATE.load(Ordering::Acquire) == 0 {
+        if t.elapsed().as_millis() > 50 {
+            GATE.store(2, Ordering::Release);
+        }
+        std::hint::spin_loop();
+    }
+}
+
 fn median(mut v: Vec<f64>) -> f64 {
     v.sort_by(|a, b| a.total_cmp(b));
     v[v.len() / 2]
 }
 
 fn run(args: &[String]) -> Res<()> {
-    let (mut reps, mut seeds) = (20usize, 2usize);
+    let (mut reps, mut seeds, mut queued) = (20usize, 2usize, 0usize);
+    let (mut stress, mut hashes, mut refs) = (0usize, false, None);
+    let mut only: Vec<String> = vec![];
+    let mut levels: Vec<u32> = vec![];
     let mut i = 0;
     while i < args.len() {
         let v = args.get(i + 1).ok_or("missing value")?;
         match args[i].as_str() {
             "--reps" => reps = v.parse()?,
+            "--queued" => queued = v.parse()?,
             "--seeds" => seeds = v.parse()?,
+            "--stress" => stress = v.parse()?,
+            "--ref" => refs = Some(crate::stress::read_ref(v)?),
+            "--hashes" => hashes = v == "1",
+            "--levels" => levels = v.split(',').map(str::parse).collect::<std::result::Result<_, _>>()?,
+            "--only" => only = v.split(',').map(String::from).collect(),
             o => return Err(format!("unknown argument {o}").into()),
         }
         i += 2;
@@ -89,7 +119,11 @@ fn run(args: &[String]) -> Res<()> {
     Ops::<W>::reserve(&mut mp, &ocfg);
     mp.reserve("relin.rr", pc_gpu::relin::RelinRescaler::<W>::bytes(&chain, &lay, 1)?);
     let ctb = pc_cuda::Arena::bytes_for::<W>(CtBuf::<pc_cuda::Compute, W>::words(&lay, 1));
-    mp.reserve("bench.cts", 3 * ctb);
+    let stressing = stress > 0 || hashes;
+    mp.reserve("bench.cts", if stressing { 5 } else { 3 } * ctb);
+    if stressing {
+        mp.reserve("diff.count", pc_gpu::ops::DiffCount::bytes(lay.rows(), 2 * crate::stress::SLOTS));
+    }
     let arena = mp.allocate(&dev)?;
     let mut ex = Executor::<W>::new(&dev, &arena, &mp)?;
     ex.ks.carve_regen(&arena, &lay)?;
@@ -114,10 +148,15 @@ fn run(args: &[String]) -> Res<()> {
     let mut x = Ct::new(CtMeta::new(0, 1), CtBuf::new(&arena, "bench.cts", lay, 1)?);
     let mut y = Ct::new(CtMeta::new(0, 1), CtBuf::new(&arena, "bench.cts", lay, 1)?);
     let mut z = Ct::new(CtMeta::new(0, 1), CtBuf::new(&arena, "bench.cts", lay, 1)?);
+    let mut look = match stressing {
+        true => Some((Ct::new(CtMeta::new(0, 1), CtBuf::new(&arena, "bench.cts", lay, 1)?), Ct::new(CtMeta::new(0, 1), CtBuf::new(&arena, "bench.cts", lay, 1)?), pc_gpu::ops::DiffCount::new(&arena, lay.rows(), 2 * crate::stress::SLOTS)?)),
+        false => None,
+    };
     arena.freeze();
     let enc = Encoder::new(&chain);
     let (ev0, ev1) = (Event::timing(&dev)?, Event::timing(&dev)?);
-    let kc = KsCfg { plans: &kplans, source: KskSource::Regen };
+    // PC_BENCH_DENSE_KEYS=1: the resident dense keys read as the sessions read them (the FNV columns equal the packed run's)
+    let kc = KsCfg { plans: &kplans, source: if layout == KskLayout::Dense { KskSource::Cached } else { KskSource::Regen } };
     let ctw = lay.ct_words();
     // the dense landing (28: CtS and EvalMod above it) down to the level below the StC-first entry
     let shape = ctx.shape;
@@ -141,8 +180,13 @@ fn run(args: &[String]) -> Res<()> {
         }
         Ok(f)
     };
+    let mut wrong = 0usize;
     let mut lv = 28;
     while lv <= entry + shape.unit {
+        if !(levels.is_empty() || levels.contains(&lv)) {
+            lv += shape.unit;
+            continue;
+        }
         let top = ctx.top_of(lv)?;
         let sf = ctx.scale.sf(top as i32)?;
         let mut fresh = |x: &mut Ct<'_, W>, ex: &mut Executor<'_, W>, prng: &mut _, seed: u64| -> Res<Vec<Complex>> {
@@ -151,8 +195,9 @@ fn run(args: &[String]) -> Res<()> {
             encr.encrypt_sk(&ctx, &ex.compute, &sec, &[msg], CtMeta::new(lv, 1).with_nf(sf), x, prng)?;
             Ok(v)
         };
-        let time = |ex: &mut Executor<'_, W>, f: &mut dyn FnMut(&mut Executor<'_, W>) -> Res<()>| -> Res<f64> {
-            let mut t = Vec::new();
+        let mut lined = Vec::new();
+        let mut time = |ex: &mut Executor<'_, W>, f: &mut dyn FnMut(&mut Executor<'_, W>) -> Res<()>| -> Res<f64> {
+            let (mut t, mut tq) = (Vec::new(), Vec::new());
             for r in 0..reps + 2 {
                 ev0.record(&ex.compute)?;
                 f(ex)?;
@@ -162,8 +207,124 @@ fn run(args: &[String]) -> Res<()> {
                     t.push(ev0.elapsed_ms(&ev1)? as f64);
                 }
             }
+            while queued > 1 && tq.len() < reps / 4 + 2 {
+                GATE.store(0, Ordering::Release);
+                // SAFETY: a live stream; `held` touches a static only
+                if unsafe { cudaLaunchHostFunc(ex.compute.raw(), held, std::ptr::null_mut()) } != 0 {
+                    return Err("cudaLaunchHostFunc".into());
+                }
+                ev0.record(&ex.compute)?;
+                let issued = (0..queued).try_for_each(|_| f(ex));
+                ev1.record(&ex.compute)?;
+                let waited = GATE.swap(1, Ordering::AcqRel) == 0;
+                issued?;
+                ev1.sync()?;
+                if waited {
+                    tq.push(ev0.elapsed_ms(&ev1)? as f64 / queued as f64);
+                } else {
+                    // the host waited for the card in between (a pool ran out): fewer at a time
+                    queued /= 2;
+                    tq.clear();
+                    println!("[ops] at most {queued} operations in a line");
+                }
+            }
+            if queued > 1 {
+                lined.push(median(tq));
+            }
             Ok(median(t))
         };
+        if let Some((want, other, diff)) = look.as_mut() {
+            fresh(other, &mut ex, &mut prng, 7)?;
+            fresh(&mut x, &mut ex, &mut prng, 101)?;
+            let served = ops.rr.as_ref().is_some_and(|rr| rr.serves(top, 1));
+            for op in ["rotate", "relin", "rescale", "fused"] {
+                if (op == "fused" && !served) || !(only.is_empty() || only.iter().any(|o| o == op)) {
+                    continue;
+                }
+                if op == "rescale" {
+                    // its input, settled: the plain product (checked by its own hash below)
+                    ops.mult(&ctx, &mut ex, kc, &sh, &relin, &mut y, &x, &x)?;
+                }
+                let in_meta = y.meta;
+                // `mine` false: the same on another input. It goes before every run, so that no digit, conversion or output left in
+                // the workspace is ever the right one: a launch that reads too early must read wrong words
+                let mut go = |ex: &mut Executor<'_, W>, z: &mut Ct<'_, W>, mine: bool| -> Res<()> {
+                    let (x, y) = if mine { (&x, &y) } else { (&*other, &*other) };
+                    match op {
+                        "rotate" => rotate(&ctx, ex, kc, &sh, &rot1, x, 1, z)?,
+                        "relin" => ops.mult(&ctx, ex, kc, &sh, &relin, z, x, x)?,
+                        "rescale" => {
+                            z.buf.buf.copy_from(&ex.compute, &y.buf.buf, ctw)?;
+                            z.meta = in_meta;
+                            ops.rescale(&ctx, ex, &sh, std::slice::from_mut(z))?
+                        }
+                        _ => ops.mult_rescale(&ctx, ex, kc, &sh, &relin, z, Some(x), Some(x), false)?,
+                    };
+                    Ok(())
+                };
+                let key = format!("{name}.{lv}.{op}");
+                let good = refs.as_ref().and_then(|r| r.get(&key)).copied();
+                if refs.is_some() && good.is_none() {
+                    return Err(format!("no reference hash for {key}").into());
+                }
+                // the reference: the first output with the plain run's hash
+                let (mut tries, mut h) = (0, 0);
+                loop {
+                    go(&mut ex, &mut z, false)?;
+                    go(&mut ex, &mut z, true)?;
+                    h = if tries == 0 || good.is_some() { fnv(&z, &ex)? } else { h };
+                    if good.is_none_or(|g| g == h) {
+                        break;
+                    }
+                    tries += 1;
+                    if tries == 20 {
+                        break;
+                    }
+                }
+                if hashes {
+                    println!("ref {key} {h:016x}");
+                }
+                if tries == 20 {
+                    println!("[stress] {key}: none of 20 outputs has the plain words");
+                    wrong += 20;
+                    continue;
+                }
+                wrong += tries;
+                let ot = ctx.top_of(z.meta.level)?;
+                want.buf.buf.copy_from(&ex.compute, &z.buf.buf, ctw)?;
+                if stress > 0 {
+                    // the comparison itself: the other input's output differs in every row, in all but a few words
+                    diff.clear(&ex.compute)?;
+                    go(&mut ex, &mut z, false)?;
+                    diff.check(&ctx, &ex.compute, &z, want, ot, 0)?;
+                    let d = &diff.read(&ex.compute, ot)?[0];
+                    if d.len() != 2 * (ot + 1) || d.iter().any(|r| (r.2 as usize) < n - n / 1000) {
+                        return Err(format!("{key}: the comparison misses differences").into());
+                    }
+                }
+                let mut t = crate::stress::Tally::default();
+                while t.runs < stress {
+                    let k = (stress - t.runs).min(crate::stress::SLOTS);
+                    diff.clear(&ex.compute)?;
+                    for i in 0..k {
+                        go(&mut ex, &mut z, false)?;
+                        if (t.runs + i) % 2 == 0 {
+                            ex.sync_compute()?;
+                        }
+                        go(&mut ex, &mut z, true)?;
+                        diff.check(&ctx, &ex.compute, &z, want, ot, 2 * i)?;
+                        diff.check(&ctx, &ex.compute, &z, want, ot, 2 * i + 1)?;
+                    }
+                    t.take(&key, diff, &ex.compute, ot, k)?;
+                }
+                wrong += t.wrong;
+                if stress > 0 {
+                    println!("[stress] {key}: {} of {} outputs wrong ({} on an idle card, {} changed after the first look){}", t.wrong, t.runs, t.idle, t.moved, if tries > 0 { format!("; {tries} before the reference") } else { String::new() });
+                }
+            }
+            lv += shape.unit;
+            continue;
+        }
         fresh(&mut x, &mut ex, &mut prng, 7)?;
         let t_rot = time(&mut ex, &mut |ex| Ok(rotate(&ctx, ex, kc, &sh, &rot1, &x, 1, &mut y)?))?;
         let t_mul = time(&mut ex, &mut |ex| Ok(ops.mult(&ctx, ex, kc, &sh, &relin, &mut y, &x, &x)?))?;
@@ -221,7 +382,16 @@ fn run(args: &[String]) -> Res<()> {
             fnvs[2],
             fnvs[3]
         );
+        if queued > 1 && lined.len() >= 5 {
+            println!("queued | {lv} | {top} | {} |", lined.iter().map(|t| format!("{t:.4}")).collect::<Vec<_>>().join(" | "));
+        }
         lv += shape.unit;
+    }
+    if stress > 0 {
+        println!("[stress] {wrong} wrong outputs in all");
+        if wrong > 0 {
+            return Err("words differ".into());
+        }
     }
     Ok(())
 }

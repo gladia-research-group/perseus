@@ -9,7 +9,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
-#define PC_KERNELS_ABI 32u
+#define PC_KERNELS_ABI 36u
 #define PC_RING_ABI 8u
 // the ring tables (RingTable) are compiled once per ring size with -DPC_LOGN; everything else is N = 2^16
 #ifndef PC_LOGN
@@ -76,6 +76,9 @@ static_assert(sizeof(PolyRef) == 24, "PolyRef layout");
 //     1: eout[r] = (x - v) s            (ModDown's last step: (x - conv) P^-1)
 //     2: eout[r] = d[r] + (x - v) s     (the same, accumulated: d = ed, or eout when ed is null; ABI 12)
 //     3: eout[r] = x s + v              (the rescale's combine: alpha x + the correction)
+//     5: eout[r] = f (d[r] w + (x - v) s) + k   (u32, erows 0, one x: ModDown, or ModDown with a rescale, with what follows it)
+//        w = eouts[0][prime id], Shoup companions eouts[1] (null: 1); f = xnum (1 or 2); k = eouts[2][prime id] (null: 0) on
+//        rows erow0 + i < xstride of the launch
 //   lazy: 1 when every prime of the launch is below 2^30: lazy butterflies at u32 (same canonical result); 2 when
 //   every prime is below 2^28: the forward transform's words grow to 16p between its few reductions.
 // ABI 17: an inverse transform with es non-null scales row i by es[i] (Shoup companion ess[i]) in place of N^-1 (a
@@ -103,8 +106,15 @@ struct NttArgs {
     int32_t xnum, lazy;
     uint64_t xstride;
     const void* ed;
+    // grouped epilogue outputs (erows > 0): row i of the launch stores at eouts[(erow0 + i) / erows] + r in place of eout + r
+    // (r = the row's word offset in base; each pointer is biased by its own rows' place there)
+    // epi 4: epi 3 with a buffer per ciphertext for x too (at most 4 ciphertexts): x at eouts[4 + (erow0 + i) / erows] + r
+    void* eouts[8];
+    int32_t erows, erow0;
 };
-static_assert(sizeof(NttArgs) == 176, "NttArgs layout");
+static_assert(sizeof(NttArgs) == 248, "NttArgs layout");
+// lazy | NTT_HALVES (with lazy = 2): rprime[i] == rprime[i + nrows / 2] for the first half; words do not depend on it
+constexpr int32_t NTT_HALVES = 256;
 
 // ------------------------------------------------------------------------------------------------ BConv
 // Batched fast base conversion (coefficient domain), one launch for many jobs (digits x ciphertexts):
@@ -129,6 +139,8 @@ static_assert(sizeof(BconvJob) == 32, "BconvJob layout");
 
 // kind (ABI 21): 0 any jobs; 13, 14 or 15 (ABI 30: also 1 to 4) (u32 words): every job exact with that many sources (a
 // kernel of that body alone, launch() in bconv.cuh); the wide kernel ignores it
+// pad & 1 (0 is always right): every job is split, has at most 16 sources (15 when exact) and source primes below 2^31 (bconv_tcl.cuh)
+// pad & 2 (0 is always right): every job has its table (bconv_table.cuh) in the pool, its place in BconvJob::split >> 1
 struct BconvArgs {
     const void* src;
     void* dst;
@@ -137,15 +149,24 @@ struct BconvArgs {
     const PrimeConst* pr;
     int32_t njobs, max_tgt;
     int32_t kind, pad;
+    // ABI 35, host memory, null: none. The jobs again where all are prescaled, have a table and read consecutive rows, for
+    // bconv_quick.cuh: src_off the first source's row, prescaled the shift of the exact jobs' u (bconv_table.cuh, TAB_SHIFT)
+    const BconvJob* hjobs;
 };
-static_assert(sizeof(BconvArgs) == 56, "BconvArgs layout");
+static_assert(sizeof(BconvArgs) == 64, "BconvArgs layout");
+// inst/tc05.cu: the conversion of u32 words on tcgen05, at most `most` targets a block; -2: not on this card
+extern "C" int pc_bconv_tc05(const BconvArgs* a, int most, cudaStream_t s);
+// inst/bconv_line.cu: the one-wave conversion of a short launch, gx x gy x njobs blocks: whole lines, constants from the plan's tables, or both
+extern "C" int pc_bconv_line(const BconvArgs* a, int line, int tab, int gx, int gy, cudaStream_t s);
+// inst/bconv_quick.cu: the one-wave conversion with its loads in one round; fp & 1: u, fp & 2: the last quotient in doubles (sm_100), fp & 8: QuickJobs::fill; -2: not these jobs
+extern "C" int pc_bconv_quick(const BconvArgs* a, int fp, int gx, int gy, cudaStream_t s);
 
 // ------------------------------------------------------------------------------------------------ element-wise
 // One struct for the four row-set kernels; grid = (N/256, rows of rs, K*nparts).
 //   ew_add:     out = a + b (sub: a - b)
 //   ew_scale:   out = a * sc[row] (Shoup companion scs); special rows written as 0 when zero_p
 //   ew_sub_mul: out = (a - b) * sc[row]  (ModDown / ModDown+rescale epilogue in the NTT domain)
-//   ew_copy:    out = a
+//   ew_copy:    out = a; with sub = 2 (tests) out counts, per part and row, where a and b differ (elem.cuh, ew_diff)
 struct EwArgs {
     PolyRef out, a, b;
     RowSet rs;
@@ -208,6 +229,17 @@ static_assert(sizeof(PtDotArgs) == 128, "PtDotArgs layout");
 constexpr int32_t KS_ACC = 4;
 // c0_mode | KS_SUM: ks_dot_seg (u32, K = 1) sums its R rotations into rotation 0's output (other dot launchers refuse it)
 constexpr int32_t KS_SUM = 8;
+// c0_mode | KS_RIDE (scheduling only, the host ignores it; not with KS_ACC): the dot is launched dependent on the ModDown's
+// conversion, which shares no word with it, runs beside it, and ends after it (arith.cuh DepScope), so that whoever waits for
+// the dot also waits for the conversion
+constexpr int32_t KS_RIDE = 16;
+// c0_mode | KS_FENCE (scheduling only): never launched dependent, whatever PC_TUNE_DEP says. The dot before a riding one: dependent
+// launches stack several deep, and the riding dot reads the ModUp without waiting, so that must be done when this one starts
+constexpr int32_t KS_FENCE = 32;
+// c0_mode | KS_QUIET (scheduling only): the dot never declares that the next grid may start (arith.cuh DepScope). For a dot on
+// a stream that another stream joins by an event: the join's follower is a dependent launch there, and its own wait covers only
+// its own stream's last grid
+constexpr int32_t KS_QUIET = 64;
 struct KsArgs {
     const void* c1;
     const void* modup;
@@ -286,8 +318,11 @@ struct KeyTab {
     int32_t srows;                 // slots per digit = q_top + 1 + |P|
     int32_t nregen;                // digits [0, nregen) regenerate `a`, the rest read the resident dense `a` (full
                                    // layout) through cts.ka / ks.ka per key and the args' key_digit_stride
+                                   // KEY_STORED: no digit regenerates; dense rows only, `a` (cts.ka / ks.ka) and `b`
+                                   // (cts.kb / ks.kb) both in the key's slot order, key_digit_stride = srows * N
 };
 static_assert(sizeof(KeyTab) == 40, "KeyTab layout");
+constexpr int32_t KEY_STORED = -1;
 
 // Relin inner product with the key's `a` regenerated from its seed (KSKA expander, see KskExpandArgs); K <= 4; no
 // automorphism, no c0 term. `b`: key 0 of `key` read in place when key.kb is set (ABI 7: dense / packed / banded as
@@ -343,7 +378,8 @@ struct CtsArgs {
     int32_t ngrp;  // set by the launcher
     int32_t nrows, kmax;
     // > 0: giant steps j = 2l, 2l+1 of a launch sit at res + l * pair_cts cts (the LtStage result layout), so one
-    // K=1 launch carries up to 4 giant steps and regenerates the baby keys once; 0: all at res + (c G + j) cts (G <= 2)
+    // launch carries up to 4 giant steps and regenerates the baby keys once (K > 1: ciphertext c at c x the pair's steps inside it);
+    // 0: all at res + (c G + j) cts (G <= 2)
     int32_t pair_cts;
     // ABI 20: non-null: baby 0 is x0 as stored (extended: Q rows 0..=top and the special rows, ct c at
     // x0 + c*ct_stride), a key-switched identity (the sparse -> dense switch of a raise folded into its CtS stage 0);
@@ -560,7 +596,25 @@ struct RescaleNttArgs {
     RescaleArgs rs;
     NttArgs ntt;
 };
-static_assert(sizeof(RescaleNttArgs) == 328, "RescaleNttArgs layout");
+static_assert(sizeof(RescaleNttArgs) == 400, "RescaleNttArgs layout");
+
+// conv_ntt (ABI 33): the inverse transforms of the sources, a base conversion or a rescale's correction, and the forward
+// transforms of the targets in one launch (ntt_conv.cuh). njobs jobs of ns sources and nt targets each, job by job in
+// both row lists: source i of job j is row j ns + i of `inv`, target t row j nt + t of `fwd` (its epilogue included).
+//   kind 0: the conversion jobs[j] of `pool` (prescaled: `inv` carries the factors in es / ess), sources and targets in the
+//           order of the row lists;
+//           ns = nt = 0: jobs of different shapes (their records'), rs.ndrop and rs.nrows the largest nsrc and ntgt;
+//   kind 1: the rescale `rs` (ndrop = ns; the sources are rows top - 1, top in either order; x, tmp, K, nrows unused).
+// The coefficient rows (`inv`'s base, the conversion's destination, the rescale's tmp) are scratch: written or not, by
+// path. Returns -2 when this path is not taken (nothing launched that the separate launches would not repeat).
+struct ConvNttArgs {
+    NttArgs inv, fwd;
+    RescaleArgs rs;
+    const BconvJob* jobs;
+    const void* pool;
+    int32_t kind, ns, nt, njobs;
+};
+static_assert(sizeof(ConvNttArgs) == 680, "ConvNttArgs layout");
 
 struct RescaleCombineArgs {
     PolyRef x, tmp;
@@ -767,6 +821,59 @@ struct KsKeyArgs {
 };
 static_assert(sizeof(KsKeyArgs) == 216, "KsKeyArgs layout");
 
+// ks_steps (ABI 34): a key switch in launches that each end where the next one's blocks begin (PC_TUNE_KS_STEPS). `steps`:
+//   FIRST, SLAB, LAST (any of them, in this order) of the conversion `c`: its sources' first inverse pass; everything between
+//     that and its targets' last forward pass; that last pass, the epilogue included. All three = conv_ntt's words.
+//   MIDDLE: the inner product `ks` (one ciphertext, one key: dense, KEY_STORED's row order, key.kb null = the full layout) of
+//     digits that `c`'s SLAB left without their LAST. MD: its special rows leave as `md`'s FIRST would leave them (in
+//     place: `md`'s rows are the output's special rows, both parts).
+//   COLS, ICOLS (each alone; PC_TUNE_KS_MID): the first pass of `c.fwd` in place, the last pass of `c.inv` in place: what a MIDDLE
+//     without SLAB beside it has before and after it. The conversions are then launches of their own.
+//   COL (with FIRST, SLAB, LAST): SLAB is ks_cols.cuh's launch, any epilogue but 4. TILE (with COL, and on the MIDDLE between two
+//     such): the rows between the launches lie four by four, as ks_cols.cuh describes. Neither changes a word of the results.
+//   tops > 0 (MIDDLE | MD, no c0 mode, no automorphism): Q rows from tops - 1 on get P ks.c0 on both parts (the parts of c0 as far
+//     apart as the outputs'), part 0 also md.ex[row - tops + 1] (null: 0), and leave as the special rows do.
+//   ASK: launch nothing, 0 = the steps named would run.
+// The rows between two steps hold words only the next step reads (the host mirror's differ). -2: not taken, nothing launched.
+constexpr int32_t KS_STEP_FIRST = 1, KS_STEP_SLAB = 2, KS_STEP_LAST = 4, KS_STEP_MIDDLE = 8, KS_STEP_MD = 16, KS_STEP_ASK = 32, KS_STEP_COLS = 64, KS_STEP_ICOLS = 128, KS_STEP_COL = 256, KS_STEP_TILE = 512;
+struct KsStepsArgs {
+    ConvNttArgs c;
+    KsKeyArgs ks;
+    NttArgs md;
+    int32_t steps, tops;
+};
+static_assert(sizeof(KsStepsArgs) == 680 + 216 + 248 + 8, "KsStepsArgs layout");
+
+// Key switches of n different polynomials, each under its own key and automorphism, summed into one extended ciphertext
+// (ABI 32; u32 words, one digit per polynomial): out = sum_{r < n} sigma_r(x_r (b_r, a_r) + P c0_r on Q rows) (+ out with
+// acc). x_r on a Q row (all of them in digit 0) = pair[r].c1's row, on a special row = modup + r mu_stride + t N.
+#define PC_PAIRS_MAX 16
+struct KsPair {
+    const void* c1;
+    const void* c0;
+    const void* kb;        // the key's `b` as KsPairsArgs::key describes it
+    const void* ka;        // its `a`, laid out as `b` (key.nregen == KEY_STORED), else unused
+    const uint32_t* seed;  // 8-word KSKA seed (any other key.nregen: `a` regenerated)
+    uint32_t autok;
+    int32_t q_top;  // KeyTab::q_top of this key (keys banded at different limbs sum in one launch)
+};
+struct KsPairsArgs {
+    KsPair pair[PC_PAIRS_MAX];
+    const void* modup;
+    void* out0;
+    void* out1;
+    const uint32_t* rows;
+    const void* pmod;
+    const void* pmods;
+    const PrimeConst* pr;
+    uint64_t mu_stride;
+    KeyTab key;    // the keys' common stored form (kb, seed, q_top and srows unused: per pair, one digit)
+    int32_t n, nq, nrows, acc;
+    int32_t every;  // products a 64-bit sum takes between two reductions (every (p - 1)^2 + p <= 2^64)
+    int32_t pad;
+};
+static_assert(sizeof(KsPairsArgs) == 48 * PC_PAIRS_MAX + 128, "KsPairsArgs layout");
+
 // ------------------------------------------------------------------------------------------------ pcmm (ABI 5)
 // PCMM at the StC-first split (FIDESlib Pcmm.cu): one launcher, op-coded. Buffers are u32 residues
 // unless stated; "staging" = W words [part][4][N] (part 0 = c1 "a", part 1 = c0 "b"); primes p[] are q0, q1, P (key
@@ -782,7 +889,8 @@ static_assert(sizeof(KsKeyArgs) == 216, "KsKeyArgs layout");
 //   MOD_DOWN   y = acc -> x = [2][2][i0][n]: (acc_i - centered(acc_P)) c[i] mod p[i]   (c = P^-1 mod q_i)
 //   ADD        x += y over count primes x i0 words (prime of word k = k / i0)
 //   NTT, INTT  x = count polys of n in place, prime of poly k = (k / i0) % 3; tw = [3][n] twiddles (psi^brev /
-//              psi^-brev); INTT scales by c[prime] = n^-1. n a multiple of 4096.
+//              psi^-brev); INTT scales by c[prime] = n^-1. n a multiple of 4096. z = tw's Shoup companions or null
+//              (PC_TUNE_PCMM, mmfast.cuh NttF)
 //   MLWE_A     y = ka [3][N] -> x = A [2][i0 rows][N1] at row offset i1 (count = NCH rows, R = i2, NP = i3)
 //   MLWE_B     y = b [3][N] -> x = Bm [2][i0][NP]
 //   DIGITS     y = X [2][i0 rows][i1 cols] -> x = int8 d[4][2 i1][i0] (balanced base-256 digits of centered X;
@@ -791,6 +899,11 @@ static_assert(sizeof(KsKeyArgs) == 216, "KsKeyArgs layout");
 //   PACK_C     y = Ap [2][i0][N1] -> x = C [2][count = NCH][N1] at row offset i1 (R = i2, NP = i3)
 //   ADD_BPK    x = pb [2][16][N1] += y = Bp [2][i0][NP] rows at offset i1 (R = i2, NP = i3)
 //   COMPOSE    y = px [2][16][N1] -> x = RX [2][N]
+//   KS_FWD     KS_DIGITS + NTT + KS_MAC at n = 4096: y = x [2][i0 i1][n], z = keys, tw = [3][n] twiddles with their companions
+//              behind them, c as KS_DIGITS -> x = partial sums [ceil(i1 / i2)][2][3][i0][n] (i2 pieces a block)
+//   KS_INV     y = i1 partial sums of count polys each -> x = the INTT of their sum (other fields as INTT)
+//   DIGITS7    y as DIGITS -> x = int8 d[7][i1][i0]: balanced digits of X mod p[0] p[1] <= 2^56 (c[0] = p[0]^-1 mod p[1])
+//   RECOMBINE7 y = G int32 [i0][i4][i3] (exponent planes inside a row) -> x as RECOMBINE
 enum PcmmOp : int32_t {
     PCMM_GATHER = 0,
     PCMM_SCATTER = 1,
@@ -809,6 +922,10 @@ enum PcmmOp : int32_t {
     PCMM_PACK_C = 14,
     PCMM_ADD_BPK = 15,
     PCMM_COMPOSE = 16,
+    PCMM_KS_FWD = 17,
+    PCMM_KS_INV = 18,
+    PCMM_DIGITS7 = 19,
+    PCMM_RECOMBINE7 = 20,
 };
 struct PcmmArgs {
     int32_t op, n, count, i0, i1, i2, i3, i4;
@@ -831,7 +948,8 @@ static_assert(sizeof(PcmmArgs) == 168, "PcmmArgs layout");
 //   GATHER       x = staging slot i1 <- ct member i0 (PolyRef ct), limbs 0..3 of both parts
 //   SCATTER      ct member i0 limbs 0..3 <- y = staging slot i1
 //   NTT, INTT    x = count polys of n in place (64 <= n <= 2^16, powers of two), prime of poly k = (k / i0) % i1;
-//                tw = [prime][n] (psi^brev / psi^-brev, the NttTab order); INTT scales by c[prime] = n^-1
+//                tw = [prime][n] (psi^brev / psi^-brev, the NttTab order); INTT scales by c[prime] = n^-1; z = tw's
+//                Shoup companions or null (PC_TUNE_CCMM, mmfast.cuh NttF)
 //   KS_DIGITS    source y (i4 = 1: W words, else u32), digit j of poly q at y + j s[0] + q s[1] -> x = Dg
 //                [4][5][count][n] = centered(src c[j] mod p[j]) mod p[pi]   (c[0..4) = (Q / q_j)^-1 mod q_j)
 //   KS_MAC       y = Dg, z = keys [4][5][2][n] (+ q s[0] for poly q; s[0] = 0: one key) -> x = acc [2][5][count][n]
@@ -944,9 +1062,40 @@ struct CoeffArgs {
     const float* rows[PC_COEFF_MAXT];
     const void* ct[PC_COEFF_MAXT];
     void* outs[PC_COEFF_MAXM];
-    int32_t m, pad2;
+    int32_t m, lazy;  // lazy (ABI 36): as NttArgs.lazy (0 = the reduced butterflies)
 };
 static_assert(sizeof(CoeffArgs) == 88 + 16 * PC_COEFF_MAXT + 8 * PC_COEFF_MAXM, "CoeffArgs layout");
+
+// ABI 31 (coeffmany.cuh): m weight sums over the same n term ciphertexts in one launch, each the words of its CoeffArgs
+// launch: outs[k] (+)= sum_{r < n} ct[r] * pt(rows[k n + r]); n <= MAXT, n m <= MAXR, the scratch holds n m L N words.
+//   op SUM: rows[i] float32 coefficients;
+//   op EXPAND: no sum: the expansion of rows[i] (n <= MAXR of them, m = 1) onto outs[i], L N canonical NTT words each;
+//   op DOT: rows[i] what EXPAND wrote at the same L and scale (no scratch, no transform);
+//   op PIPE: SUM by a caller whose consecutive launches never share a scratch: the passes of neighbouring launches overlap.
+// Bit 0 of a stored row's address (EXPAND outs[i], DOT rows[i]; the words themselves are aligned): a row that keeps the first
+// N / 2 words of each limb, L N / 2 in all. For coefficients with a[N - i] = -a[i] and a[N / 2] = 0 (real slot values), whose
+// polynomial is unchanged by X -> 1 / X: word N - 1 - i of its transform equals word i.
+// EXPAND and DOT need u32 words and lazy > 0 (every prime below 2^30); -3 otherwise.
+#define PC_COEFF_MAXR 64
+#define PC_COEFF_SUM 0
+#define PC_COEFF_EXPAND 1
+#define PC_COEFF_DOT 2
+#define PC_COEFF_PIPE 3
+#define PC_COEFF_HALF 1  // the address bit of a half row
+struct CoeffManyArgs {
+    void* scratch;
+    const void* fw;
+    const void* fws;
+    const PrimeConst* pr;
+    unsigned long long* overflow;
+    uint64_t part_stride;
+    double scale;
+    int32_t n, m, L, accumulate, lazy, op;
+    const void* rows[PC_COEFF_MAXR];
+    const void* ct[PC_COEFF_MAXT];
+    void* outs[PC_COEFF_MAXR];
+};
+static_assert(sizeof(CoeffManyArgs) == 80 + 16 * PC_COEFF_MAXR + 8 * PC_COEFF_MAXT, "CoeffManyArgs layout");
 
 // ------------------------------------------------------------------------------------------------ tfhe (ABI 22)
 // CKKS <-> TFHE scheme switching (pc-tfhe is the bit-exact host reference). One launcher, op-coded. Blind rotation
@@ -1121,8 +1270,15 @@ struct KernelTable {
     int (*submul_many)(const SubMulManyArgs*, cudaStream_t);
     int (*pack_split)(const PackSplitArgs*, cudaStream_t);
     int (*pack_dot)(const PackDotArgs*, cudaStream_t);
+    int (*coeff_many)(const CoeffManyArgs*, cudaStream_t);
+    // ABI 32
+    int (*ks_dot_pairs)(const KsPairsArgs*, cudaStream_t);
+    // ABI 33
+    int (*conv_ntt)(const ConvNttArgs*, cudaStream_t);
+    // ABI 34
+    int (*ks_steps)(const KsStepsArgs*, cudaStream_t);
 };
-static_assert(sizeof(KernelTable) == 16 + 52 * 8, "KernelTable layout");
+static_assert(sizeof(KernelTable) == 16 + 56 * 8, "KernelTable layout");
 
 // ------------------------------------------------------------------------------------------------ ring tables
 // One table per (W, MM, log_n), exported as `extern "C" const RingTable* pc_ring_<w>_<log_n>()`: the transforms

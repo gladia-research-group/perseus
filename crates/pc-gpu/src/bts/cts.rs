@@ -34,6 +34,21 @@ const _: () = assert!(LT_GMAX_LAUNCH <= ks::SRC_STRIDES, "the k > 1 ModUp reads 
 /// Ciphertexts per `cts_fused` thread group by default (kernel KMAX 1/2/4/8; larger K runs several groups in one
 /// launch): 0 = 1 for a single ciphertext, else 2 (tuned).
 pub const LT_GROUP_AUTO: i32 = 0;
+/// `PC_LT_SPLIT=1` (default off): the products of a batched stage over regenerated keys run one launch per ciphertext
+/// (the K = 1 kernel, all giant steps on one regeneration of the baby keys), the transforms around them stay batched.
+/// `PC_LT_SPLIT=2|4`: instead that many ciphertexts per thread group. The same words.
+fn lt_split() -> i32 {
+    static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PC_LT_SPLIT").ok().and_then(|v| v.trim().parse().ok()).filter(|v| matches!(v, 1 | 2 | 4)).unwrap_or(0))
+}
+
+/// `PC_TUNE_RQ_K=2|4` (read by the kernels too, which take it for `PC_TUNE_RQ_G` = 3 giant steps or more: the StC stages;
+/// default off): the products of a batched stage over regenerated keys for up
+/// to that many ciphertexts per thread group and up to 4 giant steps on one regeneration of the baby keys. The same words.
+fn rq_k() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PC_TUNE_RQ_K").ok().and_then(|v| v.trim().parse::<i32>().ok()).is_some_and(|v| v > 1))
+}
 
 /// Geometry of one stage (FIDESlib `LTstep`: `bStep` baby steps, `gStep` giant steps, rotIn spacing, rotOut\[0\]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,6 +178,8 @@ pub struct LtStage<'a, W: DevWord> {
     /// baby keys read in place (all seeded, one form), and whether the Cached kernel can read them
     tabs: Option<KeyTabs<'a>>,
     cached_ok: bool,
+    /// Banded dense babies read in slot order, stored `a` included (`ks::stored_bands`): `ka` points at it.
+    stored: bool,
     /// Every baby key has a resident tail from this digit on (`KeyTails`; `ka` points at it, shifted by `first` digits).
     tail: Option<usize>,
     rows: ConstBuf<'a, u32>,
@@ -201,15 +218,75 @@ pub(crate) struct MdPlan<'a> {
 }
 
 impl MdPlan<'_> {
+    /// Whether `run` may take one launch for `k` ciphertexts (`ntt::one_launch`; the source rows are scratch either way).
+    pub(crate) fn one_launch<W: DevWord, M: DevStrategy<W>>(&self, ctx: &Context<'_, W, M>, k: usize) -> bool {
+        let jobs = k * self.jobs_per;
+        jobs > 0 && ntt::one_launch(ctx, false, jobs, k * self.intt_per / jobs, k * self.ntt_per / jobs)
+    }
+    /// The first `k` ciphertexts' ModDown; the source rows are scratch afterwards.
     pub(crate) fn run<W: DevWord, M: DevStrategy<W>>(&self, ctx: &Context<'_, W, M>, s: &Stream<Compute>, src: &mut DBuf<'_, Compute, W>, dst: &mut DBuf<'_, Compute, W>, k: usize) -> Result<()> {
-        self.run_epi(ctx, s, src, dst, k, None)
+        self.run_j(ctx, s, src, dst, k, &ks::Join::NONE)
+    }
+    /// `run`, `join` settled between the conversion and the last transform (its dots touch no row of either); before the one
+    /// launch when a switch asks for that (`one_launch`: it leaves no launch to settle beside).
+    pub(crate) fn run_j<W: DevWord, M: DevStrategy<W>>(&self, ctx: &Context<'_, W, M>, s: &Stream<Compute>, src: &mut DBuf<'_, Compute, W>, dst: &mut DBuf<'_, Compute, W>, k: usize, join: &ks::Join<'_>) -> Result<()> {
+        if self.one_launch(ctx, k) {
+            let (ni, nf, n) = (k * self.intt_per, k * self.ntt_per, ctx.lay.n);
+            join.wait(s, false)?;
+            if ni <= self.intt.len() && nf <= self.ntt.len() && self.intt.span_limbs * n <= src.len() && self.ntt.span_limbs * n <= dst.len() {
+                let v = self.iscale.vptr();
+                let sc = (v, (v as *const W).wrapping_add(self.intt.len()) as *const c_void);
+                let inv = (src.vptr_mut(), self.intt.first(ni));
+                let fwd = (dst.vptr_mut(), self.ntt.first(nf));
+                if ntt::conv_ntt(ctx, s, inv, None, Some(sc), ntt::Mid::Conv(&self.conv), fwd, None, k * self.jobs_per)? {
+                    return Ok(());
+                }
+            }
+            return self.run_epi(ctx, s, src, dst, k, None, &ks::Join::NONE);
+        }
+        self.run_epi(ctx, s, src, dst, k, None, join)
+    }
+    /// `run_j` with two hooks: `tops` right after the inverse transform (the source rows in coefficient form, times the
+    /// conversion's pre factors) and `conv` right after the conversion (the target rows in coefficient form).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn run_with<W: DevWord, M: DevStrategy<W>>(&self, ctx: &Context<'_, W, M>, s: &Stream<Compute>, src: &mut DBuf<'_, Compute, W>, dst: &mut DBuf<'_, Compute, W>, k: usize, join: &ks::Join<'_>, tops: impl FnOnce() -> Result<()>, conv: impl FnOnce() -> Result<()>) -> Result<()> {
+        let v = self.iscale.vptr();
+        let sc = (v, (v as *const W).wrapping_add(self.intt.len()) as *const c_void);
+        ntt::inverse_rows_prefix_scaled(ctx, s, src, &self.intt, k * self.intt_per, None, sc)?;
+        tops()?;
+        self.conv.run_prefix(ctx, s, src, 0, dst, 0, k * self.jobs_per)?;
+        conv()?;
+        join.wait(s, true)?;
+        ntt::transform_rows_prefix_ex(ctx, s, Dir::Forward, dst, &self.ntt, k * self.ntt_per, None, None)
+    }
+    /// `run_j` with the target NTT's epilogue, the first (row) pass of its inverse transform already done by the inner product
+    /// (`ks::modup_dot_tops`).
+    pub(crate) fn run_mid<W: DevWord, M: DevStrategy<W>>(&self, ctx: &Context<'_, W, M>, s: &Stream<Compute>, src: &mut DBuf<'_, Compute, W>, dst: &mut DBuf<'_, Compute, W>, (a, col): (&pc_kernels::KsStepsArgs, i32), epi: Option<ntt::Epi>) -> Result<()> {
+        if col != 0 {
+            return ks::col_down(ctx, s, a, col);
+        }
+        ks::inverse_cols(ctx, s, a)?;
+        self.conv.run_prefix(ctx, s, src, 0, dst, 0, self.jobs_per)?;
+        ntt::transform_rows_prefix_ex(ctx, s, Dir::Forward, dst, &self.ntt, self.ntt_per, None, epi)
+    }
+    /// One ciphertext's ModDown as the arguments of its launches: the inverse transform as `run_epi` launches it, `epi` on the last.
+    pub(crate) fn args<W: DevWord, M: DevStrategy<W>>(&self, ctx: &Context<'_, W, M>, src: &mut DBuf<'_, Compute, W>, dst: &mut DBuf<'_, Compute, W>, epi: Option<ntt::Epi>) -> Result<pc_kernels::ConvNttArgs> {
+        let v = self.iscale.vptr();
+        let sc = (v, (v as *const W).wrapping_add(self.intt.len()) as *const c_void);
+        let inv = ntt::inverse_args(ctx, src, &self.intt, self.intt_per, sc)?;
+        if self.ntt_per > self.ntt.len() || self.ntt.span_limbs * ctx.lay.n > dst.len() {
+            return Err(shape("ModDown", format!("{} of {} rows over {} limbs, buffer holds {} words", self.ntt_per, self.ntt.len(), self.ntt.span_limbs, dst.len())));
+        }
+        let c = ntt::conv_args(ctx, (src.vptr_mut(), self.intt.first(self.intt_per)), None, Some(sc), ntt::Mid::Conv(&self.conv), (dst.vptr_mut(), self.ntt.first(self.ntt_per)), epi, self.jobs_per);
+        Ok(pc_kernels::ConvNttArgs { inv, ..c })
     }
     /// `run` with the target NTT's epilogue (`ntt::Epi`, its buffers at the target rows' offsets).
-    fn run_epi<W: DevWord, M: DevStrategy<W>>(&self, ctx: &Context<'_, W, M>, s: &Stream<Compute>, src: &mut DBuf<'_, Compute, W>, dst: &mut DBuf<'_, Compute, W>, k: usize, epi: Option<ntt::Epi>) -> Result<()> {
+    pub(crate) fn run_epi<W: DevWord, M: DevStrategy<W>>(&self, ctx: &Context<'_, W, M>, s: &Stream<Compute>, src: &mut DBuf<'_, Compute, W>, dst: &mut DBuf<'_, Compute, W>, k: usize, epi: Option<ntt::Epi>, join: &ks::Join<'_>) -> Result<()> {
         let v = self.iscale.vptr();
         let sc = (v, (v as *const W).wrapping_add(self.intt.len()) as *const c_void);
         ntt::inverse_rows_prefix_scaled(ctx, s, src, &self.intt, k * self.intt_per, None, sc)?;
         self.conv.run_prefix(ctx, s, src, 0, dst, 0, k * self.jobs_per)?;
+        join.wait(s, true)?;
         ntt::transform_rows_prefix_ex(ctx, s, Dir::Forward, dst, &self.ntt, k * self.ntt_per, None, epi)
     }
 }
@@ -693,7 +770,14 @@ impl<'a, W: DevWord> LtStage<'a, W> {
             ka.push(0);
             kinv.push(1);
         }
-        let baby = if tabs.is_some() || geom.b == 1 {
+        let band_a = if ks::stored_bands() && ks::key_source("lt") == KskSource::Cached && tabs.is_some() && tail.is_none() { ks::stored_band_a(&babies) } else { None };
+        let stored = band_a.is_some();
+        if let Some(a) = band_a {
+            ka = a;
+        }
+        let baby = if stored {
+            KskSource::Cached
+        } else if tabs.is_some() || geom.b == 1 {
             KskSource::Regen
         } else if cached_ok {
             KskSource::Cached
@@ -778,6 +862,7 @@ impl<'a, W: DevWord> LtStage<'a, W> {
             kinv: ConstBuf::new(arena, "bts.lt", s, &kinv)?,
             tabs,
             cached_ok,
+            stored,
             tail,
             rows: ConstBuf::new(arena, "bts.lt", s, &rows)?,
             digit_of: ConstBuf::new(arena, "bts.lt", s, &digit_of)?,
@@ -801,7 +886,7 @@ impl<'a, W: DevWord> LtStage<'a, W> {
     pub fn set_baby(&mut self, src: KskSource) -> Result<()> {
         let ok = self.geom.b == 1 || match src {
             KskSource::Regen => self.tabs.is_some(),
-            KskSource::Cached => self.cached_ok,
+            KskSource::Cached => self.cached_ok || self.stored,
         };
         if !ok {
             return Err(shape("LtStage::set_baby", format!("baby keys cannot run {src:?} (Regen: seeded, one stored form covering top {}; Cached: dense full layout with resident `a`)", self.top)));
@@ -809,16 +894,21 @@ impl<'a, W: DevWord> LtStage<'a, W> {
         self.baby = src;
         Ok(())
     }
+    /// The most ciphertexts `run` takes.
+    pub fn k_max(&self) -> usize {
+        self.k_max
+    }
     pub fn baby(&self) -> KskSource {
         self.baby
     }
     /// Whether a launch of `k` cts at `ndig` digits regenerates `a` (`cts_fused_regen`). Keys without a resident dense
-    /// `a` always do. Otherwise Regen is a policy: the gather-form regeneration is ChaCha-bound (measured: all six
+    /// `a` always do, banded ones unless `stored`. Otherwise Regen is a policy: the gather-form regeneration is ChaCha-bound (measured: all six
     /// digits regenerated is +0.4 ms on a K=1 CtS stage, +6 ms at K=8 where the cached kernel's groups share key reads
     /// through L2), so it runs only for K = 1 at >= 5 digits with `regen_digits` (default `LT_REGEN_DIGITS`) regenerated
     /// and the rest read.
     fn regen_now(&self, k: usize, ndig: usize) -> bool {
         match self.baby {
+            KskSource::Cached if self.stored => false,
             _ if self.tabs.is_some() && !self.cached_ok => true,
             KskSource::Regen => self.tabs.is_some() && k == 1 && ndig >= 5,
             KskSource::Cached => false,
@@ -891,82 +981,98 @@ impl<'a, W: DevWord> LtStage<'a, W> {
             // a u32 K=1 regen launch carries up to 4 giant steps (StC stages, g = 4) so the baby keys are regenerated
             // once; its second pair lands in its own region (`pair_cts`)
             let regen = self.regen_now(k, ndig) && self.tabs.is_some();
-            let wide = regen && k == 1 && self.group <= 1 && std::mem::size_of::<W>() == 4;
+            let one = regen && lt_split() == 1;
+            let wide = regen && (k == 1 || one || (rq_k() && x0.is_null())) && self.group <= 1 && std::mem::size_of::<W>() == 4;
             let per_launch = if wide { LT_GMAX_LAUNCH_K1 } else { LT_GMAX_LAUNCH };
-            let mut j0 = 0;
-            while j0 < g {
-                let gl = (g - j0).min(per_launch);
-                let region = res_ct(self.k_max, g, 0, j0);
-                let pts_off = j0 * self.geom.b;
-                let a = CtsArgs {
-                    x: x.buf.vptr(),
-                    modup: ex.ks.digits.vptr(),
-                    res: res_base.wrapping_add(region * cw) as *mut c_void,
-                    kb: self.kb.dptr() as *const *const c_void,
-                    ka: self.ka.dptr() as *const *const c_void,
-                    kinv: self.kinv.dptr(),
-                    pts: (self.pts.ptrs.dptr() as *const u8).wrapping_add(pts_off * 8) as *const *const c_void,
-                    rows: self.rows.dptr(),
-                    digit_of: self.digit_of.dptr(),
-                    pmod,
-                    pmods,
-                    pr: ctx.pr(),
-                    ct_stride: cw as u64,
-                    part_stride: pw,
-                    mu_ct_stride: (cx.ks.dnum * lay.poly_words()) as u64,
-                    mu_digit_stride: pw,
-                    key_digit_stride: pw,
-                    k: k as i32,
-                    b: self.geom.b as i32,
-                    g: gl as i32,
-                    npts: (self.geom.npts - pts_off) as i32,
-                    ndig: ndig as i32,
-                    nq: lay.nq as i32,
-                    nlive: (top + 1) as i32,
-                    ptw: self.pts.ptw as i32,
-                    pt_prow: self.pts.prow as i32,
-                    enc: self.pts.enc,
-                    ngrp: 1,
-                    nrows: (top + 1 + self.kp) as i32,
-                    kmax: if self.group > 0 { self.group } else if k == 1 { 1 } else { 2 },
-                    pair_cts: if gl > LT_GMAX_LAUNCH { (self.k_max * LT_GMAX_LAUNCH) as i32 } else { 0 },
-                    x0,
-                };
-                match (self.regen_now(k, ndig), &self.tabs) {
-                    (true, Some(t)) => {
-                        let mut key = t.tab(0)?;
-                        key.nregen = match self.tail {
-                            _ if self.cached_ok => self.regen_digits.min(i32::MAX as usize) as i32,
-                            // the digits below the tail regenerate (`regen_digits` above it: more regenerate)
-                            Some(f) => self.regen_digits.max(f).min(i32::MAX as usize) as i32,
-                            None => i32::MAX,
-                        };
-                        let ra = CtsRegenArgs { cts: a, key };
-                        // SAFETY: as below; the key tables (seeds, stored `b`) were built at setup from live keys
-                        launch_result("cts_fused_regen", unsafe { (ctx.table.cts_fused_regen)(&ra, ex.compute.raw()) })?;
+            let (kl, launches) = if one { (1, k) } else { (k, 1) };
+            for c in 0..launches {
+                let mut j0 = 0;
+                while j0 < g {
+                    let gl = (g - j0).min(per_launch);
+                    let region = res_ct(self.k_max, g, c, j0);
+                    let pts_off = j0 * self.geom.b;
+                    let a = CtsArgs {
+                        x: (x.buf.vptr() as *const W).wrapping_add(c * cw) as *const c_void,
+                        modup: (ex.ks.digits.vptr() as *const W).wrapping_add(c * cx.ks.dnum * lay.poly_words()) as *const c_void,
+                        res: res_base.wrapping_add(region * cw) as *mut c_void,
+                        kb: self.kb.dptr() as *const *const c_void,
+                        ka: self.ka.dptr() as *const *const c_void,
+                        kinv: self.kinv.dptr(),
+                        pts: (self.pts.ptrs.dptr() as *const u8).wrapping_add(pts_off * 8) as *const *const c_void,
+                        rows: self.rows.dptr(),
+                        digit_of: self.digit_of.dptr(),
+                        pmod,
+                        pmods,
+                        pr: ctx.pr(),
+                        ct_stride: cw as u64,
+                        part_stride: pw,
+                        mu_ct_stride: (cx.ks.dnum * lay.poly_words()) as u64,
+                        mu_digit_stride: pw,
+                        key_digit_stride: pw,
+                        k: kl as i32,
+                        b: self.geom.b as i32,
+                        g: gl as i32,
+                        npts: (self.geom.npts - pts_off) as i32,
+                        ndig: ndig as i32,
+                        nq: lay.nq as i32,
+                        nlive: (top + 1) as i32,
+                        ptw: self.pts.ptw as i32,
+                        pt_prow: self.pts.prow as i32,
+                        enc: self.pts.enc,
+                        ngrp: 1,
+                        nrows: (top + 1 + self.kp) as i32,
+                        // a switch folded into stage 0 (`x0`) off the regenerating kernel: one ciphertext per thread group
+                        kmax: if !x0.is_null() && !regen { 1 } else if self.group > 0 { self.group } else if kl == 1 { 1 } else if regen && lt_split() > 1 { lt_split() } else { 2 },
+                        pair_cts: if gl > LT_GMAX_LAUNCH { (res_ct(self.k_max, g, c, j0 + LT_GMAX_LAUNCH) - region) as i32 } else { 0 },
+                        x0: if x0.is_null() { x0 } else { (x0 as *const W).wrapping_add(c * cw) as *const c_void },
+                    };
+                    match (self.regen_now(k, ndig), &self.tabs) {
+                        (false, Some(t)) if self.stored => {
+                            let key = pc_kernels::KeyTab { nregen: pc_kernels::KEY_STORED, ..t.tab(0)? };
+                            let ra = CtsRegenArgs { cts: CtsArgs { key_digit_stride: (key.srows as usize * lay.n) as u64, ..a }, key };
+                            // SAFETY: as below; every baby's `b` and `a` hold `srows` rows per digit (`KskShape::rows`)
+                            launch_result("cts_fused_regen", unsafe { (ctx.table.cts_fused_regen)(&ra, ex.compute.raw()) })?;
+                        }
+                        (true, Some(t)) => {
+                            let mut key = t.tab(0)?;
+                            key.nregen = match self.tail {
+                                _ if self.cached_ok => self.regen_digits.min(i32::MAX as usize) as i32,
+                                // the digits below the tail regenerate (`regen_digits` above it: more regenerate)
+                                Some(f) => self.regen_digits.max(f).min(i32::MAX as usize) as i32,
+                                None => i32::MAX,
+                            };
+                            let ra = CtsRegenArgs { cts: a, key };
+                            // SAFETY: as below; the key tables (seeds, stored `b`) were built at setup from live keys
+                            launch_result("cts_fused_regen", unsafe { (ctx.table.cts_fused_regen)(&ra, ex.compute.raw()) })?;
+                        }
+                        _ => {
+                            // SAFETY: x (k cts), the ModUp digits (k cts), the result region (k * gl cts inside lt_res,
+                            // checked above), key and plaintext tables built at setup for this stage; outputs never alias
+                            // the inputs
+                            launch_result("cts_fused", unsafe { (ctx.table.cts_fused)(&a, ex.compute.raw()) })?;
+                        }
                     }
-                    _ => {
-                        // SAFETY: x (k cts), the ModUp digits (k cts), the result region (k * gl cts inside lt_res,
-                        // checked above), key and plaintext tables built at setup for this stage; outputs never alias
-                        // the inputs
-                        launch_result("cts_fused", unsafe { (ctx.table.cts_fused)(&a, ex.compute.raw()) })?;
-                    }
+                    j0 += gl;
                 }
-                j0 += gl;
             }
         }
         // 3. giant steps (Horner from the last)
+        let d = ctx.chain.level_unit;
         let res_view = |j: usize, buf: &CtBuf<'_, Compute, W>| View {
             base: (buf.buf.vptr() as *mut W).wrapping_add(res_ct(self.k_max, g, 0, j) * cw) as *mut c_void,
             ct_stride: (res_stride(g, j) * cw) as u64,
             part_stride: pw,
         };
+        // the rows of the last dot that the next ModDown's conversion can share the card with (`executor::ride_refresh`)
+        let mut join = ks::Join::NONE;
         for j in (0..g.saturating_sub(1)).rev() {
             let rv = res_view(j, &cx.work.lt_res);
             if self.giant.is_some() {
                 // res_j += res_{j+1} rotated by b * stride (c1 down to Q, up again, dot with c0 extended, added onto
                 // res_j)
-                self.rotate_ext(cx, j + 1, k, source, self.giant.as_ref(), Some(rv))?;
+                // the next ModDown reads P rows only, the stage end's also the limbs it drops
+                let tops = if j == 0 && self.geom.offset == 0 && self.end == LtEnd::FusedRescale { d } else { 0 };
+                join = self.rotate_ext(cx, j + 1, k, source, self.giant.as_ref(), Some(rv), tops, join)?;
             } else {
                 // b * stride = N/2: the giant rotation is the identity, the sums stay extended
                 let ex = &*cx.ex;
@@ -975,22 +1081,21 @@ impl<'a, W: DevWord> LtStage<'a, W> {
             }
         }
         // 4. stage end into x
-        let d = ctx.chain.level_unit;
         // x = (sum - conv) B^-1 in the conversion's NTT when x's rows sit at the plan's offsets (the offset rotation's
         // lt_rot: always; the results in lt_res: one ciphertext)
         let into_x = |src: *const c_void, x: &mut CtBuf<'_, Compute, W>| ntt::Epi::SubMul { out: x.buf.vptr_mut(), x: src, s: self.binv.v.vptr(), ss: self.binv.s.vptr() };
         if self.geom.offset != 0 {
-            self.rotate_ext(cx, 0, k, source, self.offset_key.as_ref(), None)?;
+            join = self.rotate_ext(cx, 0, k, source, self.offset_key.as_ref(), None, 0, join)?;
             let ex = &*cx.ex;
             let epi = into_x(cx.work.lt_rot.buf.vptr(), x);
-            self.md_end.run_epi(ctx, &ex.compute, &mut cx.work.lt_rot.buf, &mut cx.work.lt_tmp.buf, k, Some(epi))?;
+            self.md_end.run_epi(ctx, &ex.compute, &mut cx.work.lt_rot.buf, &mut cx.work.lt_tmp.buf, k, Some(epi), &join)?;
         } else if k == 1 {
             let ex = &*cx.ex;
             let epi = into_x(cx.work.lt_res.buf.vptr(), x);
-            self.md_end.run_epi(ctx, &ex.compute, &mut cx.work.lt_res.buf, &mut cx.work.lt_tmp.buf, k, Some(epi))?;
+            self.md_end.run_epi(ctx, &ex.compute, &mut cx.work.lt_res.buf, &mut cx.work.lt_tmp.buf, k, Some(epi), &join)?;
         } else {
             let ex = &*cx.ex;
-            self.md_end.run(ctx, &ex.compute, &mut cx.work.lt_res.buf, &mut cx.work.lt_tmp.buf, k)?;
+            self.md_end.run_j(ctx, &ex.compute, &mut cx.work.lt_res.buf, &mut cx.work.lt_tmp.buf, k, &join)?;
             let rv = res_view(0, &cx.work.lt_res);
             let tv = res_view(0, &cx.work.lt_tmp);
             let out_top = if self.end == LtEnd::FusedRescale { top - d } else { top };
@@ -1021,9 +1126,11 @@ impl<'a, W: DevWord> LtStage<'a, W> {
     }
 
     /// `lt_rot` = rotation (key 0 of `key`) of result j in the extended basis: ModDown(c1 of res_j), ModUp(c1), dot
-    /// with c0 as stored (extended); `acc`: added onto those ciphertexts instead.
+    /// with c0 as stored (extended); `acc`: added onto those ciphertexts instead. `join`: what is left of the dot that
+    /// wrote result j. Returns what is left of this one (`executor::ride_refresh`): the ModDown after it converts the P
+    /// rows and the `tops` highest Q rows, which are done here behind a full barrier.
     #[allow(clippy::too_many_arguments)]
-    fn rotate_ext<M: DevStrategy<W>>(&self, cx: &mut BtsCx<'_, '_, W, M>, j: usize, k: usize, source: KskSource, key: Option<&KeyGroup<'_>>, acc: Option<View>) -> Result<()> {
+    fn rotate_ext<M: DevStrategy<W>>(&self, cx: &mut BtsCx<'_, '_, W, M>, j: usize, k: usize, source: KskSource, key: Option<&KeyGroup<'_>>, acc: Option<View>, tops: usize, join: ks::Join<'_>) -> Result<ks::Join<'static>> {
         let key = key.ok_or_else(|| shape("LtStage", "rotation key missing"))?;
         let ctx = cx.ctx;
         let lay = ctx.lay;
@@ -1041,7 +1148,7 @@ impl<'a, W: DevWord> LtStage<'a, W> {
             None => &ctx.ks.p_inv_mod_q,
         };
         let epi = ntt::Epi::SubMul { out: res, x: res, s: pinv.v.vptr(), ss: pinv.s.vptr() };
-        md.run_epi(ctx, &ex.compute, &mut cx.work.lt_res.buf, &mut cx.work.lt_tmp.buf, k, Some(epi))?;
+        md.run_epi(ctx, &ex.compute, &mut cx.work.lt_res.buf, &mut cx.work.lt_tmp.buf, k, Some(epi), &join)?;
         let rv = View {
             base: (cx.work.lt_res.buf.vptr() as *mut W).wrapping_add(res_ct(self.k_max, g, 0, j) * cw) as *mut c_void,
             ct_stride: (res_stride(g, j) * cw) as u64,
@@ -1067,6 +1174,15 @@ impl<'a, W: DevWord> LtStage<'a, W> {
             None => (cx.work.lt_rot.buf.vptr_mut(), cw as u64, 2),
         };
         let io = DotIo { c1: c1.base, c0: rv.base, ct_stride: rv.ct_stride, out, part_stride: pw, out_ct_stride, out_rot_stride: 0, c0_mode };
-        ks::dot(ctx, &ex.compute, cx.ks, &ex.ks, key, 0, 1, k, top, DotRows::All, io, staged)
+        let dot = |rows| ks::dot(ctx, &ex.compute, cx.ks, &ex.ks, key, 0, 1, k, top, rows, io, staged);
+        if !crate::executor::ride_refresh() {
+            dot(DotRows::All)?;
+            return Ok(ks::Join::NONE);
+        }
+        // `rows`: Q ids 0..=top, then the P ids
+        let q = top + 1 - tops;
+        ex.ks.fenced(&ex.compute, || dot(DotRows::Table(self.rows.dptr().wrapping_add(q), tops + self.kp)))?;
+        // what `acc` adds onto was written before that barrier
+        Ok(ks::Join { late: ex.ks.deferred(|| dot(DotRows::Table(self.rows.dptr(), q)))?, settled: true, ..ks::Join::NONE })
     }
 }

@@ -16,7 +16,7 @@ from . import smcheb
 from .attention import _recip_rounds, sink_only
 from .blocked import Blocks, sub_rt
 from .ccmm_attn import KMAX, QMAX, SHIFT_PV, SHIFT_QK, UNPACK_FOLD, VMAX, _bos, _halves
-from .poly import eval_chebyshev, im_cleanse
+from .poly import cheb_top_split, eval_chebyshev, im_cleanse
 from .prefill import Chunks, _KcExtrapolated, join, rope_lanes, split
 
 PAGE = 128
@@ -156,6 +156,74 @@ def _acc(rt, acc, xs):
         return [rt.ops.add(a, x) for a, x in zip(acc, xs)]
 
 
+def _half_softmax(rt, H, cfg, p, meta, layer):
+    """SoftmaxCfg.half_first=2 on the paged CCMM scores centred on key 0. H[j][o]: the split series (Q, T, R) of block j's
+    packed real scores, h = 2 (Q T + R) = e^((u - mean) / 2), not masked (an off-mask slot is dropped by the masks below).
+    y = h q, q = M / sum M h (M: the active mask), is the softmax at half temperature; the probabilities are
+    2 y^2 / sum 2 y^2, taken as y (h w), w = 2 q / sum 2 y^2. Both factors form inside the series' last product
+    (Q (T w) + R w), so the probabilities lie one product above the exponential and reach P.V without a refresh: only the
+    two reciprocals' own ciphertexts are refreshed. No sum of the full exponentials is formed.
+    Returns the function that builds block j's unpacked probabilities (called in its P.V step).
+    half_mu, recip_mu: q and 1 / sum 2 y^2 times them stay within 1 for their refreshes."""
+    ops = rt.ops
+    tq, tk, qv, kc = meta
+    if not getattr(ops, "sm_cheb_gs", False):
+        raise ValueError("half_first: the paged prefill needs SM_CHEB_GS=1")
+    if (cfg.half_first != 2 or cfg.log2delta1 != 1 or cfg.log2delta2 or not cfg.ref_keys or cfg.half_gain != 1.0
+            or kc.max() > cfg.ref_window):
+        raise ValueError("half_first: the paged prefill takes half_first=2, no squaring, no refine round, centred on key 0, "
+                         f"half_gain 1, at most ref_window = {cfg.ref_window} keys")
+    seeds = _round_seeds(cfg, p, kc, True, ops.sm_gs_first)
+    msk = lambda j, o: _valid(p, j == p, tq, tk, qv, o).astype(float)
+
+    def recip(D, r):
+        av, bv, iters, cv = seeds[r]
+        # the slots of no query sum to 0, where the reciprocal's polynomial is steep: 1 lies in both bands
+        D = rt.add_mask(ops.rotate_and_sum(D, 1 << 12, sc.SLOTS), ("sm.half.noq", "pg", p), lambda: 1.0 - qv)
+        return sm.recip_slots(rt, D, av, bv, iters, ("sm.half", layer, r, "pg", p), cv)
+
+    def total(xs):
+        D = xs[0]
+        for x in xs[1:]:
+            D = ops.add(D, x)
+        return D
+
+    def times(h, w):
+        """(Q T + R) w"""
+        Q, T, R = h
+        return ops.add(ops.mult(Q, ops.mult(T, w)), ops.mult(R, w))
+    with rt.step("softmax"):
+        acc = None
+        for j in range(p + 1):
+            with rt.step("r0", repeat=True):
+                acc = _acc(rt, acc, [total([rt.mult_mask(im_cleanse(ops, ops.add(ops.mult(Q, T), R)),
+                                                         ("sm.half.m", o, "pg", p, j == p), lambda j=j, o=o: msk(j, o))
+                                            for o, (Q, T, R) in enumerate(H[j])])])
+        q = recip(acc[0], 0)
+        _r_refresh(ops, q)
+        Y, acc, s1 = [], None, 2.0 / cfg.half_mu
+        for j in range(p + 1):
+            with rt.step("y0", repeat=True):
+                Y.append([times(h, rt.mult_mask(q, ("sm.half.q", o, "pg", p, j == p, s1), lambda j=j, o=o: s1 * msk(j, o)))
+                          for o, h in enumerate(H[j])])
+            with rt.step("r1", repeat=True):
+                acc = _acc(rt, acc, [total([im_cleanse(ops, ops.square(y)) for y in Y[j]])])
+        w = ops.mult(recip(acc[0], 1), q)
+        _r_refresh(ops, w)
+        c = 2.0 * s1 / cfg.recip_mu
+        lo = rt.mult_mask(w, ("sm.half.lo", c), lambda: c * sm.LO)
+        hi = rt.mult_mask(w, ("sm.half.hi", c), lambda: c * (1.0 - sm.LO))
+
+    def unpack(j):
+        out = []
+        for h, y in zip(H[j], Y[j]):
+            im = ops.rotate(ops.mult(y, times(h, hi)), 16)
+            out.append(ops.add(ops.mult(y, times(h, lo)), ops.mult_i(im)))
+        H[j] = Y[j] = None
+        return out
+    return unpack
+
+
 def attention_paged(rt, Q, K, V, cfg, ch: Chunks, B: Blocks, page: int, store: list, rope=None, prefixes=None,
                     kv=None, layer=0, final=False):
     """`store`: this layer's [(K operands, V operands)] of the pages before `page`; this page's are appended."""
@@ -216,11 +284,18 @@ def attention_paged(rt, Q, K, V, cfg, ch: Chunks, B: Blocks, page: int, store: l
     al, be = sm.score_affine(cfg)
 
     def exp_part(s, valid, site):
+        if cfg.half_first:      # every slot stays in the series' domain; the masks come after it
+            valid = np.ones_like(valid)
+            site = site + ("half",)
         if merge:           # the scores carry alpha (unmerge's scale): the domain map's product rode its masks
             s = rt.add_mask(s, site + ("score", cfg.clip_lo, mean, "pre"),
                             lambda: al * np.where(valid, -mean, cfg.clip_lo - mean) - be)
+            if cfg.half_first:
+                return cheb_top_split(ops, s, cfg.cheb_coeffs, _EXP_EPS)
             z = eval_chebyshev(ops, s, cfg.cheb_coeffs, -1.0, 1.0, _EXP_EPS)
         else:
+            if cfg.half_first:
+                raise ValueError("half_first: the paged prefill needs PF_CCMM_MERGE=1")
             s = rt.add_mask(s, site + ("score", cfg.clip_lo, mean),
                             lambda: np.where(valid, -mean, cfg.clip_lo - mean))
             z = eval_chebyshev(ops, s, cfg.cheb_coeffs, cfg.cheb_a / sf, cfg.cheb_b / sf, _EXP_EPS)
@@ -246,6 +321,7 @@ def attention_paged(rt, Q, K, V, cfg, ch: Chunks, B: Blocks, page: int, store: l
                 Z.append([exp_part(s, _valid(p, diag, tq, tk, qv, o), ("sm", o) + tag)
                           for o, s in enumerate(Spk)])
 
+    unpack_half = _half_softmax(rt, Z, cfg, p, (tq, tk, qv, kc), layer) if cfg.half_first else None
     with rt.step("softmax"):
         cheb = getattr(ops, "sm_cheb_gs", False)
         seeds = _round_seeds(cfg, p, kc, cheb, ops.sm_gs_first) if _META_CACHE else None
@@ -256,6 +332,8 @@ def attention_paged(rt, Q, K, V, cfg, ch: Chunks, B: Blocks, page: int, store: l
         n_rounds = len(seeds) if seeds is not None else len(rnd[ks[0]])
         Y = Z
         P = None
+        if unpack_half is not None:
+            n_rounds, P = 0, []
         for r in range(n_rounds):
             Zr, acc = [], None
             for j in range(p + 1):
@@ -338,7 +416,9 @@ def attention_paged(rt, Q, K, V, cfg, ch: Chunks, B: Blocks, page: int, store: l
         O = None
         for j in range(p + 1):
             with rt.step("pv", repeat=True):
-                if _STREAM:
+                if unpack_half is not None:
+                    P.append(unpack_half(j))
+                elif _STREAM:
                     P.append(unpack_p(Zr[j]))
                     Zr[j] = None
                 pj = sc.dup(rt, P[j]) if merge else P[j]

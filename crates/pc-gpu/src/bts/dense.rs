@@ -17,7 +17,7 @@ use super::{common_meta, no_stage, BtsCx, BtsKeyRing, BtsPrecomp, BtsRoute, BtsS
 use crate::context::{Context, DevStrategy, DevWord};
 use crate::ct::Ct;
 use crate::error::{shape, Result};
-use crate::ks::{self, DotIo, DotRows, KeyGroup, KskSource, View};
+use crate::ks::{self, DotIo, KeyGroup, KskSource, View};
 use crate::poly::Layout;
 use pc_core::bts_setup::cts_stc_factors;
 use pc_core::encode::Complex;
@@ -47,6 +47,8 @@ pub struct LtHost {
 /// One raise-drop variant on the host, with the metadata after every stage (FIDESlib coordinates).
 pub struct VariantHost {
     pub drop: u32,
+    /// Runs `DensePlan::ps_low` (`BtsSetup::em_low`), raised higher than its drop
+    pub low: bool,
     pub raise_top: usize,
     pub exact: f64,
     pub cts: Vec<LtHost>,
@@ -66,6 +68,8 @@ pub struct DensePlan {
     pub chain: Chain,
     pub variants: Vec<VariantHost>,
     pub ps: PsPlan,
+    /// `BtsSetup::em_low`'s series
+    pub ps_low: Option<PsPlan>,
     pub deg: u32,
 }
 
@@ -88,7 +92,23 @@ impl DensePlan {
         let shp = sh.cfg.chain;
         let d = chain.level_unit;
         let n = chain.n;
-        let ps = if setup.evalmod_post.is_empty() { PsPlan::from_coeffs(&setup.evalmod_coeffs)? } else { PsPlan::fbs(&setup.evalmod_coeffs, setup.evalmod_da_its, setup.evalmod_amp, &setup.evalmod_post)? };
+        let main_ps = if setup.evalmod_post.is_empty() { PsPlan::from_coeffs(&setup.evalmod_coeffs)? } else { PsPlan::fbs(&setup.evalmod_coeffs, setup.evalmod_da_its, setup.evalmod_amp, &setup.evalmod_post)? };
+        // em_low: its series and the levels it is deeper by than the main one
+        let low = match &setup.em_low {
+            None => None,
+            Some(l) => {
+                if !setup.evalmod_post.is_empty() || setup.boot_k != pc_core::bts_setup::EVALMOD_K {
+                    return Err(shape("dense plan", format!("em_low takes a plain main series at K = 16 (K {})", setup.boot_k)));
+                }
+                let top = (chain.q.len() - 1 - d * setup.level_budget[0] as usize) as i32;
+                let at = FMeta { top, nl: 1, nf: st.sf(top)? };
+                let up = pc_shadow::evalmod::table_landing_shift(&st, at, (&l.coeffs, l.da_its), (&setup.evalmod_coeffs, setup.evalmod_da_its)).map_err(|e| shape("em_low", e.to_string()))?;
+                if up < 0 || up % d as i32 != 0 {
+                    return Err(shape("em_low", format!("the second series lands {up} primes below the main one")));
+                }
+                Some((PsPlan::from_coeffs(&l.coeffs)?, up as u32 / d as u32, l))
+            }
+        };
         let mut qd = chain.q[0] as f64;
         for j in 1..d {
             qd *= chain.q[j] as f64;
@@ -111,7 +131,11 @@ impl DensePlan {
         };
         let mut variants = Vec::new();
         for &drop in &setup.raise_drops {
-            let (vb, rdrop) = pc_shadow::route::cts_alt_variant(setup.level_budget, setup.cts_alt_budget, drop).map_err(|e| shape("dense plan", e.to_string()))?;
+            // a drop em_low names: its series, raised by the levels the series is deeper by
+            let lo = low.as_ref().filter(|(_, up, l)| drop >= *up && l.drops.contains(&drop));
+            let up = lo.map_or(0, |l| l.1);
+            let (ps, da_its) = lo.map_or((&main_ps, setup.evalmod_da_its), |l| (&l.0, l.2.da_its));
+            let (vb, rdrop) = pc_shadow::route::cts_alt_variant(setup.level_budget, setup.cts_alt_budget, drop - up).map_err(|e| shape("dense plan", e.to_string()))?;
             let cts_lay = match &alt {
                 Some(a) if vb[0] != setup.level_budget[0] => &a.cts,
                 _ => &lay.cts,
@@ -137,7 +161,15 @@ impl DensePlan {
                 m = sh.rescale(&m)?.out;
             }
             let em_in = to_f(shp, &m)?;
-            let (_, em_out, em_slots) = EvalModPlan::<u32>::program(&st, em_in, &ps, setup.evalmod_da_its)?;
+            let (_, em_out, em_slots) = EvalModPlan::<u32>::program(&st, em_in, ps, da_its)?;
+            if lo.is_some() {
+                // the main series from its own raise: the landing the drop's refreshes were planned on
+                let main = FMeta { top: em_in.top - d as i32 * up as i32, nl: em_in.nl, nf: st.sf(em_in.top - d as i32 * up as i32)? };
+                let (_, want, _) = EvalModPlan::<u32>::program(&st, main, &main_ps, setup.evalmod_da_its)?;
+                if (em_out.top, em_out.nl) != (want.top, want.nl) || (em_out.nf / want.nf - 1.0).abs() > 1e-12 {
+                    return Err(shape("em_low", format!("drop {drop} lands at {em_out:?}, the main series at {want:?}")));
+                }
+            }
             let mo = from_f(shp, em_out)?;
             // a functional bootstrap runs on the StC-first route only: its deep EvalMod leaves no room for the
             // shipped StC stages behind it, which are not laid out
@@ -170,9 +202,17 @@ impl DensePlan {
                 }
                 _ => None,
             };
-            variants.push(VariantHost { drop, raise_top, exact, cts, stc, stc_real0, raised, em_in, em_out, em_slots, out: to_f(shp, &m)? });
+            variants.push(VariantHost { drop, low: lo.is_some(), raise_top, exact, cts, stc, stc_real0, raised, em_in, em_out, em_slots, out: to_f(shp, &m)? });
         }
-        Ok(DensePlan { setup: setup.clone(), chain: chain.clone(), variants, ps, deg })
+        Ok(DensePlan { setup: setup.clone(), chain: chain.clone(), variants, ps: main_ps, ps_low: low.map(|l| l.0), deg })
+    }
+
+    /// A variant's EvalMod series and double angles.
+    pub fn em_of(&self, v: &VariantHost) -> (&PsPlan, u32) {
+        match (&self.ps_low, &self.setup.em_low) {
+            (Some(p), Some(l)) if v.low => (p, l.da_its),
+            _ => (&self.ps, self.setup.evalmod_da_its),
+        }
     }
 
     /// Bytes of a stage's plaintexts and tables over `kp` special primes, with an identity key (`LtStage::new_with`).
@@ -225,7 +265,7 @@ impl DensePlan {
             }
             // EvalMod plans (complex + real share the program), exactly as `EvalModPlan::new` carves them
             let st = pc_core::scale::ScaleTables::precompute(&self.chain)?;
-            let em = super::evalmod::EvalModPlan::<W>::table_bytes(&st, &lay, v.em_in, &self.ps, self.setup.evalmod_da_its, self.setup.k_max)?;
+            let em = super::evalmod::EvalModPlan::<W>::table_bytes(&st, &lay, v.em_in, self.em_of(v).0, self.em_of(v).1, self.setup.k_max)?;
             b += if self.setup.real { 2 * em } else { em };
             em_slots = em_slots.max(v.em_slots);
         }
@@ -262,7 +302,7 @@ impl DensePlan {
         };
         for v in &self.variants {
             let em_k = |mode| {
-                let mut em = EvalModPlan::new(arena, s, ctx, mode, v.em_in, &self.ps, self.setup.evalmod_da_its, keys.conj()?, keys.relin()?, stage_ptrs, k_max, self.setup.em_relin)?;
+                let mut em = EvalModPlan::new(arena, s, ctx, mode, v.em_in, self.em_of(v).0, self.em_of(v).1, keys.conj()?, keys.relin()?, stage_ptrs, k_max, self.setup.em_relin)?;
                 em.fuse_rescale = self.setup.em_fuse_rescale;
                 Ok::<_, crate::error::Error>(em)
             };
@@ -358,8 +398,8 @@ impl<'a, W: DevWord, M: DevStrategy<W>> DenseRoute<'a, W, M> {
                 let ndig = cx.ks.ndig(top)?;
                 ks::stage_key(ctx, &ex.compute, cx.ks, &mut ex.ks, &self.conj, 0, ndig, true)?;
             }
-            ks::dot(ctx, &ex.compute, cx.ks, &ex.ks, &self.conj, 0, 1, k, top, DotRows::All, io, staged)?;
-            ks::moddown_to(ctx, &ex.compute, cx.ks, &mut ex.ks.ext, &mut ex.ks.conv, v, ks::MdOut::Add, k, top)?;
+            let join = ks::dot_for_moddown(ctx, ex, cx.ks, &self.conj, 1, k, top, io, staged)?;
+            ks::moddown_to_j(ctx, &ex.compute, cx.ks, &mut ex.ks.ext, &mut ex.ks.conv, v, ks::MdOut::Add, k, top, join)?;
         }
         Ok(())
     }
@@ -585,10 +625,103 @@ impl<'a, W: DevWord, M: DevStrategy<W>> BtsRoute<'a, W, M> for DenseRoute<'a, W,
         }
         Ok(())
     }
+    fn run_members(&self, cx: &mut BtsCx<'_, 'a, W, M>, x: &mut Ct<'a, W>, routes: &[Route]) -> Result<()> {
+        let r0 = *routes.first().ok_or_else(|| shape("bts members", "no routes"))?;
+        if routes.len() != x.k() || r0.iterations > 1 || routes.iter().any(|r| Route { cf: r0.cf, ..*r } != r0) {
+            return Err(shape("bts members", format!("{} routes for {} ciphertexts, or routes that differ in more than the CF", routes.len(), x.k())));
+        }
+        let sts = routes.iter().map(|r| Staged::begin(self, cx, std::slice::from_ref(x), r, false)).collect::<Result<Vec<_>>>()?;
+        let mut st = sts[0].clone();
+        if st.real {
+            self.add_conj(cx, std::slice::from_mut(x))?;
+        }
+        // the correction factor enters twice: the scale adjust before the raise and the power of two after the last
+        // stage; both per member, everything between them in one batch
+        let pre = &self.variants[st.variant];
+        let mut low = x.meta;
+        for (c, s) in sts.iter().enumerate() {
+            // SAFETY: `x` is not used while the member's view lives
+            let mut v = unsafe { crate::ct::member_view(x, c) }.ok_or_else(|| shape("bts members", "a batch buffer without whole ciphertexts"))?;
+            raise::to_bottom(cx, &pre.raise, &mut v, Some(s.correction))?;
+            low = v.meta;
+        }
+        x.meta = low;
+        let one = std::slice::from_mut(x);
+        raise::raise(cx, &pre.raise, Some(&self.encaps), self.setup.ks_source, one, None)?;
+        st.shifted_flow = true;
+        for k in 0..st.n_cts {
+            self.cts_stage(cx, &st, one, k)?;
+        }
+        self.eval_mod(cx, &st, one)?;
+        self.stc_enter(cx, &st, one)?;
+        for k in 0..st.n_stc {
+            self.stc_stage(cx, &st, one, k)?;
+        }
+        if st.real {
+            self.add_conj(cx, one)?;
+        }
+        let ctx = cx.ctx;
+        let top = x.top(ctx.shape)?;
+        for (c, s) in sts.iter().enumerate() {
+            self.pow2.mult(ctx, &cx.ex.compute, View::of(&x.buf, c), 1, top, super::finish::pow2_exp(s.cor_factor)?)?;
+        }
+        x.meta.slots = st.old_slots;
+        Ok(())
+    }
     fn staged(&self) -> Option<&dyn Staged<'a, W, M>> {
         Some(self)
     }
     fn mem(&self) -> (MemReq, BtsWorkShape) {
         (self.mem.clone(), self.work_shape)
+    }
+}
+
+#[cfg(test)]
+mod em_low_tests {
+    use super::*;
+    use pc_shadow::evalmod::{op_cost, EmOp};
+
+    fn plan(em_low: Option<super::super::EmLow>, drops: &[u32]) -> DensePlan {
+        let chain = Chain::generate(&pc_core::params::ChainSpec::preset("n32sph").expect("preset")).expect("chain");
+        let setup = BtsSetup { evalmod_coeffs: pc_shadow::evalmod::sine_base(16.0, 2, 47), evalmod_da_its: 2, cts_alt_budget: 5, raise_drops: drops.to_vec(), em_low, ..BtsSetup::n32_shipped() };
+        DensePlan::new(&chain, &setup).expect("dense plan")
+    }
+
+    /// The second series (w14 on the decode's 47:2): the variants it takes raise two levels higher and leave the refresh
+    /// at the drop's own landing (level, degree, the scale to rounding); every other variant is the one built without it; the
+    /// rotations are the same set.
+    #[test]
+    fn em_low_keeps_landings_and_steps() {
+        let drops = [0, 1, 2, 3, 4, 5];
+        let base = plan(None, &drops);
+        let low = plan(super::super::EmLow::parse("w14@2,3,4,5"), &drops);
+        let st = ScaleTables::precompute(&base.chain).expect("tables");
+        let steps = |p: &DensePlan| p.variants.iter().flat_map(|v| v.cts.iter().chain(&v.stc)).flat_map(|h| (1..h.geom.b).map(|i| i * h.geom.stride).chain([h.geom.b * h.geom.stride * (h.geom.g > 1) as usize])).collect::<std::collections::BTreeSet<usize>>();
+        assert_eq!(steps(&base), steps(&low));
+        assert_eq!((base.s0_steps(), base.tail_steps(), base.tail_steps_s0()), (low.s0_steps(), low.tail_steps(), low.tail_steps_s0()));
+        for (a, b) in base.variants.iter().zip(&low.variants) {
+            assert_eq!((b.drop, b.low), (a.drop, a.drop >= 2));
+            assert_eq!(b.raise_top, a.raise_top + if b.low { if a.drop == 2 { 2 } else { 4 } } else { 0 });
+            for (x, y) in [(a.em_out, b.em_out), (a.out, b.out)] {
+                println!("drop {}: nf ratio - 1 = {:.1e}", a.drop, y.nf / x.nf - 1.0);
+                assert_eq!((x.top, x.nl), (y.top, y.nl), "drop {}", a.drop);
+                assert!((y.nf / x.nf - 1.0).abs() <= if b.low { 1e-12 } else { 0.0 }, "drop {}: {} {}", a.drop, x.nf, y.nf);
+            }
+            let cost = |p: &DensePlan, v: &VariantHost| {
+                let (ps, da) = p.em_of(v);
+                let (prog, _, _) = EvalModPlan::<u32>::program(&st, v.em_in, ps, da).expect("program");
+                let ks: Vec<usize> = prog.ops.iter().filter_map(|o| match o { EmOp::Mult { n, .. } | EmOp::MultAcc { n, .. } => Some(*n), _ => None }).collect();
+                let rs: Vec<usize> = prog.ops.iter().filter_map(|o| match o { EmOp::Rescale { n, .. } => Some(*n), _ => None }).collect();
+                (ks, rs, op_cost(&prog.ops))
+            };
+            let ((ka, ra, ca), (kb, rb, cb)) = (cost(&base, a), cost(&low, b));
+            let cts = |v: &VariantHost| v.cts.iter().map(|h| (h.top + 1, h.coeffs.len(), h.geom.b, h.geom.g)).collect::<Vec<_>>();
+            println!("drop {}: products {} rows {:?} -> {} rows {:?}; rescales {} (sum {}) -> {} (sum {}); cost {ca:.0} -> {cb:.0}", a.drop, ka.len(), ka, kb.len(), kb, ra.len(), ra.iter().sum::<usize>(), rb.len(), rb.iter().sum::<usize>());
+            println!("   CtS (rows, diagonals, b, g) {:?} -> {:?}", cts(a), cts(b));
+            assert!(!b.low || kb.len() < ka.len());
+        }
+        // named drops only; a drop the series does not fit keeps the main one
+        let some = plan(super::super::EmLow::parse("w14@1,3"), &drops);
+        assert_eq!(some.variants.iter().filter(|v| v.low).map(|v| v.drop).collect::<Vec<_>>(), [3]);
     }
 }

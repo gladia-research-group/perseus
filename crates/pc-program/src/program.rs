@@ -71,6 +71,9 @@ pub enum Kind {
     DropTo(u32),
     /// The value at this level on the level's own scale (`Shadow::level_to`; `compile::sink`).
     LevelTo(u32),
+    /// The first input at the level, degree and scale the second has after this many products by a scalar
+    /// (`Shadow::level_like`; `compile::rsgroup`).
+    LevelLike(u32),
     /// A refresh: `bts_sites[site]`.
     Bootstrap(SiteId),
     /// A refresh made outside the recorded ops (PCMM/CCMM finish): `ins` -> `outs`, each landing at `landing`.
@@ -122,6 +125,7 @@ impl Kind {
             Kind::Rescale => "rescale",
             Kind::DropTo(_) => "drop_to",
             Kind::LevelTo(_) => "level_to",
+            Kind::LevelLike(_) => "level_like",
             Kind::Bootstrap(_) => "bootstrap",
             Kind::Finish { .. } => "finish",
             Kind::Batched(_) => "batched",
@@ -377,10 +381,78 @@ pub struct Program {
     /// device's replica lane); empty without the pass.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub var_dev: Vec<u8>,
+    /// PC_LANE_ORDER (`compile::lanes`): per var, the lane of its op (1 = side) and the atom it was scheduled in; empty
+    /// without the pass.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub var_lane: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub var_atom: Vec<u32>,
 }
 
 /// Ciphertexts a rotation grid reads (pc-gpu `ks::KEY_KMAX`: one inner-product launch serves them all).
 pub const GRID_INPUTS: usize = 4;
+
+/// `PC_MULT_CHUNK=1` (default off): a product batch above `GRID_INPUTS` launches in chunks (`batch_chunks`).
+pub fn mult_chunk_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PC_MULT_CHUNK").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `PC_DENSE_BATCH`: whether shipped-order dense refresh batches launch as batches, and the most members a launch
+/// takes: `None` unset, `Some(0)` off, `1` (or any other value) up to `GRID_INPUTS`, `2`..`GRID_INPUTS` that many.
+pub fn dense_batch() -> Option<usize> {
+    static V: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *V.get_or_init(|| parse_dense_batch(std::env::var("PC_DENSE_BATCH").ok().as_deref()))
+}
+
+fn parse_dense_batch(v: Option<&str>) -> Option<usize> {
+    match v.map(str::trim).filter(|v| !v.is_empty())? {
+        "0" => Some(0),
+        v => Some(v.parse::<usize>().ok().filter(|k| (2..=GRID_INPUTS).contains(k)).unwrap_or(GRID_INPUTS)),
+    }
+}
+
+/// The most members of one dense refresh launch (`dense_batch`; `GRID_INPUTS` when unset or off).
+pub fn dense_cap() -> usize {
+    dense_batch().filter(|&k| k > 1).unwrap_or(GRID_INPUTS)
+}
+
+#[cfg(feature = "gpu")]
+use crate::replica::batch_whole;
+#[cfg(not(feature = "gpu"))]
+fn batch_whole() -> bool {
+    false
+}
+
+/// `PC_DENSE_CF=1` (default off; with `PC_DENSE_BATCH`; on several devices with PC_REPLICA_BATCH, batches placed whole): dense refreshes that differ in their correction
+/// factor only batch together, each member keeping its own (`BtsRoute::run_members`). The same words.
+pub fn dense_cf() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PC_DENSE_CF").is_ok_and(|v| v.trim() == "1") && dense_batch().is_some_and(|k| k > 1) && (batch_whole() || !std::env::var("PC_REMOTE_DEVICE").is_ok_and(|v| !v.trim().is_empty())))
+}
+
+/// A refresh on the shipped-order dense route (the one `PC_DENSE_BATCH` batches).
+pub fn plain_dense(r: &pc_shadow::Route) -> bool {
+    r.slots == 0 && !r.stc_first && !r.sparse_b && r.spru_h == 0 && r.iterations <= 1
+}
+
+/// The launches a batch of `n` independent products or refreshes binds to, as member ranges: whole up to
+/// `GRID_INPUTS`, above it balanced chunks of at most `GRID_INPUTS` where the batch may be cut (`split`), else none
+/// (its members issue one by one).
+pub fn batch_chunks(n: usize, split: bool) -> Vec<(usize, usize)> {
+    batch_chunks_of(n, split, GRID_INPUTS)
+}
+
+/// `batch_chunks` with at most `cap` members a launch.
+pub fn batch_chunks_of(n: usize, split: bool, cap: usize) -> Vec<(usize, usize)> {
+    let chunks = match n {
+        0 => 0,
+        _ if n <= cap => 1,
+        _ if split => n.div_ceil(cap),
+        _ => 0,
+    };
+    (0..chunks).map(|c| (c * n / chunks, (c + 1) * n / chunks)).collect()
+}
 
 /// A run of consecutive rotation ops the replay executes as one grid (pc-gpu `rotate::rotate_grid`): ops
 /// `ops.0..ops.1`, the ciphertexts they rotate and their distinct steps (both in first-use order).
@@ -402,6 +474,12 @@ pub struct ChainSpec {
 }
 
 impl Program {
+    /// Whether ops `i` and `j` were scheduled apart (`compile::lanes`): no rotation unit spans them.
+    fn apart(&self, i: usize, j: usize) -> bool {
+        let atom = |k: usize| self.ops.get(k).and_then(|o| o.all_outs().first().copied()).and_then(|v| self.var_atom.get(v as usize));
+        atom(i) != atom(j)
+    }
+
     /// The rotation grids: maximal runs of consecutive rotation ops (single or K-batched) reading at most
     /// `GRID_INPUTS` ciphertexts of one level, none produced in the run, every output in a slot of its own that is no
     /// input's (alloc may hand a slot freed inside the run to a later output: the run stops there). A run is a grid
@@ -419,7 +497,7 @@ impl Program {
             }
             let (mut ins, mut outs, mut made): (Vec<VarId>, Vec<Option<u32>>, Vec<VarId>) = (vec![], vec![], vec![]);
             let mut j = i;
-            while j < self.ops.len() && rot(&self.ops[j]) {
+            while j < self.ops.len() && rot(&self.ops[j]) && !self.apart(i, j) {
                 let (mut ins2, mut outs2) = (ins.clone(), outs.clone());
                 let mut ok = true;
                 for m in self.ops[j].members() {
@@ -507,7 +585,7 @@ impl Program {
             };
             let (mut ts, mut steps, mut cur, mut j) = (vec![t], vec![k], o, i + 2);
             while let Some((k2, t2, a2, o2)) = link(j) {
-                if a2 != cur || !one(cur) || !same(t2, acc) {
+                if self.apart(i, j) || a2 != cur || !one(cur) || !same(t2, acc) {
                     break;
                 }
                 ts.push(t2);
@@ -557,7 +635,7 @@ impl Program {
         let slot = |v: VarId| self.vars[v as usize].slot;
         let quiet = |op: &Op| {
             op.members().iter().all(|m| {
-                matches!(m.kind, Kind::Add | Kind::Sub | Kind::AddPt(_) | Kind::MultPt(_) | Kind::AddConst(_) | Kind::MultConst(_) | Kind::Negate | Kind::MultI | Kind::Rescale | Kind::DropTo(_) | Kind::LevelTo(_))
+                matches!(m.kind, Kind::Add | Kind::Sub | Kind::AddPt(_) | Kind::MultPt(_) | Kind::AddConst(_) | Kind::MultConst(_) | Kind::Negate | Kind::MultI | Kind::Rescale | Kind::DropTo(_) | Kind::LevelTo(_) | Kind::LevelLike(_))
             })
         };
         // a rotation op's inputs (first-use order), when it can be a chain link

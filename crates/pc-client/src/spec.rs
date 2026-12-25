@@ -14,8 +14,8 @@ use pc_core::galois;
 use pc_core::params::Chain;
 use serde::{Deserialize, Serialize};
 
-/// Bits a `KeyShape::stc_ps_kp` special modulus must exceed its digit by.
-pub const STC_PS_MARGIN: f64 = 16.0;
+/// Bits a `KeyShape::stc_ps_kp` special modulus must exceed its digit by (a precision guard: pc-gpu `STC_PS_MARGIN`).
+pub const STC_PS_MARGIN: f64 = 6.0;
 
 /// Which rows a key stores: digits `0..ndig`, each the Q rows `0..=q_top` then the `kp` special rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -208,7 +208,8 @@ impl KeySpec {
             // a rotation over P' (`stc_ps`) is another key than the same rotation over P
             // (a `LowP` band, fewer special primes by the chain's design, is not)
             let ps = k.shape.kp < chain.p.len() && k.shape.q_top >= chain.level_unit && k.shape != KeyShape::banded(chain, k.shape.q_top)?;
-            let id = format!("{}{}", serde_json::to_string(&k.role)?, if ps { " over P'" } else { "" });
+            // (and a level rotation key, `PC_LOW_KEYS`, another key at every top)
+            let id = format!("{}{}", serde_json::to_string(&k.role)?, if ps { format!(" over P' ({} special primes) at top {}", k.shape.kp, k.shape.q_top) } else { String::new() });
             if !seen.insert(id.clone()) {
                 return Err(Error::Spec(format!("key {id} requested twice")));
             }

@@ -57,8 +57,9 @@ pub fn packed_row_words(n: usize, bits: u32) -> usize {
     (n * bits as usize / 32 + 1).div_ceil(4) * 4
 }
 
-/// Bits a `KskShape::stc_ps_kp` special modulus must exceed its digit by.
-pub const STC_PS_MARGIN: f64 = 16.0;
+/// Bits a `KskShape::stc_ps_kp` special modulus must exceed its digit by (the noise of a switch after the ModDown scales
+/// as digit / special modulus: at 6 bits and exact conversions it stays far below the ModDown's own rounding).
+pub const STC_PS_MARGIN: f64 = 6.0;
 
 /// Which rows a key stores (module doc).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -106,6 +107,14 @@ impl KskShape {
             return Err(shape("KskShape::stc_ps", format!("top {q_top} over {kp} special primes: {} digits, P' of {} of {} special primes", sh.ndig, chain.p_sparse, chain.p.len())));
         }
         Ok(sh)
+    }
+    /// The shape of a level rotation key (`PC_LOW_KEYS`, `KsPlans::add_low`): Q rows `0..=top`, one digit, over the
+    /// fewest special primes `stc_ps_kp` accepts there; None above the first digit, or when P' does not cover it.
+    pub fn low(chain: &Chain, top: usize) -> Option<Self> {
+        if top < chain.level_unit {
+            return None;
+        }
+        (1..=chain.p_sparse).find_map(|kp| Self::stc_ps_kp(chain, top, kp).ok())
     }
     /// Slots per digit.
     pub fn rows(&self) -> usize {
@@ -489,6 +498,8 @@ pub struct KeySet<'a, W: DevWord> {
     pub rots_ps: BTreeMap<i64, DevKsk<'a, W>>,
     /// Sparse -> dense rotation keys (`KeyRole::SparseRot`) by normalized step (`carve_extra`).
     pub sparse_rots: BTreeMap<i64, DevKsk<'a, W>>,
+    /// Level rotation keys (`KskShape::low`) by (limb top, normalized step) (`carve_extra`; `rot_low`).
+    pub rots_low: BTreeMap<(usize, i64), DevKsk<'a, W>>,
     /// The dense -> sparse key alone (a lean set, `KeySetSpec::lean`: the sparse export, no bootstrap).
     pub export: Option<DevKsk<'a, W>>,
     n: usize,
@@ -502,11 +513,37 @@ pub struct ExtraKeySpec {
     pub sparse_rots: Vec<(i64, KskShape)>,
     /// Special primes of the `rots_ps` keys (0 = P', `Chain::p_sparse`).
     pub ps_kp: usize,
+    /// Level rotation keys (`PC_LOW_KEYS`): (limb top, step), each of `KskShape::low`'s shape.
+    pub rots_low: Vec<(usize, i64)>,
 }
 
 impl ExtraKeySpec {
     /// Every key (role, shape), carve order (steps normalized mod N/2, duplicates and step 0 dropped).
     pub fn keys(&self, chain: &Chain) -> Result<Vec<(KeyRole, KskShape)>> {
+        let mut v = self.wide_keys(chain)?;
+        v.extend(self.low_keys(chain)?.into_iter().map(|(_, r, sh)| (r, sh)));
+        Ok(v)
+    }
+    /// The level rotation keys (limb top, role, shape), by top then step; one a `rots_ps` key already is (the same step
+    /// and shape) is left out (`KeySet::rot_low` finds that one).
+    pub fn low_keys(&self, chain: &Chain) -> Result<Vec<(usize, KeyRole, KskShape)>> {
+        if self.rots_low.is_empty() {
+            return Ok(vec![]);
+        }
+        let h = (chain.n / 2) as i64;
+        let have = self.wide_keys(chain)?;
+        let set: std::collections::BTreeSet<(usize, i64)> = self.rots_low.iter().map(|&(t, s)| (t, s.rem_euclid(h))).filter(|x| x.1 != 0).collect();
+        let mut v = Vec::new();
+        for (t, s) in set {
+            let sh = KskShape::low(chain, t).ok_or_else(|| shape("ExtraKeySpec::rots_low", format!("no level rotation key at limb top {t}")))?;
+            let role = KeyRole::rot(s, chain.n)?;
+            if !have.contains(&(role, sh)) {
+                v.push((t, role, sh));
+            }
+        }
+        Ok(v)
+    }
+    fn wide_keys(&self, chain: &Chain) -> Result<Vec<(KeyRole, KskShape)>> {
         let h = (chain.n / 2) as i64;
         let mut ps: BTreeMap<i64, usize> = BTreeMap::new();
         for &(st, t) in &self.rots_ps {
@@ -564,6 +601,13 @@ impl<'a, W: DevWord> KeySet<'a, W> {
         bytes += map("rots", &mut self.rots, &src.rots, s, dd, sd)?;
         bytes += map("rots_ps", &mut self.rots_ps, &src.rots_ps, s, dd, sd)?;
         bytes += map("sparse_rots", &mut self.sparse_rots, &src.sparse_rots, s, dd, sd)?;
+        // (a set carved without the level rotation keys leaves them out)
+        if !self.rots_low.is_empty() && !self.rots_low.keys().eq(src.rots_low.keys()) {
+            return Err(shape("key set copy", "level rotation keys differ"));
+        }
+        for (d, x) in self.rots_low.values_mut().zip(src.rots_low.values()) {
+            bytes += d.copy_from_peer(s, dd, x, sd)?;
+        }
         match (self.bts.as_mut(), src.bts.as_ref()) {
             (Some(d), Some(x)) => {
                 bytes += d.enc_dense_to_sparse.copy_from_peer(s, dd, &x.enc_dense_to_sparse, sd)?;
@@ -589,7 +633,7 @@ impl<'a, W: DevWord> KeySet<'a, W> {
             }
         }
         let n = chain.n;
-        let mut ks = KeySet { layout, relin: None, conj: None, rots: BTreeMap::new(), bts: None, relin_levels: BTreeMap::new(), rots_ps: BTreeMap::new(), sparse_rots: BTreeMap::new(), export: None, n };
+        let mut ks = KeySet { layout, relin: None, conj: None, rots: BTreeMap::new(), bts: None, relin_levels: BTreeMap::new(), rots_ps: BTreeMap::new(), sparse_rots: BTreeMap::new(), rots_low: BTreeMap::new(), export: None, n };
         let (mut d2s, mut s2d) = (None, None);
         for (role, sh) in spec.keys(chain)? {
             let k = DevKsk::carve(arena, role, sh, layout, n)?;
@@ -614,7 +658,12 @@ impl<'a, W: DevWord> KeySet<'a, W> {
     /// Carve the keys of `extra` into this set (setup, before `Arena::freeze`; generated with the rest).
     pub fn carve_extra(&mut self, arena: &'a Arena, chain: &Chain, extra: &ExtraKeySpec) -> Result<()> {
         let h = (self.n / 2) as i64;
-        for (role, sh) in extra.keys(chain)? {
+        for (top, role, sh) in extra.low_keys(chain)? {
+            if let KeyRole::Rot { step, .. } = role {
+                self.rots_low.insert((top, step.rem_euclid(h)), DevKsk::carve(arena, role, sh, self.layout, self.n)?);
+            }
+        }
+        for (role, sh) in extra.wide_keys(chain)? {
             let k = DevKsk::carve(arena, role, sh, self.layout, self.n)?;
             match role {
                 KeyRole::Rot { step, .. } => {
@@ -632,6 +681,11 @@ impl<'a, W: DevWord> KeySet<'a, W> {
     pub fn rot_ps(&self, step: i64) -> Result<&DevKsk<'a, W>> {
         let k = step.rem_euclid((self.n / 2) as i64);
         self.rots_ps.get(&k).ok_or_else(|| Error::Mem { knob: "ExtraKeySpec::rots_ps", value: k as usize, msg: format!("no P' rotation key for step {step}") })
+    }
+    /// The level rotation key of `step` at limb top `top` (`KskShape::low`), a `rots_ps` key of that shape included.
+    pub fn rot_low(&self, chain: &Chain, top: usize, step: i64) -> Option<&DevKsk<'a, W>> {
+        let k = step.rem_euclid((self.n / 2) as i64);
+        self.rots_low.get(&(top, k)).or_else(|| self.rots_ps.get(&k).filter(|x| Some(x.shape) == KskShape::low(chain, top)))
     }
     /// The sparse -> dense rotation key of `step` (`KeyRole::SparseRot`).
     pub fn sparse_rot(&self, step: i64) -> Result<&DevKsk<'a, W>> {
@@ -684,6 +738,7 @@ impl<'a, W: DevWord> KeySet<'a, W> {
             .chain(self.bts.iter().flat_map(|b| [&b.enc_dense_to_sparse, &b.enc_sparse_to_dense]))
             .chain(self.rots_ps.values())
             .chain(self.sparse_rots.values())
+            .chain(self.rots_low.values())
             .chain(self.export.iter())
     }
     pub fn iter_mut(&mut self) -> impl Iterator<Item = &mut DevKsk<'a, W>> {
@@ -694,6 +749,7 @@ impl<'a, W: DevWord> KeySet<'a, W> {
             .chain(self.bts.iter_mut().flat_map(|b| [&mut b.enc_dense_to_sparse, &mut b.enc_sparse_to_dense]))
             .chain(self.rots_ps.values_mut())
             .chain(self.sparse_rots.values_mut())
+            .chain(self.rots_low.values_mut())
             .chain(self.export.iter_mut())
     }
     pub fn len(&self) -> usize {

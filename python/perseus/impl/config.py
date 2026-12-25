@@ -112,6 +112,41 @@ class SoftmaxCfg:
     # (block.softcap_map) before this softmax; 0 = the series of exp(sf (s - c)) on the capped scores
     cap_fold: int = 0
 
+    # shift_vec / shift_bias / shift_lnkc: per head a public vector a_h (n_head x d_head), b_h and g_h, taken off every
+    # score of the head's row as q.a_h + b_h + g_h ln kc before the exp. A softmax does not change when its whole row
+    # moves, so this is exact; fitted to the rows' log-sum-exp, it keeps the exponentials' sum in a band narrow enough for
+    # one reciprocal (refinement_iters 0). a_h comes off on the K side (the push adds a public vector), b_h and g_h with the
+    # score mask: no level, no product. The decode's complex packing only; ref_window: the most keys the fit covers.
+    # The active mask is then 1/2 instead of 1/2 / kc. Empty (default) = off. scripts/utils/fit_llama_decode_shift.py
+    # shift_quad (n_head x d_head / 2): plus sum_j w_hj (q_j^2 + q_(j + d_head/2)^2), RoPE's pairs, of the query over
+    # sqrt(d_head): one ciphertext square beside q.K^T, at the scores' level (attention._shift_quad)
+    shift_vec: tuple = ()
+    shift_quad: tuple = ()
+    shift_bias: tuple = ()
+    shift_lnkc: tuple = ()
+    # recip_mu (a power of two <= 1, SM_CHEB_GS): the reciprocal's half of the packed state 1/s runs scaled by it, so the
+    # refresh of the state is as large as the residual's half and keeps the small sums' digits; the probabilities are
+    # doubled back (attention._softmax_recip)
+    recip_mu: float = 1.0
+    # half_first (with shift_vec, SM_CHEB_GS): two divisions on numbers of the row alone. The first inverts S_h = sum
+    # e^(s / 2), read before the exp's last squaring; the second S / S_h^2 = sum of the squares of the half-temperature
+    # probabilities, in [1 / keys, 1] whatever the text; 1 / S is the product. Only S_h's band depends on the scores, and it
+    # is half as many nats wide. recip_iters_cheb / recip_targets hold both; half_mu: recip_mu of the first
+    # half_first 2: the exponentials e^(s / 2) are divided by S_h first and their squares by their own sum: nothing divides
+    # by a sum near the noise. half_gain (a power of two): they are scaled up by it, so a flat row's squares stay above it too.
+    # The paged CCMM prefill takes 2 centred on key 0 (ref_keys, no shift_vec; ccmm_paged._half_softmax)
+    half_first: int = 0
+    half_mu: float = 1.0
+    half_gain: float = 1.0
+    # probs_refresh: a deliberate real refresh of the softmax's output (attention.attend)
+    probs_refresh: int = 0
+
+    def heads(self, lo: int, hi: int):
+        """The config of heads lo .. hi - 1 alone (a head group of the blocked prefill): the per-head shift cut to them."""
+        n = len(self.shift_bias)
+        cut = lambda v: v[lo * (len(v) // n):hi * (len(v) // n)]
+        return dataclasses.replace(self, **{k: cut(getattr(self, k)) for k in ("shift_vec", "shift_quad", "shift_bias", "shift_lnkc")})
+
     def kc_r(self, i: int, kc: int) -> float:
         """cachemir_attention.cu: the per-step per-kc refine scaling."""
         if self.sm_kc_r and self.log2delta2 > 0:
@@ -299,7 +334,9 @@ def parse_softmax(j: dict) -> SoftmaxCfg:
         key_lanes=int(j.get("key_lanes", 0)), exp_mask_fold=int(j.get("exp_mask_fold", 0)),
         pair_heads=int(j.get("pair_heads", 0)), gs_num=int(j.get("gs_num", 0)),
         gs_num_refresh=int(j.get("gs_num_refresh", 0)), gs_num_first=int(j.get("gs_num_first", 0)),
-        cap_fold=int(j.get("cap_fold", 0)))
+        cap_fold=int(j.get("cap_fold", 0)), shift_vec=_tup(j.get("shift_vec")), shift_quad=_tup(j.get("shift_quad")), shift_bias=_tup(j.get("shift_bias")),
+        shift_lnkc=_tup(j.get("shift_lnkc")), probs_refresh=int(j.get("probs_refresh", 0)),
+        recip_mu=float(j.get("recip_mu", 1.0)), half_first=int(j.get("half_first", 0)), half_mu=float(j.get("half_mu", 1.0)), half_gain=float(j.get("half_gain", 1.0)))
 
 
 def parse_gelu(j: dict) -> GeluCfg:

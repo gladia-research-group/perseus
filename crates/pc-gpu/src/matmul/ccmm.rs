@@ -17,7 +17,6 @@ use crate::error::{shape, Result};
 use crate::ntt::{self, Dir, RowList};
 use pc_core::ccmm_keys::{key_words, tstar, CcmmKeys, D, KY, NB, NBIG, NP, NQ, NS};
 use pc_core::modmul::invmod;
-use pc_core::pcmm_keys::NttTab;
 use pc_cuda::blas::lt;
 use pc_cuda::{launch_result, Arena, Compute, ConstBuf, DBuf, Device, Event, Stream};
 use pc_kernels::{ccmm_op as op, CcmmArgs, PolyRef};
@@ -79,7 +78,7 @@ const SIZES: [usize; 3] = [NB, NS, KY];
 impl<'a> DevCcmmKeys<'a> {
     pub fn bytes() -> usize {
         let u = |n: usize| Arena::bytes_for::<u32>(n);
-        SIZES.iter().map(|&n| 2 * u(NP * n)).sum::<usize>() + 2 * u(key_words(NB)) + u(D * key_words(NS)) + u(key_words(NS)) + Arena::bytes_for::<i32>(D)
+        SIZES.iter().map(|&n| 2 * u(if super::fast_ccmm() { 2 } else { 1 } * NP * n)).sum::<usize>() + 2 * u(key_words(NB)) + u(D * key_words(NS)) + u(key_words(NS)) + Arena::bytes_for::<i32>(D)
     }
 
     /// Upload `k` (NTT forms computed on the host; setup, synchronous on `s`).
@@ -91,7 +90,7 @@ impl<'a> DevCcmmKeys<'a> {
         let mut tabs13 = None;
         for (si, &n) in SIZES.iter().enumerate() {
             let tabs = k.tables(n)?;
-            let cat = |inv: bool| -> Vec<u32> { tabs.iter().flat_map(|t: &NttTab| if inv { t.ipsi.clone() } else { t.psi.clone() }).collect() };
+            let cat = |inv: bool| super::table_words(&tabs, inv, super::fast_ccmm());
             tw.push(ConstBuf::new(arena, "ccmm.keys", s, &cat(false))?);
             itw.push(ConstBuf::new(arena, "ccmm.keys", s, &cat(true))?);
             for i in 0..NP {
@@ -135,6 +134,13 @@ impl<'a> DevCcmmKeys<'a> {
             pinv,
             dinv,
         })
+    }
+
+    /// The twiddles of table `ti` from prime `pi` on, and their companions (null without PC_TUNE_CCMM).
+    fn tables(&self, ti: usize, inverse: bool, pi: usize) -> (*const c_void, *const c_void) {
+        let t = if inverse { &self.itw[ti] } else { &self.tw[ti] };
+        let at = t.dptr().wrapping_add(pi * SIZES[ti]);
+        (at as *const c_void, super::companions(at, NP * SIZES[ti], super::fast_ccmm()))
     }
 
     fn table(&self, n: usize) -> Result<usize> {
@@ -339,7 +345,7 @@ impl<'a, 'lt, W: DevWord> Ccmm<'a, 'lt, W> {
         a.i0 = polys as i32;
         a.i1 = NP as i32;
         a.x = d as *mut c_void;
-        a.tw = self.keys.tw[ti].vptr();
+        (a.tw, a.z) = self.keys.tables(ti, false, 0);
         Self::launch(ctx, s, a)?;
         let mut a = self.kargs(op::KS_MAC, n);
         a.count = polys as i32;
@@ -353,7 +359,7 @@ impl<'a, 'lt, W: DevWord> Ccmm<'a, 'lt, W> {
         a.i0 = polys as i32;
         a.i1 = NP as i32;
         a.x = acc as *mut c_void;
-        a.tw = self.keys.itw[ti].vptr();
+        (a.tw, a.z) = self.keys.tables(ti, true, 0);
         a.c[..NP].copy_from_slice(&self.keys.ninv[ti]);
         Self::launch(ctx, s, a)?;
         let mut a = self.kargs(op::MOD_DOWN, n);
@@ -497,7 +503,7 @@ impl<'a, 'lt, W: DevWord> Ccmm<'a, 'lt, W> {
         a.i0 = (D * D) as i32;
         a.i1 = NQ as i32;
         a.x = e as *mut c_void;
-        a.tw = self.keys.tw[ti].vptr();
+        (a.tw, a.z) = self.keys.tables(ti, false, 0);
         Self::launch(ctx, s, a)?;
         let (xd, yd) = (self.work.xd.dptr_mut() as *mut i8, self.work.yd.dptr_mut() as *mut i8);
         let g = self.work.g.dptr_mut();
@@ -544,7 +550,7 @@ impl<'a, 'lt, W: DevWord> Ccmm<'a, 'lt, W> {
                 a.i0 = (D * 2 * D) as i32;
                 a.i1 = 1;
                 a.x = self.work.cn.dptr_mut().wrapping_add((pi * 2 * D + h * D) * 2 * D * KY) as *mut c_void;
-                a.tw = (self.keys.itw[ti].dptr() as *const u32).wrapping_add(pi * KY) as *const c_void;
+                (a.tw, a.z) = self.keys.tables(ti, true, pi);
                 Self::launch(ctx, s, a)?;
             }
             return Ok(());
@@ -554,7 +560,7 @@ impl<'a, 'lt, W: DevWord> Ccmm<'a, 'lt, W> {
         a.i0 = (4 * D * D) as i32;
         a.i1 = NQ as i32;
         a.x = self.work.cn.vptr_mut();
-        a.tw = self.keys.itw[ti].vptr();
+        (a.tw, a.z) = self.keys.tables(ti, true, 0);
         a.c[..NP].copy_from_slice(&self.keys.ninv[ti]);
         Self::launch(ctx, s, a)
     }

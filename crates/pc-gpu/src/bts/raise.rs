@@ -10,7 +10,7 @@ use super::BtsCx;
 use crate::context::{DevStrategy, DevWord};
 use crate::ct::Ct;
 use crate::error::{shape, Result};
-use crate::ks::{self, DotIo, DotRows, KeyGroup, KsKeyRef, KsPlans, KskSource, View};
+use crate::ks::{self, DotIo, KeyGroup, KsKeyRef, KsPlans, KskSource, View};
 use crate::ntt::{self, Dir, Parts, Span};
 use pc_core::encode::Complex;
 use pc_core::modmul::{invmod, mulmod};
@@ -434,8 +434,8 @@ pub fn key_switch_with<W: DevWord, M: DevStrategy<W>>(
         let ndig = plans.ndig(top)?;
         ks::stage_key(ctx, &ex.compute, plans, &mut ex.ks, group, 0, ndig, true)?;
     }
-    ks::dot(ctx, &ex.compute, plans, &ex.ks, group, 0, 1, k, top, DotRows::All, io, staged)?;
-    ks::moddown_to(ctx, &ex.compute, plans, &mut ex.ks.ext, &mut ex.ks.conv, View::of(x, 0), ks::MdOut::Set, k, top)
+    let join = ks::dot_for_moddown(ctx, ex, plans, group, 1, k, top, io, staged)?;
+    ks::moddown_to_j(ctx, &ex.compute, plans, &mut ex.ks.ext, &mut ex.ks.conv, View::of(x, 0), ks::MdOut::Set, k, top, join)
 }
 
 /// The key tables of the two encapsulation keys (setup).

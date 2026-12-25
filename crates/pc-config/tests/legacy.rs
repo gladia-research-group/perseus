@@ -44,7 +44,8 @@ fn field_table() {
     // + bts.merge_s2d, bts.stc_ps, bts.em_level_keys (key-set switches), model.pcmm_raise_out, model.kv_push_raise, bts.sb_em_table,
     // model.prefill.attn_wrot, bts.pair_window, bts.pair_loose, bts.pair_cf_max, exec.mult_sum, bts.em_table,
     // exec.coeff_ntt_gb, exec.pull_rr
-    assert_eq!(cf.len(), 275);
+    // model.sm_num_raise, bts.em_low
+    assert_eq!(cf.len(), 277);
     // + section 7a: plan.kv_entry_level, plan.kv_entry_deg, plan.keep_placements; 8a: plan.stc_first_reroute, plan.site_cf;
     // plan.fallback_cf, plan.argmax_mincut, plan.ilp_tiebreak, plan.raise_drop_base, plan.raise_drop_search, plan.pack_cf,
     // plan.keep_placements_exact, plan.mag_safety_steps, plan.resume; the lean chain's plan.envelope_strict,
@@ -68,8 +69,8 @@ fn field_table() {
     // PLAN_STC_FIRST_STAGED_ONLY, PLAN_STEP_ROUTE_PRICING, SM_HRS_CLEANSE
     // + PC_BTS_MERGE_S2D, PC_BTS_STC_PS, PC_EM_LEVEL_KEYS, PF_PCMM_RAISE_OUT, KV_PUSH_RAISE, PC_BTS_SB_EM_TABLE,
     // PF_ATTN_WROT, PC_BTS_PAIR_WINDOW, PC_BTS_PAIR_LOOSE, PC_BTS_PAIR_CF_MAX, PC_MULT_SUM, PC_BTS_EM_TABLE, PLAN_SEED_LEVEL,
-    // PC_COEFF_NTT_GB, PC_PULL_RR
-    assert_eq!(envs.len(), 374);
+    // PC_COEFF_NTT_GB, PC_PULL_RR, SM_NUM_RAISE, PC_BTS_EM_LOW
+    assert_eq!(envs.len(), 376);
 }
 
 #[test]

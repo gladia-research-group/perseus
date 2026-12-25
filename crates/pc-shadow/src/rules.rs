@@ -401,6 +401,20 @@ impl Shadow {
         }
         Ok(Recipe { pre: self.pre(Operand::A, &steps)?, out: self.from_f(&fa, a, a.tag)?, consts: None })
     }
+    /// `a` brought to `like`'s level, degree and scale: what an add of the two does to `a` first. Refused when the add would
+    /// adjust `like` instead. `muls`: `like` after that many products by a scalar.
+    pub fn level_like(&self, a: &CtMeta, like: &CtMeta, muls: u32) -> Result<Recipe> {
+        let mut to = *like;
+        for _ in 0..muls {
+            to = self.mult_scalar(&to, 1.0)?.out;
+        }
+        let like = &to;
+        let r = self.add(a, like)?;
+        if r.pre.iter().any(|p| matches!(p, Prelude::Rescale(Operand::B) | Prelude::DropTo(Operand::B, _) | Prelude::ScalarAdjust(Operand::B, _))) {
+            return Err(rule("level_like", format!("({}, {}) lies above ({}, {})", like.level, like.deg, a.level, a.deg)));
+        }
+        Ok(Recipe { out: CtMeta { tag: a.tag, ..r.out }, ..r })
+    }
     /// Pay a pending rescale now (the wrapper's realize / plan `rescale_after` anchor).
     pub fn realize(&self, a: &CtMeta) -> Result<Recipe> {
         if a.deg == 2 {

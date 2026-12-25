@@ -26,6 +26,7 @@
 #pragma once
 #include "arith.cuh"
 #include "ntt.cuh"
+#include "coeff_fp.cuh"
 
 namespace pc {
 namespace coeffrows {
@@ -452,6 +453,202 @@ void launch_macs(const CoeffArgs* a, int m, int split, cudaStream_t s) {
     else launch_mac<W, MM, 4, NT>(a, split, s);
 }
 
+// The two passes on ntt.cuh's lazy butterflies (L = CoeffArgs::lazy): 16-column blocks, words below 12p in the scratch;
+// blocks of RB rows, each row's terms dealt over TS warps (more threads with shorter chains on a launch short of a wave;
+// their partial sums meet in shared memory), canonical words before the products, sums reduced every 8. Same words.
+template <int L>
+__global__ void __launch_bounds__(256) cols_f32_lz(CoeffArgs A) {
+    using W = uint32_t;
+    __shared__ W s[256 * 16];
+    __shared__ uint2 st[256];
+    pdl_trigger();
+    const int r = blockIdx.y / A.L, l = blockIdx.y - r * A.L;
+    const uint32_t c = threadIdx.x & 15, q = threadIdx.x >> 4;
+    st[threadIdx.x] = ntt::tw2((const W*)A.fw + (size_t)l * N, (const W*)A.fws + (size_t)l * N, threadIdx.x);
+    const float* const src = A.rows[r] + blockIdx.x * 16 + c;
+    W* const a = (W*)A.scratch + ((size_t)r * A.L + l) * N + blockIdx.x * 16 + c;
+    const PrimeConst& pk = A.pr[l];
+    const W p = (W)pk.p;
+    const W p2 = ntt::kp<W>(p, 2);
+    const W p8 = L == 2 ? ntt::kp<W>(p, 8) : (W)0;
+    W x[16];
+#pragma unroll
+    for (int j = 0; j < 16; ++j) x[j] = residue<W>(src[(q + 16 * j) * 256], A.scale, pk, A.overflow);
+    __syncthreads();
+#pragma unroll
+    for (int sg = 0; sg < 4; ++sg) {  // m = 1..8
+        const int h = 8 >> sg, m = 1 << sg;
+#pragma unroll
+        for (int j = 0; j < 16; ++j)
+            if ((j & h) == 0) {
+                const uint2 t = st[m + j / (2 * h)];
+                ntt::ct_lz<W, L>(x[j], x[j + h], t.x, t.y, p, p2, p8, sg + 1);
+            }
+    }
+#pragma unroll
+    for (int j = 0; j < 16; ++j) s[(q + 16 * j) * 16 + c] = x[j];
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < 16; ++u) x[u] = s[(16 * q + u) * 16 + c];
+#pragma unroll
+    for (int sg = 0; sg < 4; ++sg) {  // m = 16..128
+        const int h = 8 >> sg, m = 16 << sg;
+#pragma unroll
+        for (int u = 0; u < 16; ++u)
+            if ((u & h) == 0) {
+                const uint2 t = st[m + (m >> 4) * q + u / (2 * h)];
+                ntt::ct_lz<W, L>(x[u], x[u + h], t.x, t.y, p, p2, p8, sg + 5);
+            }
+    }
+#pragma unroll
+    for (int u = 0; u < 16; ++u) *ntt::boff(a, ((16 * q + u) * 256) << 2) = x[u];
+}
+
+// ntt_fwd_rows_d's stages on one segment (layouts as row_pass), canonical words on exit
+template <int L>
+__device__ __forceinline__ void row_pass_lz(uint32_t (&x)[8], uint32_t* tb, const uint32_t* w, const uint32_t* ws, uint32_t p, uint32_t p2,
+                                            uint32_t p4, uint32_t p8, uint32_t R, uint32_t lane) {
+    using W = uint32_t;
+    {  // t = 128
+        const uint2 t = ntt::tw2(w, ws, 256 + R);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) ntt::ct_lz<W, L>(x[j], x[j + 4], t.x, t.y, p, p2, p8, 9);
+    }
+    {  // t = 64
+        const uint4 t = ntt::tw4(w, ws, 512 + 2 * R);
+        ntt::ct_lz<W, L>(x[0], x[2], t.x, t.y, p, p2, p8, 10);
+        ntt::ct_lz<W, L>(x[1], x[3], t.x, t.y, p, p2, p8, 10);
+        ntt::ct_lz<W, L>(x[4], x[6], t.z, t.w, p, p2, p8, 10);
+        ntt::ct_lz<W, L>(x[5], x[7], t.z, t.w, p, p2, p8, 10);
+    }
+    {  // t = 32
+        const uint4 t0 = ntt::tw4(w, ws, 1024 + 4 * R), t1 = ntt::tw4(w, ws, 1026 + 4 * R);
+        ntt::ct_lz<W, L>(x[0], x[1], t0.x, t0.y, p, p2, p8, 11);
+        ntt::ct_lz<W, L>(x[2], x[3], t0.z, t0.w, p, p2, p8, 11);
+        ntt::ct_lz<W, L>(x[4], x[5], t1.x, t1.y, p, p2, p8, 11);
+        ntt::ct_lz<W, L>(x[6], x[7], t1.z, t1.w, p, p2, p8, 11);
+    }
+#pragma unroll
+    for (int j = 0; j < 8; ++j) tb[lane + 32 * j + ((lane + 32 * j) >> 5)] = x[j];
+    __syncwarp();
+#pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        const uint32_t e = 8 * lane + u;
+        x[u] = tb[e + (e >> 5)];
+    }
+    {  // t = 16
+        const uint2 t = ntt::tw2(w, ws, 2048 + 8 * R + (lane >> 2));
+        ntt::ct_pair<W, L>(x, 2, (lane & 2) == 0, t.x, t.y, p, p2, p8, 12);
+    }
+    {  // t = 8
+        const uint2 t = ntt::tw2(w, ws, 4096 + 16 * R + (lane >> 1));
+        ntt::ct_pair<W, L>(x, 1, (lane & 1) == 0, t.x, t.y, p, p2, p8, 13);
+    }
+    auto ct_uv = [&](W& a_, W& b_, uint2 u, W v, W vs, int S) { ntt::ct_t<W, L>(a_, b_, ntt::mul_uv<W, L>(b_, u.x, u.y, v, vs, p), p, p2, p8, S); };
+    {  // t = 4: U V
+        const uint2 u = ntt::tw2(w, ws, 8192 + 32 * R), v = ntt::tw2(w, ws, lane);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) ct_uv(x[k], x[k + 4], u, v.x, v.y, 14);
+    }
+    {  // t = 2
+        const uint2 u = ntt::tw2(w, ws, 16384 + 64 * R);
+        const uint4 v = ntt::tw4(w, ws, 2 * lane);
+        ct_uv(x[0], x[2], u, v.x, v.y, 15);
+        ct_uv(x[1], x[3], u, v.x, v.y, 15);
+        ct_uv(x[4], x[6], u, v.z, v.w, 15);
+        ct_uv(x[5], x[7], u, v.z, v.w, 15);
+    }
+    {  // t = 1
+        const uint2 u = ntt::tw2(w, ws, 32768 + 128 * R);
+        const uint4 va = ntt::tw4(w, ws, 4 * lane), vb = ntt::tw4(w, ws, 4 * lane + 2);
+        ct_uv(x[0], x[1], u, va.x, va.y, 16);
+        ct_uv(x[2], x[3], u, va.z, va.w, 16);
+        ct_uv(x[4], x[5], u, vb.x, vb.y, 16);
+        ct_uv(x[6], x[7], u, vb.z, vb.w, 16);
+    }
+#pragma unroll
+    for (int u = 0; u < 8; ++u) x[u] = ntt::canon_sub<L>(x[u], p, p2, p4, p8);
+}
+
+template <class MM, int L, int RB, int TS, int OCC>
+__global__ void __launch_bounds__(32 * RB * TS, OCC) rows_mac_lz(CoeffArgs A) {
+    using W = uint32_t;
+    __shared__ W s[RB * TS][256 + 8];
+    __shared__ W part[TS > 1 ? RB * (TS - 1) : 1][16][32];
+    const int l = blockIdx.y;
+    const uint32_t lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    const uint32_t rb = wp % RB, tg = wp / RB, R = blockIdx.x * RB + rb;  // row and term group of the warp
+    const PrimeConst& pk = A.pr[l];
+    const W p = (W)pk.p;
+    const W p2 = ntt::kp<W>(p, 2);
+    const W p4 = L == 2 ? ntt::kp<W>(p, 4) : (W)0, p8 = L == 2 ? ntt::kp<W>(p, 8) : (W)0;
+    const W* const w = (const W*)A.fw + (size_t)l * N;
+    const W* const ws = (const W*)A.fws + (size_t)l * N;
+    const size_t seg = (size_t)l * N + (size_t)R * 256 + 8 * lane;
+    uint64_t acc0[8], acc1[8];
+    pdl_wait();
+#pragma unroll
+    for (int u = 0; u < 8; ++u) acc0[u] = acc1[u] = 0;
+    if (A.accumulate && tg == 0) {
+        const V4<W> a0 = load4<W>((const W*)A.out + seg), a1 = load4<W>((const W*)A.out + seg + 4);
+        const V4<W> b0 = load4<W>((const W*)A.out + A.part_stride + seg), b1 = load4<W>((const W*)A.out + A.part_stride + seg + 4);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            acc0[u] = a0.v[u]; acc0[4 + u] = a1.v[u];
+            acc1[u] = b0.v[u]; acc1[4 + u] = b1.v[u];
+        }
+    }
+    for (int r = tg, k = 1; r < A.n; r += TS, ++k) {
+        const W* sc = (const W*)A.scratch + ((size_t)r * A.L + l) * N + (size_t)R * 256 + lane;
+        W x[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) x[j] = sc[32 * j];
+        __syncwarp();
+        row_pass_lz<L>(x, s[wp], w, ws, p, p2, p4, p8, R, lane);
+        const W* c0 = (const W*)A.ct[r] + seg;
+        const W* c1 = c0 + A.part_stride;
+        const V4<W> u0 = ldg4<W>(c0), u1 = ldg4<W>(c0 + 4), v0 = ldg4<W>(c1), v1 = ldg4<W>(c1 + 4);
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            acc0[u] += (uint64_t)x[u] * u0.v[u];
+            acc0[4 + u] += (uint64_t)x[4 + u] * u1.v[u];
+            acc1[u] += (uint64_t)x[u] * v0.v[u];
+            acc1[4 + u] += (uint64_t)x[4 + u] * v1.v[u];
+        }
+        if ((k & 7) == 0) {  // products below 2^60: 8 of them and a residue fit the double word
+#pragma unroll
+            for (int u = 0; u < 8; ++u) acc0[u] = MM::reduce(acc0[u], pk), acc1[u] = MM::reduce(acc1[u], pk);
+        }
+    }
+    W y0[8], y1[8];
+#pragma unroll
+    for (int u = 0; u < 8; ++u) y0[u] = MM::reduce(acc0[u], pk), y1[u] = MM::reduce(acc1[u], pk);
+    if constexpr (TS > 1) {
+        if (tg > 0) {
+#pragma unroll
+            for (int u = 0; u < 8; ++u) part[wp - RB][u][lane] = y0[u], part[wp - RB][8 + u][lane] = y1[u];
+        }
+        __syncthreads();
+        if (tg > 0) return;
+#pragma unroll
+        for (int j = 0; j < TS - 1; ++j)
+#pragma unroll
+            for (int u = 0; u < 8; ++u) y0[u] = add<W>(y0[u], part[j * RB + rb][u][lane], p), y1[u] = add<W>(y1[u], part[j * RB + rb][8 + u][lane], p);
+    }
+    W* o0 = (W*)A.out + seg;
+    W* o1 = o0 + A.part_stride;
+    store4<W>(o0, y0[0], y0[1], y0[2], y0[3]);
+    store4<W>(o0 + 4, y0[4], y0[5], y0[6], y0[7]);
+    store4<W>(o1, y1[0], y1[1], y1[2], y1[3]);
+    store4<W>(o1 + 4, y1[4], y1[5], y1[6], y1[7]);
+}
+template <class MM, int L>
+void launch_lz(const CoeffArgs& a, cudaStream_t s) {
+    cols_f32_lz<L><<<dim3(16, a.n * a.L), 256, 0, s>>>(a);
+    if (tune().coeff_lz >= 2) ntt::launch_pdl_t(rows_mac_lz<MM, L, 2, 2, 6>, dim3(128, a.L), 128, s, a);
+    else ntt::launch_pdl_t(rows_mac_lz<MM, L, 4, 1, 4>, dim3(64, a.L), 128, s, a);
+}
+
 template <class W, class MM>
 int launch(const CoeffArgs* a, cudaStream_t s) {
     const int m = a->m > 1 ? a->m : 1, nr = nrows(*a);
@@ -473,6 +670,15 @@ int launch(const CoeffArgs* a, cudaStream_t s) {
         if (packed) launch_macs<W, MM, 2>(a, m, split, s);
         else launch_macs<W, MM, 1>(a, m, split, s);
         return (int)cudaGetLastError();
+    }
+    // the lazy butterflies' passes: one plain sum, no pad asked for
+    if constexpr (sizeof(W) == 4) if (a->pad == 0 && m == 1) {
+        if (coeffmany::launch_fp_one(*a, s)) return (int)cudaGetLastError();
+        if (a->lazy > 0 && tune().coeff_lz) {
+            if (a->lazy >= 2) launch_lz<MM, 2>(*a, s);
+            else launch_lz<MM, 1>(*a, s);
+            return (int)cudaGetLastError();
+        }
     }
     if (store)
         for (int q = 0; q < nr; ++q)

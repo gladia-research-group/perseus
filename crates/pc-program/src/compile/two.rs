@@ -58,7 +58,7 @@ enum Class {
 }
 
 /// Device ms of one op (n32; replica.rs `cost`'s table: the Llama prefill profile's averages per kind).
-fn op_ms(p: &Program, op: &Op) -> f64 {
+pub(super) fn op_ms(p: &Program, op: &Op) -> f64 {
     match &op.kind {
         Kind::Batched(m) => {
             if m.len() == PAIR_K && m.iter().all(|x| paired(p, x, p.batch_report.pair)) {
@@ -113,16 +113,17 @@ fn rot_in(op: &Op) -> Option<VarId> {
     }
 }
 
-struct Atom {
-    lo: usize,
-    hi: usize,
+pub(super) struct Atom {
+    pub(super) lo: usize,
+    pub(super) hi: usize,
     class: Class,
     ms: f64,
     /// A refresh (single, pair or batch).
     bts: bool,
 }
 
-fn atoms(p: &Program) -> Vec<Atom> {
+/// `cap`: a run of light ops longer than this (ms) takes only further rotations of its inputs.
+pub(super) fn atoms(p: &Program, cap: f64) -> Vec<Atom> {
     let ops = &p.ops;
     let n = ops.len();
     let cls: Vec<Class> = ops.iter().map(|o| class(p, o)).collect();
@@ -134,8 +135,8 @@ fn atoms(p: &Program) -> Vec<Atom> {
         let ins = op.all_ins();
         let join = match out.last() {
             Some(a) if a.class == Class::Light && cls[i] == Class::Light => {
-                ins.iter().any(|v| wset.contains(v))
-                    || (i + 1 < n && cls[i + 1] == Class::Light && {
+                (a.ms < cap && ins.iter().any(|v| wset.contains(v)))
+                    || (a.ms < cap && i + 1 < n && cls[i + 1] == Class::Light && {
                         let outs = op.all_outs();
                         let nx = ops[i + 1].all_ins();
                         nx.iter().any(|v| outs.contains(v)) && nx.iter().any(|v| wset.contains(v))
@@ -311,7 +312,7 @@ impl Loc {
 /// `copy_ms(level)`: one ciphertext's copy between the devices (degree 1; a degree-2 one costs half again).
 /// `var_bytes(level)`: one ciphertext's buffer (the slot allocation's size).
 pub fn schedule(p: &mut Program, copy_ms: &dyn Fn(u32) -> f64, var_bytes: &dyn Fn(u32) -> f64) -> Report {
-    let at = atoms(p);
+    let at = atoms(p, f64::INFINITY);
     let na = at.len();
     let mut rep = Report { ops: p.ops.len(), atoms: na, ..Default::default() };
     if na == 0 {

@@ -65,7 +65,7 @@ fn cost(st: &Step, lists: &[Vec<i64>]) -> f64 {
 }
 
 /// Slots a step reads and writes (finishes: their own lists).
-pub(crate) fn rw<W: DevWord>(b: &Bound<'_, W>, st: &Step) -> (Vec<u32>, Vec<u32>) {
+pub fn rw<W: DevWord>(b: &Bound<'_, W>, st: &Step) -> (Vec<u32>, Vec<u32>) {
     if let StepOp::Finish { f } = &st.op {
         if let Some(fs) = b.finishes.get(*f as usize) {
             return (fs.ins.clone(), fs.outs.clone());
@@ -85,6 +85,14 @@ pub(crate) fn rw<W: DevWord>(b: &Bound<'_, W>, st: &Step) -> (Vec<u32>, Vec<u32>
     (r, vec![st.out])
 }
 
+/// PC_SIDE_PRODUCTS=1: fused relinearization-rescales may run on the side lane, whose op layer then holds its own tables
+/// (the session builds them; without tables the op takes its two-rounding path, other words). Default off: on one card
+/// two overlapped key switches finish 1.5 times one lane's work on a B200, 1.2 times on an RTX PRO 6000 (token traces).
+pub fn side_products() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| crate::compile::lanes::on() || std::env::var("PC_SIDE_PRODUCTS").is_ok_and(|v| v == "1"))
+}
+
 /// Steps that must stay on compute: refreshes / finishes (BtsWork, routes), steps that use the block's scratch slot
 /// (an in-place op without an in-place kernel), and what `side_ok` refuses (e.g. key groups that stage through
 /// compute's buffers).
@@ -92,9 +100,35 @@ fn pinned(st: &Step, side_ok: &dyn Fn(&Step) -> bool) -> bool {
     let tmp = st.inplace && matches!(st.op, StepOp::Mult | StepOp::Square | StepOp::Negate | StepOp::Rotate { .. } | StepOp::RotateSum { .. } | StepOp::Conjugate { .. })
         || (st.inplace && matches!(st.op, StepOp::Add | StepOp::Sub) && st.b == st.out);
     // a streamed-weight sum uses compute's expander scratch and the frame compute joined
-    // a fused relinearization-rescale runs on compute (its tables are the compute op layer's); a lazily relinearized
-    // product sum copies its operands' preludes into the block's scratch slot
-    matches!(st.op, StepOp::Bootstrap { .. } | StepOp::Finish { .. } | StepOp::CoeffSum { .. } | StepOp::MultRescale { .. } | StepOp::MultSum { .. }) || tmp || !side_ok(st)
+    // a fused relinearization-rescale runs on compute (its tables are the compute op layer's) unless `side_products`; a
+    // lazily relinearized product sum copies its operands' preludes into the block's scratch slot
+    matches!(st.op, StepOp::Bootstrap { .. } | StepOp::Finish { .. } | StepOp::CoeffSum { .. } | StepOp::MultSum { .. })
+        || (matches!(st.op, StepOp::MultRescale { .. }) && (st.inplace || !side_products()))
+        || tmp
+        || !side_ok(st)
+}
+
+/// `PC_LANE_RS=1` (default off): PC_LANE_ORDER's side lane also takes grouped rescales (PC_RS_GROUP), on its own rescale
+/// workspace; else a group ordered there is issued on compute.
+fn lane_rescales() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PC_LANE_RS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// PC_LANE_ORDER: units the side lane may issue, on its own workspaces and gather buffers: rotation grids outside the
+/// chains (a chain's ModUp stays in compute's workspaces), accumulations, batches of rotation sums and of products, their
+/// keys read where they lie.
+fn side_unit<W: DevWord>(b: &Bound<'_, W>, u: &crate::bind::Unit) -> bool {
+    let ok = |g: u32| b.groups.get(g as usize).is_some_and(|k| k.in_place() || !k.needs_stage());
+    b.lane_hint.len() == b.steps.len()
+        && match &u.kind {
+            UnitKind::Grid { g, held, .. } => u.chain == NONE && !held && ok(*g),
+            UnitKind::RotAcc { gs, .. } => gs.iter().all(|&g| ok(g)),
+            UnitKind::RotateSum { g, .. } => ok(*g),
+            UnitKind::Mult { .. } => ok(b.relin),
+            UnitKind::Rescales { .. } => lane_rescales(),
+            _ => false,
+        }
 }
 
 /// The remote refresh device as a lane: the route families it holds and whether finishes use it (the finish split).
@@ -154,16 +188,21 @@ pub fn plan<W: DevWord>(b: &Bound<'_, W>, side_ok: &dyn Fn(&Step) -> bool, live:
         .map(|i| {
             let unit = b.unit_of.get(i).filter(|&&u| u != NONE).map(|&u| &b.units[u as usize]);
             let gathers = unit.is_some_and(|u| !matches!(u.kind, UnitKind::MultPtAdd { .. } | UnitKind::MultPtAddChain { .. } | UnitKind::Affine { .. } | UnitKind::MultIAdd { .. }));
+            let gathers = gathers && !unit.is_some_and(|u| side_unit(b, u));
             gathers || b.dynamic.contains(&(i as u32)) || pinned(&b.steps[i], side_ok)
         })
         .collect();
-    let mut lane: Vec<u8> = (0..n).map(|i| if forced[i] || fin[i] + tail[i] >= total_cp - 1e-6 { 0 } else { 1 }).collect();
+    // PC_LANE_ORDER: the compiler ordered the block for two lanes and says which step goes where
+    let hinted = b.lane_hint.len() == n;
+    let mut lane: Vec<u8> = (0..n).map(|i| if forced[i] || if hinted { b.lane_hint[i] == 0 } else { fin[i] + tail[i] >= total_cp - 1e-6 } { 0 } else { 1 }).collect();
     let spans: Vec<(usize, usize, bool)> = b
         .units
         .iter()
         .filter_map(|u| match u.kind {
             UnitKind::MultPtAdd { .. } | UnitKind::MultPtAddChain { .. } => Some((u.lo as usize, u.hi as usize, true)),
             UnitKind::Affine { .. } | UnitKind::MultIAdd { .. } => Some((u.lo as usize, u.hi as usize, false)),
+            // one launch sequence on one lane, compute when any step is held there
+            _ if hinted => Some((u.lo as usize, u.hi as usize, true)),
             _ => None,
         })
         .collect();
@@ -171,7 +210,7 @@ pub fn plan<W: DevWord>(b: &Bound<'_, W>, side_ok: &dyn Fn(&Step) -> bool, live:
     // the side lane is one in-order stream: a side chain the DAG model gives slack can still finish after compute
     // reaches its consumer (the side lane's backlog); `relieve` moves such chains onto compute where the two-lane
     // simulation says the block finishes earlier (PC_LIN_OFF=sched_relief: off)
-    if crate::program::lever_on("sched_relief") {
+    if crate::program::lever_on("sched_relief") && !hinted {
         let sim: Vec<f64> = b.steps.iter().map(|st| sim_cost(st, &b.step_lists, live(st.meta.level))).collect();
         let dyns: Vec<bool> = (0..n).map(|i| dynamic.contains(&(i as u32))).collect();
         relieve(&sim, &preds, &dyns, &spans, &mut lane, RELIEF_TRIES);

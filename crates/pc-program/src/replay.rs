@@ -21,7 +21,7 @@ use pc_gpu::limbs::MonomialTable;
 use pc_gpu::bts::{batch, BtsCx, BtsRoute, BtsWork, RouteKind, Staged, StcHigh};
 use pc_gpu::encode_dev::CoeffRowsDevice;
 use pc_gpu::ks::{KeyGroup, KsPlans, KskSource};
-use pc_gpu::ops::{Ops, Pt};
+use pc_gpu::ops::{rs_rows, GroupBy, Ops, Pt, RescaleTo};
 use pc_gpu::rotate::{self, KsCfg};
 use pc_gpu::{Context, Ct, DevStrategy, DevWord, Executor};
 use pc_shadow::{CtMeta, Shadow, PtMeta};
@@ -230,6 +230,18 @@ pub trait RemoteLane<'a, W: DevWord, M: DevStrategy<W>> {
     /// 8 .. 16 of operand `side`, 0 = left, 1 = right) on the remote device, kept there for `ccmm_mul_split`; `back`:
     /// copied back into `xs` too (the word checks). `xs` take the conversion's metadata either way.
     fn ccmm_operands_far(&mut self, _here: &Stream<Compute>, _sh: &Shadow, _side: usize, _xs: &mut [Ct<'a, W>], _spec: &StcHigh, _back: bool) -> pc_gpu::Result<()> {
+        Err(no_split())
+    }
+    /// A split product's operand conversions on three devices or more: of each side `xs[i]` (16 ciphertexts each at one
+    /// metadata, spec `spec[i]`) this device keeps the first `n` (returned; the caller converts them), the first helper
+    /// takes as many of the last 8 (kept there) and the others the rest, back into `xs`. `ccmm_operands_dealt` ends it.
+    /// `None`: nothing issued (one helper: `ccmm_operands_far`). `back`: the first helper's come back too.
+    fn ccmm_operands_deal(&mut self, _here: &Stream<Compute>, _sh: &Shadow, _xs: [&mut [Ct<'a, W>]; 2], _spec: [&StcHigh; 2], _back: bool) -> pc_gpu::Result<Option<usize>> {
+        Ok(None)
+    }
+    /// After this device's `n` conversions a side: waits for the other helpers' and hands the first one those of the last
+    /// 8 it did not convert itself.
+    fn ccmm_operands_dealt(&mut self, _here: &Stream<Compute>, _n: usize, _xs: [&[Ct<'a, W>]; 2]) -> pc_gpu::Result<()> {
         Err(no_split())
     }
     /// The product split across both devices (`pc_gpu::matmul::ccmm::mul_split`, in place over `a`) with this
@@ -1233,7 +1245,7 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Remote<'r, 
             let boot = {
                 let b = &*rp.b;
                 match unit {
-                    Some((u, _)) => matches!(b.units[u as usize].kind, UnitKind::Pair { .. }),
+                    Some((u, _)) => matches!(b.units[u as usize].kind, UnitKind::Pair { .. } | UnitKind::Refresh { .. }),
                     None => matches!(b.steps[i].op, StepOp::Bootstrap { .. }),
                 }
             };
@@ -1244,9 +1256,9 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Remote<'r, 
                 let rw = rw.as_deref_mut().ok_or_else(no_replica)?;
                 {
                     let mut rt = Rt { ctx, ex: &mut **ex, sh, ks, ops: &mut **ops, work: rw, routes, source, locks: &[], finish: None, side: None, coeff: None, remote: None };
-                    let Bound { label, slots, tmp, gather, held, steps, groups, relin, step_lists, units, pts, finishes, coeff_sums, mult_sums, stream_base, stream_src, .. } = &mut **b;
+                    let Bound { label, slots, tmp, gather, held, steps, groups, acc_srcs, relin, step_lists, units, pts, finishes, coeff_sums, mult_sums, stream_base, stream_src, .. } = &mut **b;
                     let tmp = tmp.as_mut().ok_or_else(|| rerr(label, "replica: no scratch slot"))?;
-                    let t = Tables { groups, relin: *relin, lists: step_lists, pts, finishes, coeff_sums, mult_sums, stream_base: *stream_base, stream_src };
+                    let t = Tables { groups, acc_srcs, relin: *relin, lists: step_lists, pts, finishes, coeff_sums, mult_sums, stream_base: *stream_base, stream_src };
                     let mut fused = 0usize;
                     let (mut o0, mut o1) = (None, None);
                     match unit {
@@ -1288,9 +1300,9 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Remote<'r, 
                 rex.compute.wait(h0)?;
                 {
                     let mut rt = Rt { ctx, ex: &mut **rex, sh, ks, ops: &mut **rops, work: &mut **work, routes, source, locks: &[], finish: None, side: None, coeff: None, remote: None };
-                    let Bound { label, slots, tmp, gather, held, steps, groups, relin, step_lists, units, pts, finishes, coeff_sums, mult_sums, stream_base, stream_src, .. } = &mut **b;
+                    let Bound { label, slots, tmp, gather, held, steps, groups, acc_srcs, relin, step_lists, units, pts, finishes, coeff_sums, mult_sums, stream_base, stream_src, .. } = &mut **b;
                     let tmp = tmp.as_mut().ok_or_else(|| rerr(label, "replica: no scratch slot"))?;
-                    let t = Tables { groups, relin: *relin, lists: step_lists, pts, finishes, coeff_sums, mult_sums, stream_base: *stream_base, stream_src };
+                    let t = Tables { groups, acc_srcs, relin: *relin, lists: step_lists, pts, finishes, coeff_sums, mult_sums, stream_base: *stream_base, stream_src };
                     let mut fused = 0usize;
                     let (mut o0, mut o1) = (None, None);
                     match unit {
@@ -1315,9 +1327,9 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Remote<'r, 
             }
             let RemoteReplica { ex, ops, b, ev, owners, coeff, .. } = rp;
             let mut rt = Rt { ctx, ex: &mut **ex, sh, ks, ops: &mut **ops, work: &mut **work, routes, source, locks: &[], finish: None, side: None, coeff: coeff.as_deref_mut(), remote: None };
-            let Bound { label, slots, tmp, gather, held, steps, groups, relin, step_lists, units, pts, finishes, coeff_sums, mult_sums, stream_base, stream_src, .. } = &mut **b;
+            let Bound { label, slots, tmp, gather, held, steps, groups, acc_srcs, relin, step_lists, units, pts, finishes, coeff_sums, mult_sums, stream_base, stream_src, .. } = &mut **b;
             let tmp = tmp.as_mut().ok_or_else(|| rerr(label, "replica: no scratch slot"))?;
-            let t = Tables { groups, relin: *relin, lists: step_lists, pts, finishes, coeff_sums, mult_sums, stream_base: *stream_base, stream_src };
+            let t = Tables { groups, acc_srcs, relin: *relin, lists: step_lists, pts, finishes, coeff_sums, mult_sums, stream_base: *stream_base, stream_src };
             let mut fused = 0usize;
             match unit {
                 // a unit the replica's slots do not fit runs step by step (as `issue_range` does here)
@@ -1887,7 +1899,7 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Remote<'r, 
     fn ccmm_operands_far(&mut self, here: &Stream<Compute>, sh: &Shadow, side: usize, xs: &mut [Ct<'a, W>], spec: &StcHigh, back: bool) -> pc_gpu::Result<()> {
         let r = self.stcf.ok_or_else(|| pc_gpu::Error::Mem { knob: "remote stc_high", value: 0, msg: "no StC-first route on the remote device".into() })?;
         let hb = pc_core::ccmm_keys::NBIG / 2;
-        if side > 1 || xs.len() != hb || xs.iter().any(|x| x.k() != 1 || x.meta != xs[0].meta) || self.ccmm.is_none() {
+        if side > 1 || xs.is_empty() || xs.len() > hb || xs.iter().any(|x| x.k() != 1 || x.meta != xs[0].meta) || self.ccmm.is_none() {
             return Err(pc_gpu::Error::Mem { knob: "ccmm split", value: xs.len(), msg: format!("{hb} operands of one ciphertext each at one metadata (side {side})") });
         }
         here.record(self.fork)?;
@@ -2034,8 +2046,36 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> RemoteLane<'a, W, M> for Remote<'r, 
 }
 
 impl<'r, 'a, W: DevWord, M: DevStrategy<W>> Remote<'r, 'a, W, M> {
+    /// Converted operands `xs` of `side` (this device's memory) into the split product's ciphertexts there, from
+    /// ciphertext `first` of the side's half on.
+    pub(crate) fn ccmm_operands_take(&mut self, here: &Stream<Compute>, side: usize, first: usize, xs: &[Ct<'a, W>]) -> pc_gpu::Result<()> {
+        let hb = pc_core::ccmm_keys::NBIG / 2;
+        if side > 1 || first + xs.len() > hb {
+            return Err(no_split());
+        }
+        here.record(self.fork)?;
+        self.there.make_current()?;
+        let res = (|| -> pc_gpu::Result<()> {
+            let s = &self.ex.compute;
+            s.wait(self.fork)?;
+            let rc = self.ccmm.as_mut().ok_or_else(no_split)?;
+            for (c, x) in xs.iter().enumerate() {
+                let o = &mut rc.cts[side * hb + first + c];
+                // SAFETY: the remote stream waits for `fork`, recorded on `here` after every write of the operands
+                unsafe { batch::put_peer(self.ctx, s, o, self.there, 0, x, self.here)? };
+                o.meta = x.meta;
+            }
+            Ok(())
+        })();
+        let back = self.here.make_current();
+        res?;
+        back?;
+        REMOTE_CCMM_OPERANDS.fetch_add(xs.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
     /// `stcf_singles` with the inputs copied over from `xs` (`local` None) or taken from the remote CCMM outputs
-    /// `local ..` where they are.
+    /// `local ..` where they are; in batches of what the route's stages hold (`stcf_batch`).
     fn singles_from(&mut self, here: &Stream<Compute>, sh: &Shadow, local: Option<usize>, xs: &mut [&mut Ct<'a, W>], f: &mut StcfFn<'_, 'a, W, M>) -> pc_gpu::Result<()> {
         let r = self.stcf.ok_or_else(|| pc_gpu::Error::Mem { knob: "remote finish", value: 0, msg: "no StC-first route on the remote device".into() })?;
         if xs.is_empty() || xs.len() > crate::program::GRID_INPUTS {
@@ -2044,52 +2084,63 @@ impl<'r, 'a, W: DevWord, M: DevStrategy<W>> Remote<'r, 'a, W, M> {
         here.record(self.fork)?;
         self.there.make_current()?;
         let res = (|| -> pc_gpu::Result<()> {
-            let s = &self.ex.compute;
-            s.wait(self.fork)?;
-            for (c, x) in xs.iter().enumerate() {
-                match (local, self.ccmm.as_ref()) {
-                    (Some(first), Some(rc)) => batch::put(self.ctx, s, self.gather, c, &rc.cts[first + c])?,
-                    // SAFETY: the remote stream waits for `fork`, recorded on `here` after every write of the inputs
-                    _ => unsafe { batch::put_peer(self.ctx, s, self.gather, self.there, c, x, self.here)? },
-                }
-            }
-            self.gather.buf.k = xs.len();
-            self.gather.meta = xs[0].meta;
-            let mut cx = BtsCx { ctx: self.ctx, ex: &mut *self.ex, sh, ks: self.ks, ops: &mut *self.ops, work: &mut *self.work };
-            f(&mut cx, r, &mut *self.gather)?;
-            self.ex.join_aux()?;
-            let m = self.gather.meta;
-            let s: &Stream<Compute> = match self.fcb {
-                Some((fs, fe)) => {
-                    self.ex.compute.record(fe)?;
-                    fs.wait(fe)?;
-                    fs
-                }
-                None => &self.ex.compute,
-            };
+            self.ex.compute.wait(self.fork)?;
             // PC_OWN_LAZY: outputs the ownership below leaves in the replica's slots are not copied back here
             let lazy_slots: Option<Vec<u32>> = self.own.next.as_ref().filter(|(v, sh)| crate::replica::own_lazy() && lazy_path(4) && self.fcb.is_none() && self.replica.is_some() && v.len() == xs.len() && (*sh == 0 || self.pcmm.is_some())).map(|(v, _)| v.clone());
-            for (c, o) in xs.iter_mut().enumerate() {
-                if lazy_slots.as_ref().is_some_and(|v| self.own.want.contains(&v[c]) && !self.own.done.contains(&v[c])) {
-                    o.meta = m;
-                    continue;
-                }
-                // SAFETY: the gather buffer was written by the refresh just issued on this stream; `here` reads the
-                // outputs only after `join`
-                unsafe { batch::take_peer(self.here_ctx, s, o, self.here, self.gather, self.there, c, m)? };
-            }
-            // ownership: the refreshed outputs, times 2^shift as this device takes them (the PCMM engine's table),
-            // into the replica's slots too
-            if let Some((slots, shift)) = self.own.next.take().filter(|(v, _)| self.fcb.is_none() && v.len() == xs.len()) {
-                if shift == 0 || self.pcmm.is_some() {
-                    if let (true, Some(p)) = (shift > 0, self.pcmm.as_ref()) {
-                        p.engine.mult_pow2(self.ctx, &self.ex.compute, &mut *self.gather, shift)?;
-                    }
-                    for (c, &slot) in slots.iter().enumerate() {
-                        own_copy(self.ctx, &self.ex.compute, &mut self.replica, &mut self.own, slot, &*self.gather, c, m)?;
+            let owned = self.own.next.take().filter(|(v, _)| self.fcb.is_none() && v.len() == xs.len());
+            let (mut at, n) = (0, xs.len());
+            for xs in xs.chunks_mut(stcf_batch(r)) {
+                let s = &self.ex.compute;
+                for (c, x) in xs.iter().enumerate() {
+                    match (local, self.ccmm.as_ref()) {
+                        (Some(first), Some(rc)) => batch::put(self.ctx, s, self.gather, c, &rc.cts[first + at + c])?,
+                        // SAFETY: the remote stream waits for `fork`, recorded on `here` after every write of the inputs
+                        _ => unsafe { batch::put_peer(self.ctx, s, self.gather, self.there, c, x, self.here)? },
                     }
                 }
+                self.gather.buf.k = xs.len();
+                self.gather.meta = xs[0].meta;
+                let mut cx = BtsCx { ctx: self.ctx, ex: &mut *self.ex, sh, ks: self.ks, ops: &mut *self.ops, work: &mut *self.work };
+                f(&mut cx, r, &mut *self.gather)?;
+                self.ex.join_aux()?;
+                let m = self.gather.meta;
+                let s: &Stream<Compute> = match self.fcb {
+                    Some((fs, fe)) => {
+                        self.ex.compute.record(fe)?;
+                        fs.wait(fe)?;
+                        fs
+                    }
+                    None => &self.ex.compute,
+                };
+                for (c, o) in xs.iter_mut().enumerate() {
+                    if lazy_slots.as_ref().is_some_and(|v| self.own.want.contains(&v[at + c]) && !self.own.done.contains(&v[at + c])) {
+                        o.meta = m;
+                        continue;
+                    }
+                    // SAFETY: the gather buffer was written by the refresh just issued on this stream; `here` reads the
+                    // outputs only after `join`
+                    unsafe { batch::take_peer(self.here_ctx, s, o, self.here, self.gather, self.there, c, m)? };
+                }
+                // ownership: the refreshed outputs, times 2^shift as this device takes them (the PCMM engine's table),
+                // into the replica's slots too
+                if let Some((slots, shift)) = &owned {
+                    if *shift == 0 || self.pcmm.is_some() {
+                        if let (true, Some(p)) = (*shift > 0, self.pcmm.as_ref()) {
+                            p.engine.mult_pow2(self.ctx, &self.ex.compute, &mut *self.gather, *shift)?;
+                        }
+                        for (c, &slot) in slots[at..at + xs.len()].iter().enumerate() {
+                            own_copy(self.ctx, &self.ex.compute, &mut self.replica, &mut self.own, slot, &*self.gather, c, m)?;
+                        }
+                    }
+                }
+                at += xs.len();
+                // the next batch overwrites the gather buffer the copy stream reads
+                if let (Some((fs, fe)), true) = (self.fcb, at < n) {
+                    fs.record(fe)?;
+                    self.ex.compute.wait(fe)?;
+                }
             }
+            let s: &Stream<Compute> = self.fcb.map_or(&self.ex.compute, |(fs, _)| fs);
             tl_remote(s);
             s.record(self.join)?;
             Ok(())
@@ -2112,6 +2163,8 @@ pub struct SideLane<'a, W: DevWord> {
     pub ev: Vec<Event>,
     pub fork: Event,
     pub join: Event,
+    /// The gather buffers of the units it runs (PC_LANE_ORDER), else None.
+    pub gather: Option<Gather<'a, W>>,
 }
 
 /// What a replay issues, in step order: a captured static segment or one dynamic step (eager).
@@ -2391,6 +2444,7 @@ pub fn copy_ct<W: DevWord, M: DevStrategy<W>>(ctx: &Context<'_, W, M>, s: &Strea
 
 struct Tables<'t, 'a> {
     groups: &'t [KeyGroup<'a>],
+    acc_srcs: &'t std::collections::BTreeMap<u32, rotate::AccSrc<'a>>,
     relin: u32,
     lists: &'t [Vec<i64>],
     pts: &'t [BoundPt],
@@ -2438,16 +2492,10 @@ fn exec_step<'a, W: DevWord, M: DevStrategy<W>>(block: &str, rt: &mut Rt<'_, 'a,
             return Err(rerr(block, format!("coeff_sum {c}: slots outside the {n_slots} bound slots, or the output among the terms")));
         }
         let crd = rt.coeff.as_deref_mut().ok_or_else(|| rerr(block, format!("coeff_sum {c}: the runtime has no CoeffRowsDevice (Rt::coeff)")))?;
-        let n = ctx.lay.n;
         // SAFETY: bind checked the slots (< n_slots, output not a term); the output is the only mutable reference
         let o: &mut Ct<'a, W> = unsafe { &mut *slots.add(st.out as usize) };
         let cts: Vec<&Ct<'a, W>> = cs.ins.iter().map(|&s| unsafe { &*slots.add(s as usize) }).collect();
-        let rows: Vec<*const f32> = match crd.held.as_mut() {
-            Some(h) => h.get(&rt.ex.compute, t.stream_src, &cs.rows)?,
-            None if t.stream_base.is_null() => return Err(rerr(block, "coeff_sum before the block's weight frame was staged (residency::StreamRing::adopt)")),
-            // SAFETY: the frame holds `Bound::streams.total` rows of N floats (StreamRing sized it); bind checked rows
-            None => cs.rows.iter().map(|&r| unsafe { t.stream_base.add(r as usize * n) }).collect(),
-        };
+        let rows = weight_rows(block, crd, &rt.ex.compute, t, cs, ctx.lay.n)?;
         crd.sum(ctx, &rt.ex.compute, sh, o, &cts, &rows)?;
         return Ok(());
     }
@@ -2586,6 +2634,10 @@ fn exec_step<'a, W: DevWord, M: DevStrategy<W>>(block: &str, rt: &mut Rt<'_, 'a,
             }
         }
         StepOp::LevelTo(l) => rt.ops.level_to(ctx, rt.ex, sh, o, at(st.a), *l)?,
+        StepOp::LevelLike(n) => {
+            let like = at(st.b).meta;
+            rt.ops.level_like(ctx, rt.ex, sh, o, at(st.a), &like, *n)?
+        }
         StepOp::DropTo(l) => {
             if !st.inplace {
                 copy_ct(ctx, &rt.ex.compute, o, at(st.a))?;
@@ -2621,6 +2673,12 @@ fn issue<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: &mut B
     let n = b.steps.len();
     let tp = Instant::now();
     issue_range(rt, b, 0, n, check, info, hook, sched)?;
+    if rotate::rotacc_k() > 0 && b.units.iter().any(|u| matches!(u.kind, UnitKind::RotAcc { .. })) {
+        rotate::warn_ungrouped(&b.label);
+    }
+    if !b.mult_sums.is_empty() {
+        pc_gpu::ops::say_msum(&b.label);
+    }
     if step_prof() {
         rt.ex.compute.sync()?;
         let mut g = PROF.lock().unwrap();
@@ -2698,7 +2756,7 @@ fn prof_class(op: &StepOp, n: usize, outs: impl Fn(u32) -> (usize, String)) -> (
         StepOp::Rotate { .. } | StepOp::RotateSum { .. } | StepOp::Conjugate { .. } => ("rot".into(), n),
         StepOp::Mult | StepOp::Square | StepOp::MultRescale { .. } | StepOp::MultSum { .. } => ("ctct".into(), n),
         StepOp::MultPt(_) | StepOp::AddPt(_) | StepOp::AddConst(_) | StepOp::MultConst(_) => ("pt".into(), n),
-        StepOp::Rescale | StepOp::DropTo(_) | StepOp::LevelTo(_) => ("rescale".into(), n),
+        StepOp::Rescale | StepOp::DropTo(_) | StepOp::LevelTo(_) | StepOp::LevelLike(_) => ("rescale".into(), n),
         StepOp::CoeffSum { .. } => ("coeffsum".into(), n),
         _ => ("add".into(), n),
     }
@@ -2741,17 +2799,46 @@ fn exec_at<'a, W: DevWord, M: DevStrategy<W>>(
                 UnitKind::MultPtAddChain { ref pts, .. } => *fused += pts.len(),
                 UnitKind::Affine { ref steps } => *fused += steps.len(),
                 UnitKind::MultIAdd { .. } => *fused += 1,
+                UnitKind::Rescales { .. } => {}
                 _ => *ks_owner = None,
             }
-            exec_unit(label, rt, unit, steps, slots.as_mut_ptr(), slots.len(), gather, held.as_mut(), t.groups, t.relin, t.lists, t.pts, stale, (t.coeff_sums, t.stream_base, t.stream_src))
+            exec_unit(label, rt, unit, steps, slots.as_mut_ptr(), slots.len(), gather, held.as_mut(), t.groups, t.relin, t.lists, t.pts, stale, t)
         }
         None => {
             if lane0 && !quiet(&steps[i].op) {
                 *ks_owner = None;
             }
+            if let (StepOp::Bootstrap { route, kind, .. }, Some(g)) = (&steps[i].op, gather.as_mut()) {
+                if refresh_graph(label, rt, &steps[i], route, *kind, slots, g)? {
+                    return Ok(());
+                }
+            }
             exec_step(label, rt, &steps[i], slots.as_mut_ptr(), slots.len(), tmp, t)
         }
     }
+}
+
+/// A single refresh from a graph of its own (`PC_BTS_GRAPHS`, `RefreshGraphs`); false: run it as any step.
+fn refresh_graph<'a, W: DevWord, M: DevStrategy<W>>(label: &str, rt: &mut Rt<'_, 'a, W, M>, st: &Step, route: &pc_shadow::Route, kind: RouteKind, slots: &mut [Ct<'a, W>], g: &mut Gather<'a, W>) -> Result<bool> {
+    if pc_gpu::graph::refresh_graphs() == 0 {
+        return Ok(false);
+    }
+    let (a, o) = (st.a as usize, st.out as usize);
+    if a.max(o) >= slots.len() {
+        return Err(rerr(label, format!("refresh of slot {a} into {o}, {} slots", slots.len())));
+    }
+    let base = slots.as_mut_ptr();
+    // SAFETY: slots inside the array; the input is another one unless the step is in place
+    let (src, x) = unsafe { ((!st.inplace && a != o).then(|| &*base.add(a)), &mut *base.add(o)) };
+    let r = rt.routes.get(kind).ok_or_else(|| rerr(label, format!("route {kind:?} not held")))?;
+    let mut cx = BtsCx { ctx: rt.ctx, ex: &mut *rt.ex, sh: rt.sh, ks: rt.ks, ops: &mut *rt.ops, work: &mut *rt.work };
+    let k = g.a.buf.k;
+    let done = g.refresh.refresh(r, &mut cx, &mut g.a, src, x, route, rt.locks);
+    g.a.buf.k = k;
+    if matches!(done, Ok(true)) {
+        BTS_SINGLE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    Ok(done?)
 }
 
 fn issue_range<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: &mut Bound<'a, W>, lo: usize, hi: usize, check: bool, info: &mut RunInfo, mut hook: Option<&mut StepHook<'_, 'a, W, M>>, sched: Option<&Sched>) -> Result<()> {
@@ -2959,7 +3046,7 @@ fn issue_range<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: 
                 }
             }
             {
-                let Bound { label, slots, tmp, gather, held, steps, groups, relin, step_lists, units, unit_of, pts, finishes, coeff_sums, mult_sums, stream_base, stream_src, names, .. } = &mut *b;
+                let Bound { label, slots, tmp, gather, held, steps, groups, acc_srcs, relin, step_lists, units, unit_of, pts, finishes, coeff_sums, mult_sums, stream_base, stream_src, names, .. } = &mut *b;
                 let tmp = tmp.as_mut().ok_or_else(|| rerr(label, "no scratch slot"))?;
                 if tl_active() {
                     TL.with(|t| {
@@ -2990,8 +3077,18 @@ fn issue_range<'a, W: DevWord, M: DevStrategy<W>>(rt: &mut Rt<'_, 'a, W, M>, b: 
                         rm.replica_issue(rs.dev[i], sh, source, i, unit, signal)
                     }
                     _ => {
-                        let t = Tables { groups, relin: *relin, lists: step_lists, pts, finishes, coeff_sums, mult_sums, stream_base: *stream_base, stream_src };
-                        exec_at(label, rt, &t, units, steps, slots, tmp, gather, held, i, unit, (&mut ks_owner, &mut held_owner), lane == 0, &mut info.fused)
+                        let t = Tables { groups, acc_srcs, relin: *relin, lists: step_lists, pts, finishes, coeff_sums, mult_sums, stream_base: *stream_base, stream_src };
+                        if lane == 1 && unit.is_some_and(|(u, _)| !matches!(units[u as usize].kind, UnitKind::MultPtAdd { .. } | UnitKind::MultPtAddChain { .. } | UnitKind::Affine { .. } | UnitKind::MultIAdd { .. })) {
+                            // the side lane's own gather buffers and workspaces; compute's rotation chain stays valid
+                            let mut sg = rt.side.as_deref_mut().and_then(|s| s.gather.take());
+                            let r = exec_at(label, rt, &t, units, steps, slots, tmp, &mut sg, &mut None, i, unit, (&mut None, &mut None), false, &mut info.fused);
+                            if let Some(s) = rt.side.as_deref_mut() {
+                                s.gather = sg;
+                            }
+                            r
+                        } else {
+                            exec_at(label, rt, &t, units, steps, slots, tmp, gather, held, i, unit, (&mut ks_owner, &mut held_owner), lane == 0, &mut info.fused)
+                        }
                     }
                 };
                 if lane == 1 {
@@ -3416,10 +3513,23 @@ fn remote_refresh<'a, W: DevWord, M: DevStrategy<W>>(block: &str, rt: &mut Rt<'_
     Ok(())
 }
 
+/// Where each rescale of a `UnitKind::Rescales` lands, by the metadata its slots hold now.
+fn rescale_targets(levels: &[Option<u32>], like: &[(u32, u32)], meta: impl Fn(u32) -> Option<CtMeta>) -> Option<Vec<RescaleTo>> {
+    levels
+        .iter()
+        .zip(like)
+        .map(|(l, &(b, n))| match (l, b) {
+            (Some(l), _) => Some(RescaleTo::Level(*l)),
+            (None, NONE) => Some(RescaleTo::Pay),
+            (None, b) => meta(b).map(|m| RescaleTo::Like(m, n)),
+        })
+        .collect()
+}
+
 /// A step that leaves the key-switching workspaces and the gather buffers alone (element-wise ops and rescales).
 fn quiet(op: &StepOp) -> bool {
     use StepOp::*;
-    matches!(op, Add | Sub | AddPt(_) | MultPt(_) | AddConst(_) | MultConst(_) | Negate | MultI | Rescale | DropTo(_) | LevelTo(_))
+    matches!(op, Add | Sub | AddPt(_) | MultPt(_) | AddConst(_) | MultConst(_) | Negate | MultI | Rescale | DropTo(_) | LevelTo(_) | LevelLike(_))
 }
 
 /// Whether unit `u` can issue as one batch on the operands its slots hold: a K-batched product or refresh runs one
@@ -3438,8 +3548,12 @@ fn unit_fits<'a, W: DevWord, M: DevStrategy<W>>(u: &Unit, slots: &[Ct<'a, W>], s
         UnitKind::RotAcc { .. } => one(&u.ins, true),
         UnitKind::Mult { b, .. } => one(&u.ins, true) && one(b, true),
         UnitKind::Refresh { .. } => one(&u.ins, true),
-        // as one sum (`CoeffRowsDevice::sum_meta` checks the terms)
+        // `CoeffRowsDevice::sum_meta` checks the terms, as for one sum
         UnitKind::CoeffGroup { .. } => true,
+        UnitKind::Rescales { levels, like } => {
+            let to = rescale_targets(levels, like, |s| meta(&s));
+            u.ins.iter().map(meta).collect::<Option<Vec<CtMeta>>>().zip(to).is_some_and(|(ms, to)| Ops::<W>::rescale_group_ok(sh, &ms, &to))
+        }
         UnitKind::Pair { routes: rs, kind } => match (meta(&u.ins[0]), meta(&u.ins[1])) {
             (Some(x), Some(y)) if x.level == y.level && x.deg == y.deg && rs[0].raise_drop == rs[1].raise_drop => nf_key(x.nf) == nf_key(y.nf),
             // a loose pair (bts.pair_loose): two levels or raise drops, as the route takes them
@@ -3485,6 +3599,20 @@ fn unit_fits<'a, W: DevWord, M: DevStrategy<W>>(u: &Unit, slots: &[Ct<'a, W>], s
     }
 }
 
+/// The device addresses of a streamed sum's weight rows: kept there (PC_STREAM_HELD) or in the block's weight frame.
+fn weight_rows<W: DevWord>(block: &str, crd: &mut CoeffRowsDevice<'_, W>, s: &Stream<Compute>, t: &Tables<'_, '_>, cs: &CoeffSumStep, n: usize) -> Result<Vec<*const f32>> {
+    if crd.elastic() {
+        let keys = cs.rows.iter().map(|&r| t.stream_src.key(r).ok_or_else(|| rerr(block, format!("coeff_sum: no weight row {r}")))).collect::<Result<Vec<_>>>()?;
+        return Ok(crd.floats(s, &keys, &[])?);
+    }
+    match crd.held.as_mut() {
+        Some(h) => Ok(h.get(s, t.stream_src, &cs.rows)?),
+        None if t.stream_base.is_null() => Err(rerr(block, "coeff_sum before the block's weight frame was staged (residency::StreamRing::adopt)")),
+        // SAFETY: the frame holds `Bound::streams.total` rows of N floats (StreamRing sized it); bind checked rows
+        None => Ok(cs.rows.iter().map(|&r| unsafe { t.stream_base.add(r as usize * n) }).collect()),
+    }
+}
+
 /// Issue unit `u` (all its steps' outputs at once).
 /// `stale`: a chain link whose gathered inputs and ModUp are not in the buffers it reads runs fresh.
 #[allow(clippy::too_many_arguments)]
@@ -3502,7 +3630,7 @@ fn exec_unit<'a, W: DevWord, M: DevStrategy<W>>(
     lists: &[Vec<i64>],
     pts: &[BoundPt],
     stale: bool,
-    coeff: (&[CoeffSumStep], *const f32, &pc_gpu::encode_dev::HostRows),
+    t: &Tables<'_, 'a>,
 ) -> Result<()> {
     let span = &steps[u.lo as usize..u.hi as usize];
     if u.ins.iter().chain(span.iter().map(|st| &st.out)).any(|&s| s as usize >= n_slots) {
@@ -3542,28 +3670,24 @@ fn exec_unit<'a, W: DevWord, M: DevStrategy<W>>(
             let acc = if u.ins[0] == o { None } else { Some(xs[0]) };
             // SAFETY: as the other units' outputs: the only mutable reference into the slots during the unit
             let out = unsafe { &mut *slots.add(o as usize) };
-            rotate::rotate_acc(rt.ctx, rt.ex, kc, rt.sh, &keys, acc, &xs[1..], gal, st, out)?;
+            rotate::rotate_acc(rt.ctx, rt.ex, kc, rt.sh, &keys, acc, &xs[1..], gal, st, t.acc_srcs.get(&u.lo), out)?;
         }
         UnitKind::CoeffGroup { cs } => {
-            let (sums, base, src) = coeff;
             let crd = rt.coeff.as_deref_mut().ok_or_else(|| rerr(block, "coeff_sum group: the runtime has no CoeffRowsDevice (Rt::coeff)"))?;
-            let n = rt.ctx.lay.n;
-            let mut rows: Vec<Vec<*const f32>> = Vec::with_capacity(cs.len());
+            let (mut rows, mut keys) = (Vec::with_capacity(cs.len()), Vec::new());
             for &c in cs {
-                let s = sums.get(c as usize).ok_or_else(|| rerr(block, format!("coeff_sum {c} out of range")))?;
-                if s.ins != u.ins {
-                    return Err(rerr(block, format!("coeff_sum group at step {}: sum {c} reads other terms", u.lo)));
+                let sum = t.coeff_sums.get(c as usize).filter(|x| x.ins == u.ins).ok_or_else(|| rerr(block, format!("coeff_sum group at step {}: sum {c} out of range or over other terms", u.lo)))?;
+                // (PC_COEFF_MANY_STORE_ELASTIC: by name, `sum_group` fetches the floats it needs)
+                if !crd.elastic() {
+                    rows.push(weight_rows(block, crd, &rt.ex.compute, t, sum, rt.ctx.lay.n)?);
                 }
-                rows.push(match crd.held.as_mut() {
-                    Some(h) => h.get(&rt.ex.compute, src, &s.rows)?,
-                    None if base.is_null() => return Err(rerr(block, "coeff_sum group before the block's weight frame was staged (residency::StreamRing::adopt)")),
-                    // SAFETY: the frame holds `Bound::streams.total` rows of N floats (StreamRing sized it); bind checked rows
-                    None => s.rows.iter().map(|&r| unsafe { base.add(r as usize * n) }).collect(),
-                });
+                // (names only for the kept rows: a frame's come from the same host floats but its session has no memory to spare)
+                if crd.store.is_some() {
+                    keys.push(sum.rows.iter().map(|&r| t.stream_src.key(r).ok_or_else(|| rerr(block, format!("coeff_sum {c}: no weight row {r}")))).collect::<Result<Vec<_>>>()?);
+                }
             }
-            // SAFETY: bind formed the unit over distinct output slots none of which is a term (checked above too)
-            let mut outs: Vec<&mut Ct<'a, W>> = span.iter().map(|st| unsafe { &mut *slots.add(st.out as usize) }).collect();
-            crd.sum_group(rt.ctx, &rt.ex.compute, rt.sh, &mut outs, &xs, &rows)?;
+            let mut outs: Vec<&mut Ct<'a, W>> = span.iter().map(|x| unsafe { &mut *slots.add(x.out as usize) }).collect();
+            crd.sum_group(rt.ctx, &rt.ex.compute, rt.sh, &mut outs, &xs, &rows, &keys)?;
         }
         UnitKind::RotateSum { l, g } => {
             let st = lists.get(*l as usize).ok_or_else(|| rerr(block, format!("step list {l} out of range")))?;
@@ -3601,7 +3725,7 @@ fn exec_unit<'a, W: DevWord, M: DevStrategy<W>>(
             gather.a.meta = xs[0].meta;
             gather.out.buf.k = k;
             let key = group(block, groups, relin)?;
-            let Gather { a: ga, b: gb, out: go } = gather;
+            let Gather { a: ga, b: gb, out: go, .. } = gather;
             let a: &Ct<'a, W> = match &va {
                 Some(v) => v,
                 None => &*ga,
@@ -3684,13 +3808,42 @@ fn exec_unit<'a, W: DevWord, M: DevStrategy<W>>(
             let out = unsafe { &mut *slots.add(span[span.len() - 1].out as usize) };
             rt.ops.affine(rt.ctx, rt.ex, rt.sh, out, &srcs, st)?;
         }
+        UnitKind::Rescales { levels, like } => {
+            // SAFETY: live slots, only their metadata, before an output is written
+            let to = rescale_targets(levels, like, |s| Some(unsafe { &*slots.add(s as usize) }.meta)).unwrap_or_default();
+            let srcs: Vec<(pc_kernels::PolyRef, CtMeta)> = xs.iter().map(|x| (x.buf.r(), x.meta)).collect();
+            let single = xs.iter().all(|x| x.k() == 1 && !x.buf.seeds && !x.buf.packed);
+            // SAFETY: distinct slots, each its own operand's or no operand's (bind); `xs` is unused past here
+            let mut outs: Vec<&mut Ct<'a, W>> = span.iter().map(|x| unsafe { &mut *slots.add(x.out as usize) }).collect();
+            let dst: Vec<pc_kernels::PolyRef> = outs.iter_mut().map(|o| o.buf.w()).collect();
+            let r = if single { rt.ops.rescale_group(rt.ctx, rt.ex, rt.sh, &dst, &srcs, &to, GroupBy { k: crate::compile::rsgroup::size(), rows: rs_rows() })? } else { None };
+            drop(outs);
+            match r {
+                Some(ms) => span.iter().zip(ms).for_each(|(x, m)| unsafe { (*slots.add(x.out as usize)).meta = m }),
+                // the operands lie where the kernels cannot take them together: one by one
+                None => {
+                    for (x, l) in span.iter().zip(&to) {
+                        if x.a == x.out {
+                            return Err(rerr(block, format!("rescale unit at step {}: in place, one by one", u.lo)));
+                        }
+                        // SAFETY: as above
+                        let (a, o) = unsafe { (&*slots.add(x.a as usize), &mut *slots.add(x.out as usize)) };
+                        match l {
+                            RescaleTo::Level(l) => rt.ops.level_to(rt.ctx, rt.ex, rt.sh, o, a, *l)?,
+                            RescaleTo::Like(m, n) => rt.ops.level_like(rt.ctx, rt.ex, rt.sh, o, a, m, *n)?,
+                            RescaleTo::Pay => rt.ops.realize_to(rt.ctx, rt.ex, rt.sh, o, a)?,
+                        }
+                    }
+                }
+            }
+        }
         UnitKind::MultIAdd { sub, product_first } => {
             let (a, y) = ((xs[0].buf.r(), xs[0].meta, xs[0].k()), (xs[1].buf.r(), xs[1].meta, xs[1].k()));
             // SAFETY: the add's output slot, the only mutable reference; a and y are read through their rows taken above
             let out = unsafe { &mut *slots.add(span[1].out as usize) };
             rt.ops.mult_i_add(rt.ctx, rt.ex, rt.sh, out, a, y, *sub, *product_first)?;
         }
-        UnitKind::Refresh { route, kind } if xs.len() >= 2 && rt.remote.as_ref().is_some_and(|rm| rm.has(*kind)) => {
+        UnitKind::Refresh { route, kind, cfs } if cfs.is_empty() && xs.len() >= 2 && !crate::replica::batch_whole() && rt.remote.as_ref().is_some_and(|rm| rm.has(*kind)) => {
             // split across the devices: the first ceil(K/D) members gathered and refreshed here, the rest on the
             // remote ones at the same time (forked from compute, joined back before the members are read)
             let r = rt.routes.get(*kind).ok_or_else(|| rerr(block, format!("route {kind:?} not held")))?;
@@ -3747,7 +3900,7 @@ fn exec_unit<'a, W: DevWord, M: DevStrategy<W>>(
                 REMOTE_CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        UnitKind::Refresh { route, kind } => {
+        UnitKind::Refresh { route, kind, cfs } => {
             BTS_BATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             BTS_BATCH_CTS.fetch_add(xs.len() as u64, std::sync::atomic::Ordering::Relaxed);
             // the inputs gathered into one K-ciphertext buffer, refreshed in place as one K-batch, scattered back
@@ -3758,7 +3911,12 @@ fn exec_unit<'a, W: DevWord, M: DevStrategy<W>>(
             gather.a.buf.k = xs.len();
             gather.a.meta = xs[0].meta;
             let mut cx = BtsCx { ctx: rt.ctx, ex: &mut *rt.ex, sh: rt.sh, ks: rt.ks, ops: &mut *rt.ops, work: &mut *rt.work };
-            r.run(&mut cx, std::slice::from_mut(&mut gather.a), route)?;
+            if cfs.is_empty() {
+                r.run(&mut cx, std::slice::from_mut(&mut gather.a), route)?;
+            } else {
+                let rs: Vec<pc_shadow::Route> = cfs.iter().map(|&cf| pc_shadow::Route { cf, ..*route }).collect();
+                r.run_members(&mut cx, &mut gather.a, &rs)?;
+            }
             let out = gather.a.meta;
             for (c, st) in span.iter().enumerate() {
                 // each member's own landing (its tag), at the batch's level, degree and scale
@@ -3901,7 +4059,7 @@ impl Replayer {
                     },
                     _ if only == "fin" => vec![],
                     _ => match b.unit_of.get(i).filter(|&&u| u != NONE).map(|&u| &b.units[u as usize]) {
-                        Some(u) if u.lo as usize == i && matches!(&u.kind, UnitKind::Refresh { kind, .. } if rr.has(*kind)) && u.hi - u.lo >= 2 => {
+                        Some(u) if !crate::replica::batch_whole() && u.lo as usize == i && matches!(&u.kind, UnitKind::Refresh { kind, .. } if rr.has(*kind)) && u.hi - u.lo >= 2 => {
                             // the members as they are dealt, the helpers' ones
                             let of = even_parts((u.hi - u.lo) as usize, rr.devices()).into_iter().enumerate().flat_map(|(d, n)| std::iter::repeat_n(d as u8, n));
                             (u.lo as usize..).zip(of).filter(|&(_, d)| d > 0).map(|(j, d)| (b.steps[j].out, d)).collect()
@@ -3984,7 +4142,7 @@ impl Replayer {
         let side_ok = |st: &Step| -> bool {
             let ok = |g: u32| groups.get(g as usize).is_some_and(|k| k.in_place() || !k.needs_stage());
             match &st.op {
-                StepOp::Mult | StepOp::Square => ok(relin),
+                StepOp::Mult | StepOp::Square | StepOp::MultRescale { .. } => ok(relin),
                 StepOp::Rotate { g, .. } if *g == NONE => true,
                 StepOp::Rotate { g, .. } | StepOp::RotateSum { g, .. } | StepOp::Conjugate { g } => ok(*g),
                 _ => true,
@@ -4005,7 +4163,16 @@ impl Replayer {
         if b.pts.iter().any(|p| !p.stream && p.meta.is_none()) {
             return Err(rerr(&b.label, "plaintexts not resolved (Bound::resolve_pts after staging)"));
         }
-        let graphs = self.cfg.use_graphs && !self.eager_only.contains(&b.label);
+        // PC_LANE_ORDER: a reordered block runs eager (its lanes overlap for whole blocks, untested inside a capture)
+        let graphs = self.cfg.use_graphs && !self.eager_only.contains(&b.label) && b.lane_hint.is_empty();
+        if let Some(g) = b.gather.as_mut() {
+            g.refresh.paused = graphs;
+        }
+        // PC_LANE_FREE: no graph has arguments to fix, so its dynamic steps are steps like any other (on compute, their
+        // hazards by events) and the lanes do not join there
+        if !b.lane_hint.is_empty() && rt.remote.is_none() && crate::compile::lanes::free() {
+            b.free_args = true;
+        }
         if graphs && rt.remote.is_some() && remote_check() {
             return Err(rerr(&b.label, "PC_REMOTE_CHECK compares on the host after each remote refresh: run it eager (graphs off)"));
         }

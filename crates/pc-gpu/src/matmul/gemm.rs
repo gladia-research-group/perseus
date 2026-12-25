@@ -29,6 +29,11 @@ pub fn tn_spec(m: u64, n: u64, k: u64) -> GemmSpec {
     s
 }
 
+/// `tn_spec` into columns of a taller C (`ldc` >= m).
+pub fn tn_spec_into(m: u64, n: u64, k: u64, ldc: u64) -> GemmSpec {
+    GemmSpec { ldc: ldc as i64, ..tn_spec(m, n, k) }
+}
+
 /// `batch` strided TN products back to back (packed strides m k, k n, m n): the CCMM's PPMM over the 64 points of Y.
 pub fn tn_spec_batched(m: u64, n: u64, k: u64, batch: i32) -> GemmSpec {
     let mut s = tn_spec(m, n, k);
@@ -44,6 +49,7 @@ pub struct I8Gemm<'lt> {
     pub m: u64,
     pub n: u64,
     pub k: u64,
+    pub ldc: u64,
     plan: GemmI8I32<'lt>,
     /// Device ms of each heuristic candidate when tuned (empty otherwise).
     pub tuned_ms: Vec<f32>,
@@ -55,10 +61,12 @@ impl<'lt> I8Gemm<'lt> {
     }
     /// A plan for any spec (`tn_spec_batched` for the CCMM).
     pub fn with_spec(lt_: &'lt lt::Lt, spec: GemmSpec, max_algos: usize, max_workspace: usize) -> Result<Self> {
-        let prefs = Prefs { max_workspace, max_algos: max_algos.max(1), ..Prefs::default() };
-        let (m, n, k) = (spec.m, spec.n, spec.k);
+        Self::with_prefs(lt_, spec, Prefs { max_workspace, max_algos: max_algos.max(1), ..Prefs::default() })
+    }
+    fn with_prefs(lt_: &'lt lt::Lt, spec: GemmSpec, prefs: Prefs) -> Result<Self> {
+        let (m, n, k, ldc) = (spec.m, spec.n, spec.k, spec.ldc as u64);
         let plan = GemmI8I32::new(lt_, spec, prefs).map_err(blas)?;
-        Ok(I8Gemm { m, n, k, plan, tuned_ms: Vec::new() })
+        Ok(I8Gemm { m, n, k, ldc, plan, tuned_ms: Vec::new() })
     }
     pub fn algos(&self) -> usize {
         self.plan.algos().len()
@@ -114,7 +122,7 @@ impl<'lt> I8Gemm<'lt> {
     }
 }
 
-/// Plans by (m, n, k), built at setup.
+/// Plans by (m, n, k, ldc), built at setup.
 #[derive(Default)]
 pub struct GemmPlans<'lt> {
     pub plans: Vec<I8Gemm<'lt>>,
@@ -122,14 +130,24 @@ pub struct GemmPlans<'lt> {
 
 impl<'lt> GemmPlans<'lt> {
     pub fn get(&self, m: u64, n: u64, k: u64) -> Result<&I8Gemm<'lt>> {
+        self.get_into(m, n, k, m)
+    }
+    pub fn get_into(&self, m: u64, n: u64, k: u64, ldc: u64) -> Result<&I8Gemm<'lt>> {
         self.plans
             .iter()
-            .find(|g| (g.m, g.n, g.k) == (m, n, k))
-            .ok_or_else(|| shape("pcmm gemm", format!("no GEMM plan for m {m} n {n} k {k} (PcmmCfg::shapes)")))
+            .find(|g| (g.m, g.n, g.k, g.ldc) == (m, n, k, ldc))
+            .ok_or_else(|| shape("pcmm gemm", format!("no GEMM plan for m {m} n {n} k {k} ldc {ldc} (PcmmCfg::shapes)")))
     }
     pub fn ensure(&mut self, lt_: &'lt lt::Lt, m: u64, n: u64, k: u64, max_algos: usize, max_workspace: usize) -> Result<()> {
-        if self.get(m, n, k).is_err() {
-            self.plans.push(I8Gemm::new(lt_, m, n, k, max_algos, max_workspace)?);
+        self.ensure_into(lt_, m, n, k, m, 64, max_algos, max_workspace)
+    }
+    /// A plan writing rows `cols` x (any index) of a C of `ldc` rows: C is aligned to `cols` words only.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_into(&mut self, lt_: &'lt lt::Lt, m: u64, n: u64, k: u64, ldc: u64, cols: u64, max_algos: usize, max_workspace: usize) -> Result<()> {
+        if self.get_into(m, n, k, ldc).is_err() {
+            let align = lt::Align { c: lt::Align::of(4 * cols as usize), ..lt::Align::default() };
+            let prefs = Prefs { max_workspace, max_algos: max_algos.max(1), align };
+            self.plans.push(I8Gemm::with_prefs(lt_, tn_spec_into(m, n, k, ldc), prefs)?);
         }
         Ok(())
     }

@@ -11,7 +11,7 @@
 //!   with their add, affine element-wise groups (one pass); others member by member (ARCHITECTURE.md, pc-program bind).
 use crate::compile::batch::{paired, PAIR_K};
 use crate::error::{Error, Result};
-use crate::program::{Kind, Op, Origin, Program, Scalar, GRID_INPUTS};
+use crate::program::{batch_chunks_of, dense_cap, dense_cf, plain_dense, Kind, Op, Origin, Program, Scalar, GRID_INPUTS};
 use crate::replay::Routes;
 use pc_cuda::{Arena, Compute, Stream};
 use pc_gpu::bts::{BtsKeyRing, RouteKind};
@@ -51,6 +51,8 @@ pub enum StepOp {
     Rescale,
     DropTo(u32),
     LevelTo(u32),
+    /// `a` at the level, degree and scale of `b` after so many scalar products (only `b`'s metadata is read).
+    LevelLike(u32),
     /// Refresh site `site` of the program on `route` (family `kind`).
     Bootstrap { site: u32, route: Route, kind: RouteKind },
     /// External finish `f` (`Bound::finishes`): a PCMM / CCMM op with several inputs and outputs, run by the
@@ -157,6 +159,9 @@ pub fn coeff_rows_needed(p: &Program, shape: pc_shadow::ChainShape) -> usize {
     r
 }
 
+/// Limbs an `add_acc_srcs` table covers (the sources of one conversion).
+const ACC_ROWS: usize = 16;
+
 /// What a unit runs.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UnitKind {
@@ -171,7 +176,8 @@ pub enum UnitKind {
     /// `Unit::ins[c]` by `b[c]`.
     Mult { b: Vec<u32>, rs: Option<bool> },
     /// A K-batch of refreshes on one route (`BtsRoute::run` of K ciphertexts): step `lo + c` refreshes `Unit::ins[c]`.
-    Refresh { route: Route, kind: RouteKind },
+    /// `cfs`: the members' own correction factors when they differ (`PC_DENSE_CF`), else empty.
+    Refresh { route: Route, kind: RouteKind, cfs: Vec<Option<u32>> },
     /// A refresh pair (`Pairing`): step `lo + c` refreshes `Unit::ins[c]` on `routes[c]`, both as one complex refresh
     /// (`BtsRoute::run_pair`).
     Pair { routes: [Route; 2], kind: RouteKind },
@@ -202,6 +208,9 @@ pub enum UnitKind {
     /// `Unit::ins[0]` by i, step `lo + 1` adds (`sub`: subtracts) it and `Unit::ins[1]`, the product first when
     /// `product_first`.
     MultIAdd { sub: bool, product_first: bool },
+    /// PC_RS_GROUP: a batch of rescales (pc-gpu `Ops::rescale_group`), each into its own slot: `levels[c]` the target of a
+    /// `LevelTo`, `like[c]` the slot of a `LevelLike`'s second input and its products (else NONE), neither = a `Rescale`.
+    Rescales { levels: Vec<Option<u32>>, like: Vec<(u32, u32)> },
 }
 
 /// Steps `lo..hi` issued together (their outputs at once), reading the slots `ins`. `chain`: the rotation chain the
@@ -272,12 +281,14 @@ pub struct Gather<'a, W: DevWord> {
     pub a: Ct<'a, W>,
     pub b: Ct<'a, W>,
     pub out: Ct<'a, W>,
+    /// PC_BTS_GRAPHS: the graphs of the program's single refreshes, over `a`.
+    pub refresh: pc_gpu::graph::RefreshGraphs,
 }
 
 impl<'a, W: DevWord> Gather<'a, W> {
     pub fn new(arena: &'a Arena, lay: Layout) -> Result<Self> {
         let ct = || -> Result<Ct<'a, W>> { Ok(Ct::new(CtMeta::new(0, 1), CtBuf::new(arena, "replay.gather", lay, GRID_INPUTS)?)) };
-        Ok(Gather { a: ct()?, b: ct()?, out: ct()? })
+        Ok(Gather { a: ct()?, b: ct()?, out: ct()?, refresh: pc_gpu::graph::RefreshGraphs::new(pc_gpu::graph::refresh_graphs()) })
     }
     pub fn bytes(lay: &Layout) -> usize {
         3 * Arena::bytes_for::<W>(CtBuf::<Compute, W>::words(lay, GRID_INPUTS))
@@ -344,6 +355,8 @@ pub struct Bound<'a, W: DevWord> {
     pub label: String,
     /// PC_SCHED2: per step, the device the compiler's two-device schedule chose (1 = the replica lane); all 0 without.
     pub hint: Vec<u8>,
+    /// PC_LANE_ORDER: per step, the lane the compiler ordered it for (1 = side); empty without.
+    pub lane_hint: Vec<u8>,
     /// Own slots (`Bound::new`), or empty for a block bound on a shared `Slab` (swapped in by `with_slab`).
     pub slots: Vec<Ct<'a, W>>,
     /// Scratch for in-place ops without an in-place kernel (copy, then out of place); the slab's while swapped in.
@@ -368,6 +381,8 @@ pub struct Bound<'a, W: DevWord> {
     pub dyn_metas: BTreeMap<u32, DynMetas>,
     pub steps: Vec<Step>,
     pub groups: Vec<KeyGroup<'a>>,
+    /// Rotation accumulations by their unit's first step: where their inputs lie (`add_acc_srcs`, PC_ROTACC_K).
+    pub acc_srcs: BTreeMap<u32, pc_gpu::rotate::AccSrc<'a>>,
     /// Index of the relinearization group in `groups` (NONE when the block has no ct x ct product).
     pub relin: u32,
     pub step_lists: Vec<Vec<i64>>,
@@ -457,7 +472,35 @@ impl<'a, W: DevWord> Bound<'a, W> {
     pub fn group_bytes(p: &Program, dyn_rot: usize) -> usize {
         let (relin, conj, lists) = key_needs(p);
         let grids: usize = p.rotation_grids().iter().map(|g| KeyGroup::bytes(g.steps.len(), true)).sum::<usize>() + p.rotation_chains().iter().map(|c| KeyGroup::bytes(c.steps.len(), true)).sum::<usize>();
-        lists.iter().map(|l| KeyGroup::bytes(l.len().max(1), true)).sum::<usize>() + (relin as usize + conj as usize) * KeyGroup::bytes(1, true) + if dyn_rot > 0 { KeyGroup::bytes(dyn_rot, true) } else { 0 } + grids
+        lists.iter().map(|l| KeyGroup::bytes(l.len().max(1), true)).sum::<usize>() + (relin as usize + conj as usize) * KeyGroup::bytes(1, true) + if dyn_rot > 0 { KeyGroup::bytes(dyn_rot, true) } else { 0 } + grids + Self::acc_src_bytes(p)
+    }
+
+    /// Arena bytes of `add_acc_srcs` (a one-digit level has at most `ACC_ROWS` limbs).
+    fn acc_src_bytes(p: &Program) -> usize {
+        if pc_gpu::rotate::rotacc_k() == 0 {
+            return 0;
+        }
+        p.rot_acc_chains().iter().map(|c| pc_gpu::rotate::AccSrc::bytes(c.2.len(), ACC_ROWS)).sum()
+    }
+
+    /// PC_ROTACC_K: tables of where the inputs of each rotation accumulation lie in the slots, for grouped key switches
+    /// (setup, before the arena freezes). The slots of a slab are equally spaced; a unit whose slots are elsewhere at run
+    /// time switches its inputs one by one.
+    pub fn add_acc_srcs(&mut self, arena: &'a Arena, s: &Stream<Compute>, lay: &Layout, shape: pc_shadow::ChainShape) -> Result<()> {
+        let stride = Arena::bytes_for::<W>(CtBuf::<Compute, W>::words(lay, 1)) / std::mem::size_of::<W>();
+        if pc_gpu::rotate::rotacc_k() == 0 || stride % lay.n != 0 {
+            return Ok(());
+        }
+        for u in &self.units {
+            let UnitKind::RotAcc { gs, .. } = &u.kind else { continue };
+            let Some(m) = self.steps[u.lo as usize].a_meta.filter(|_| gs.len() > 1) else { continue };
+            let top = pc_shadow::meta::top_limb(shape, m.level).map_err(|e| berr(&self.label, e.to_string()))? as usize;
+            if top < ACC_ROWS {
+                let at: Vec<usize> = u.ins[1..].iter().map(|&x| x as usize * (stride / lay.n)).collect();
+                self.acc_srcs.insert(u.lo, pc_gpu::rotate::AccSrc::new(arena, s, lay, top, &at)?);
+            }
+        }
+        Ok(())
     }
 
     /// `new` without slots: the block runs on a shared `Slab` (`with_slab`). `dyn_rot`: rotation steps a dynamic
@@ -708,6 +751,7 @@ impl<'a, W: DevWord> Bound<'a, W> {
                     Kind::Rescale => StepOp::Rescale,
                     Kind::DropTo(l) => StepOp::DropTo(*l),
                     Kind::LevelTo(l) => StepOp::LevelTo(*l),
+                    Kind::LevelLike(n) => StepOp::LevelLike(*n),
                     Kind::Bootstrap(site) => {
                         let s = p.bts_sites.get(*site as usize).ok_or_else(|| berr(block, format!("bootstrap site {site} out of range")))?;
                         let kind = RouteKind::of(&s.route, lay.n);
@@ -809,6 +853,24 @@ impl<'a, W: DevWord> Bound<'a, W> {
             }
             unit_of[lo..hi].iter_mut().for_each(|x| *x = units.len() as u32);
             units.push(Unit { lo: lo as u32, hi: hi as u32, ins, kind: UnitKind::RotateSum { l, g }, chain: NONE, off: false });
+        }
+        // PC_PULL_KS: batches of conjugations as grids of one key over their inputs (inputs of one level, outputs in slots of
+        // their own)
+        for (oi, op) in p.ops.iter().enumerate().filter(|_| crate::compile::batch::pull_ks_on() && conj != NONE) {
+            let m = op.members();
+            let (lo, hi) = (first_step[oi], first_step[oi + 1]);
+            let level = |v: u32| p.vars[v as usize].meta.level;
+            if m.len() < 2 || m.len() > GRID_INPUTS || !m.iter().all(|x| matches!(x.kind, Kind::Conjugate) && x.pre.is_empty() && level(x.ins[0]) == level(m[0].ins[0])) {
+                continue;
+            }
+            let ins: Vec<u32> = steps[lo..hi].iter().map(|st| st.a).collect();
+            let outs: Vec<u32> = steps[lo..hi].iter().map(|st| st.out).collect();
+            if hi - lo != m.len() || outs.iter().enumerate().any(|(c, o)| ins.contains(o) || outs[..c].contains(o)) {
+                continue;
+            }
+            unit_of[lo..hi].iter_mut().for_each(|x| *x = units.len() as u32);
+            let at = (0..m.len()).map(|c| (c as u8, 0)).collect();
+            units.push(Unit { lo: lo as u32, hi: hi as u32, ins, kind: UnitKind::Grid { steps: vec![pc_gpu::rotate::CONJ], g: conj, at, fresh: true, held: false }, chain: NONE, off: false });
         }
         // rotation accumulations (`Program::rot_acc_chains`): each rotation's ModDown adds its output onto the
         // accumulator (no add, the same residues), or with `rotacc_lazy` a chain's rotations summed in the extended
@@ -934,16 +996,14 @@ impl<'a, W: DevWord> Bound<'a, W> {
             // a dense shipped-order refresh batch above `GRID_INPUTS` (the compiler's `bts.k_max` may be larger)
             // launches as balanced chunks of at most `GRID_INPUTS` (its members are mutually independent), when the
             // route takes them (`DenseRoute` is built for one ciphertext unless a remote device splits its batches);
-            // any other batch whole or not at all
-            let chunks = if all.len() <= GRID_INPUTS {
-                1
-            } else if matches!(steps[lo0].op, StepOp::Bootstrap { kind: RouteKind::Dense, .. }) {
-                all.len().div_ceil(GRID_INPUTS)
-            } else {
-                continue;
+            // so does a batch of products under PC_MULT_CHUNK; any other batch whole or not at all
+            let split = match &steps[lo0].op {
+                StepOp::Bootstrap { kind, .. } => matches!(kind, RouteKind::Dense),
+                StepOp::Mult | StepOp::Square | StepOp::MultRescale { .. } => crate::program::mult_chunk_on(),
+                _ => false,
             };
-            for c in 0..chunks {
-                let (ca, cb) = (c * all.len() / chunks, (c + 1) * all.len() / chunks);
+            let most = if matches!(&steps[lo0].op, StepOp::Bootstrap { kind: RouteKind::Dense, .. }) { dense_cap() } else { GRID_INPUTS };
+            for (ca, cb) in batch_chunks_of(all.len(), split, most) {
                 let m = &all[ca..cb];
                 let (lo, hi) = (lo0 + ca, lo0 + cb);
                 if m.len() < 2 {
@@ -968,10 +1028,18 @@ impl<'a, W: DevWord> Bound<'a, W> {
                     }
                     (Kind::Bootstrap(_), StepOp::Bootstrap { route, kind, .. }) => {
                         let same = steps[lo..hi].iter().all(|st| matches!(&st.op, StepOp::Bootstrap { route: r, .. } if r == route));
-                        if !same || routes.get(*kind).is_none_or(|r| r.mem().1.k_max < m.len()) {
+                        // the members' own correction factors, where nothing else differs
+                        let cfs: Vec<Option<u32>> = steps[lo..hi]
+                            .iter()
+                            .filter_map(|st| match &st.op {
+                                StepOp::Bootstrap { route: r, .. } if !same && dense_cf() && plain_dense(r) && Route { cf: route.cf, ..*r } == *route => Some(r.cf),
+                                _ => None,
+                            })
+                            .collect();
+                        if (!same && cfs.len() != m.len()) || routes.get(*kind).is_none_or(|r| r.mem().1.k_max < m.len()) {
                             continue;
                         }
-                        UnitKind::Refresh { route: *route, kind: *kind }
+                        UnitKind::Refresh { route: *route, kind: *kind, cfs }
                     }
                     _ => continue,
                 };
@@ -997,6 +1065,22 @@ impl<'a, W: DevWord> Bound<'a, W> {
             }
             unit_of[lo..hi].iter_mut().for_each(|x| *x = units.len() as u32);
             units.push(Unit { lo: lo as u32, hi: hi as u32, ins, kind: UnitKind::CoeffGroup { cs }, chain: NONE, off: false });
+        }
+        // PC_RS_GROUP: batches of rescales; an output on its own operand's slot or on none's
+        for (oi, op) in p.ops.iter().enumerate().filter(|_| crate::compile::rsgroup::size() > 1) {
+            let (lo, hi) = (first_step[oi], first_step[oi + 1]);
+            let st = &steps[lo..hi];
+            if op.members().len() < 2 || hi - lo != op.members().len() || unit_of[lo..hi].iter().any(|&u| u != NONE) || !st.iter().all(|x| matches!(x.op, StepOp::Rescale | StepOp::LevelTo(_) | StepOp::LevelLike(_))) {
+                continue;
+            }
+            if st.iter().enumerate().any(|(c, x)| st.iter().enumerate().any(|(d, y)| c != d && (x.out == y.a || x.out == y.b || x.out == y.out))) {
+                continue;
+            }
+            let ins: Vec<u32> = st.iter().map(|x| x.a).collect();
+            let levels = st.iter().map(|x| if let StepOp::LevelTo(l) = x.op { Some(l) } else { None }).collect();
+            let like = st.iter().map(|x| if let StepOp::LevelLike(n) = x.op { (x.b, n) } else { (NONE, 0) }).collect();
+            unit_of[lo..hi].iter_mut().for_each(|x| *x = units.len() as u32);
+            units.push(Unit { lo: lo as u32, hi: hi as u32, ins, kind: UnitKind::Rescales { levels, like }, chain: NONE, off: false });
         }
         // affine element-wise groups: runs of constant products, negations, constant adds, adds and subs outside the
         // units, cut at every output read outside the run, read twice, by the driver (a block output) or through a
@@ -1165,9 +1249,11 @@ impl<'a, W: DevWord> Bound<'a, W> {
         // a block on its own slots carves no held-chain buffers: those chains issue step by step
         let io = |vs: &[u32]| -> Result<Vec<(String, u32, CtMeta)>> { vs.iter().map(|&v| Ok((p.vars[v as usize].name.clone(), slot_of(v)?, p.vars[v as usize].meta))).collect() };
         let hint: Vec<u8> = steps.iter().map(|st| p.var_dev.get(st.var as usize).copied().unwrap_or(0)).collect();
+        let lane_hint: Vec<u8> = if p.var_lane.is_empty() { vec![] } else { steps.iter().map(|st| p.var_lane.get(st.var as usize).copied().unwrap_or(0)).collect() };
         Ok(Bound {
             label: block.to_string(),
             hint,
+            lane_hint,
             slots,
             tmp,
             gather,
@@ -1181,6 +1267,7 @@ impl<'a, W: DevWord> Bound<'a, W> {
             dyn_metas: BTreeMap::new(),
             steps,
             groups,
+            acc_srcs: BTreeMap::new(),
             relin,
             step_lists: lists,
             units,

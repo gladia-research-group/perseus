@@ -89,6 +89,11 @@ EXTRA = [
      "angles on a longer series land shallower: 47:2 two composite levels, 23:4 one; a larger K makes the ModRaise "
      "overflow rarer: 47:3:24 lands one composite level shallower than the frozen table); unset = the frozen degree-14 table with 5 double angles. The "
      "compile's dense landings follow it (pc-shadow `evalmod::table_landing_shift`).", "PC_BTS_EM_TABLE"),
+    ("bts", "em_low", "Str", "A second, deeper and cheaper EvalMod series for the StC-first dense refreshes whose raise is cut anyway: "
+     "'<series>[@<drop>,...]', series 'w14' (pc-core `SPARSE_B_K16_W14`), 'frozen' or deg:da at K = 16, taken "
+     "by the raise variants of the named drops (default 3,4,5) that leave it the room. Such a variant raises "
+     "higher by the levels the series is deeper by and lands where its drop lands (pc-gpu `BtsSetup::em_low`), "
+     "so plans, landings and keys stay; unset = one series.", "PC_BTS_EM_LOW"),
     ("exec", "use_graphs", "Flag", "Replay a bound block program's static segments as captured CUDA graphs after its "
      "first run (pc-program `ReplayCfg::use_graphs`; default on, off = eager every run)."),
     ("exec", "trace_alloc", "Flag", "Report device free memory and arena use around every planned token (the "

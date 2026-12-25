@@ -16,7 +16,8 @@ use crate::poly::{CtBuf, Layout};
 use pc_core::modmul::{invmod, mulmod};
 use pc_core::params::Chain;
 use pc_cuda::{launch_result, Arena, Compute, ConstBuf, DBuf, Event, Lane, Stream};
-use pc_kernels::{EpiArgs, EwArgs, KsArgs, KsKeyArgs, KsRegenArgs, KskExpandArgs, MdEpiArgs, PolyRef, RowSet};
+use pc_kernels::{ks_step, EpiArgs, EwArgs, KsArgs, KsKeyArgs, KsRegenArgs, KsStepsArgs, KskExpandArgs, MdEpiArgs, PolyRef, RowSet};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 
 mod pack;
@@ -28,6 +29,13 @@ pub const DOT_KMAX: usize = 8;
 pub const REGEN_KMAX: usize = 4;
 /// Ciphertexts per `ks_dot_key` launch (kernel bound).
 pub const KEY_KMAX: usize = 4;
+/// `PC_KS_SPLIT=<n>` (default off): at most `n` ciphertexts per launch of the dots that regenerate a key's `a`
+/// (`dot_key`, `dot_regen`), the transforms around them still in one batch. 1: every ciphertext by the K = 1 kernels.
+/// The same words.
+pub(crate) fn split_kmax(kmax: usize) -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    kmax.min(*V.get_or_init(|| std::env::var("PC_KS_SPLIT").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|&k| k > 0).unwrap_or(usize::MAX)))
+}
 /// Extended rotations of one ciphertext batch `KsWork::ext` holds at once, for batches of up to `KEY_KMAX`: a radix-3
 /// rotate-and-sum group (7 keys) dotted in one go and summed inside the ModDown (`rotate::SumForm::InModDown`).
 pub const SUM_KEYS: usize = 7;
@@ -59,6 +67,16 @@ pub enum KskSource {
     Cached,
 }
 
+/// PC_KEYS_CACHED: which bootstrap key switches read a resident `a` in place of regenerating it (dense keys only): a list
+/// of `ks` (raise, giant / offset rotations, conjugations), `relin` (EvalMod), `lt` (transform baby steps), `spru`; unset
+/// = none. Regeneration trades integer arithmetic for memory traffic: a gain on a GDDR card, a loss on an HBM one.
+pub fn key_source(part: &str) -> KskSource {
+    match std::env::var("PC_KEYS_CACHED") {
+        Ok(v) if v.split(',').any(|x| x.trim() == part) => KskSource::Cached,
+        _ => KskSource::Regen,
+    }
+}
+
 /// What a key switch needs from one device key (`KeySet` entries provide it).
 pub trait KsKeyRef {
     /// `b` rows, `[digit][prime id][N]` words.
@@ -84,6 +102,43 @@ pub trait KsKeyRef {
     fn a_tail(&self) -> Option<(*const c_void, usize)> {
         None
     }
+    /// Dense `b` and `a` as stored, for a key of any shape (`a_ptr` gives full-layout keys only): None = packed.
+    fn dense_slots(&self) -> Option<DenseSlots> {
+        None
+    }
+}
+
+/// A dense key's stored rows, `[digit][slot][N]` words: Q ids `0..=q_top` sit at slot = id, the special ids after them.
+#[derive(Clone, Copy, Debug)]
+pub struct DenseSlots {
+    pub b: *const c_void,
+    pub a: *const c_void,
+    pub q_top: usize,
+    pub srows: usize,
+}
+
+/// PC_EM_FUSE_CACHED=1 (default off): EvalMod's fused relinearization-rescale (`BtsSetup::em_fuse_rescale`), level
+/// relinearization keys included, also with `KskSource::Cached`; off, a stored key relinearizes and rescales apart.
+pub fn em_fuse_cached() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PC_EM_FUSE_CACHED").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// PC_KEYS_STORED_BANDS=1 (default off): the `KskSource::Cached` key switches over banded dense keys (rotation keys cut
+/// at a limb, the StC input stages' keys over P') read their stored `a` in slot order (`KEY_STORED`); off, those keys
+/// go through the regenerating kernels whatever the source. Packed keys: no effect.
+pub fn stored_bands() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PC_KEYS_STORED_BANDS").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// The stored `a` of every key when each is dense and some key's rows are not the full layout's (`stored_bands` reads
+/// them in slot order); None otherwise.
+pub(crate) fn stored_band_a(keys: &[&dyn KsKeyRef]) -> Option<Vec<u64>> {
+    if keys.iter().all(|k| k.staging().is_none()) {
+        return None;
+    }
+    keys.iter().map(|k| k.dense_slots().map(|d| d.a as u64)).collect()
 }
 
 /// A key whose `b` must be staged before a dot: storage base and slot geometry (`KskShape` / `KskStore`).
@@ -125,6 +180,12 @@ impl<W: DevWord> KsKeyRef for crate::keys::DevKsk<'_, W> {
     }
     fn q_band(&self) -> usize {
         self.shape.q_top
+    }
+    fn dense_slots(&self) -> Option<DenseSlots> {
+        match &self.store {
+            crate::keys::KskStore::Dense { b, a } => Some(DenseSlots { b: b.vptr(), a: a.vptr(), q_top: self.shape.q_top, srows: self.shape.rows() }),
+            _ => None,
+        }
     }
     fn staging(&self) -> Option<Staging> {
         let packed = match &self.store {
@@ -349,11 +410,17 @@ pub struct KeyGroup<'a> {
     pub galois: Vec<u64>,
     seeds: Vec<Option<*const u32>>,
     has_a: bool,
+    /// Banded dense keys whose stored `a` the Cached dots read in slot order (`stored_bands`).
+    stored: bool,
     /// Special primes of the keys (None: every special prime of the layout, a full key).
     kp: Option<usize>,
     digit_stride: usize,
     dnum: usize,
     q_band: usize,
+    /// Per key: (stored `b`, `a`) as the Cached dots read them, and `b` as `tabs` does (`pair`: by-value launch arguments).
+    host: Vec<[*const c_void; 3]>,
+    /// Level tables of these keys by limb top (`set_low`): over the special primes of `KsPlans::low` there.
+    low: BTreeMap<usize, KeyGroup<'a>>,
 }
 
 impl<'a> KeyGroup<'a> {
@@ -366,8 +433,11 @@ impl<'a> KeyGroup<'a> {
             return Err(shape("KeyGroup", "keys of one group must share the digit layout"));
         }
         let kb: Vec<u64> = keys.iter().map(|k| k.b_ptr() as u64).collect();
-        let has_a = keys.iter().all(|k| k.a_ptr().is_some());
-        let ka: Vec<u64> = keys.iter().map(|k| k.a_ptr().map(|p| p as u64).unwrap_or(0)).collect();
+        let tabs = KeyTabs::new(arena, s, n, keys)?;
+        let band_a = if stored_bands() && tabs.is_some() { stored_band_a(keys) } else { None };
+        let stored = band_a.is_some();
+        let has_a = stored || keys.iter().all(|k| k.a_ptr().is_some());
+        let ka: Vec<u64> = band_a.unwrap_or_else(|| keys.iter().map(|k| k.a_ptr().map(|p| p as u64).unwrap_or(0)).collect());
         let galois: Vec<u64> = keys.iter().map(|k| k.galois()).collect();
         let autok = galois
             .iter()
@@ -384,9 +454,10 @@ impl<'a> KeyGroup<'a> {
             ),
             None => (None, None),
         };
-        let tabs = KeyTabs::new(arena, s, n, keys)?;
         let kp = staging.first().copied().flatten().map(|x| x.srows - x.q_top - 1);
+        let host = keys.iter().zip(&kb).zip(&ka).map(|((k, &b), &a)| [b as *const c_void, a as *const c_void, k.staging().map_or(k.b_ptr(), |st| st.b)]).collect();
         Ok(KeyGroup {
+            host,
             tabs,
             regen_digits: usize::MAX,
             kb: ConstBuf::new(arena, "ks.keygroup", s, &kb)?,
@@ -398,15 +469,42 @@ impl<'a> KeyGroup<'a> {
             galois,
             seeds: keys.iter().map(|k| k.seed_ptr()).collect(),
             has_a,
+            stored,
             kp,
             digit_stride: ds,
             dnum,
             q_band: keys.iter().map(|k| k.q_band()).min().unwrap_or(0),
+            low: BTreeMap::new(),
         })
     }
     /// Arena bytes of a group of `r` keys (MemPlan).
     pub fn bytes(r: usize, regen: bool) -> usize {
         Arena::bytes_for::<u64>(r) * (2 + 2 * regen as usize) + Arena::bytes_for::<u32>(r) + KeyTabs::bytes(r)
+    }
+    /// Key `r` for a launch that takes keys by value (`ks_dot_pairs`): its pointers and stored form as a dot with `source`
+    /// reads it (true: stored `a` and `b`, else `a` from the seed), for a ciphertext up to limb `top` over `kp` special
+    /// primes; None when that dot goes through the staging buffers or the key lacks those rows.
+    pub(crate) fn pair(&self, r: usize, source: KskSource, n: usize, top: usize, kp: usize) -> Option<(pc_kernels::KsPair, KeyForm, bool)> {
+        let [b, a, tb] = *self.host.get(r)?;
+        let autok = if self.galois[r] == 1 { 1 } else { pc_core::galois::galois_inverse(self.galois[r], n).ok()? as u32 };
+        let mut x = pc_kernels::KsPair { autok, ..Default::default() };
+        let stored = source == KskSource::Cached && !self.needs_stage() && self.has_a;
+        let f = if stored && !self.stored { KeyForm { bits: 0, row_words: n, q_top: None, srows: self.digit_stride / n } } else { self.tabs.as_ref()?.form(r)? };
+        if stored {
+            (x.kb, x.ka) = (b, a);
+        } else {
+            (x.kb, x.seed) = (tb, self.seed(r)?);
+        }
+        x.q_top = f.q_top.map_or(-1, |q| q as i32);
+        f.q_top.map_or(true, |q| top <= q && q + 1 + kp <= f.srows).then_some((x, f, stored))
+    }
+    /// Use `group` (level keys of some of these automorphisms, `KskShape::low`) for rotations at limb top `top` (setup).
+    pub fn set_low(&mut self, top: usize, group: KeyGroup<'a>) {
+        self.low.insert(top, group);
+    }
+    /// The level tables at `top` when they hold every automorphism of `gal` (1 = no switch).
+    pub fn low(&self, top: usize, gal: &[u64]) -> Option<&KeyGroup<'a>> {
+        self.low.get(&top).filter(|g| gal.iter().all(|x| *x == 1 || g.galois.contains(x)))
     }
     /// `ks_dot_key` with only the first `n` digits regenerated when every key has a resident dense `a` (setup).
     pub fn set_regen_digits(&mut self, n: usize) {
@@ -443,9 +541,9 @@ impl<'a> KeyGroup<'a> {
     pub(crate) fn seed(&self, r: usize) -> Option<*const u32> {
         self.seeds.get(r).copied().flatten()
     }
-    /// Some key's `b` must be staged before its dot.
+    /// Some key's `b` must be staged before its dot (never when the group's stored keys are read in slot order).
     pub fn needs_stage(&self) -> bool {
-        self.staging.iter().any(|x| x.is_some())
+        !self.stored && self.staging.iter().any(|x| x.is_some())
     }
     pub(crate) fn staged_b(&self, r: usize) -> bool {
         self.staging.get(r).copied().flatten().is_some()
@@ -457,6 +555,77 @@ impl<'a> KeyGroup<'a> {
             Some(t) if self.staged_b(r) => Ok(Some(t.tab(r)?)),
             _ => Ok(None),
         }
+    }
+}
+
+static RIDDEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Dots launched beside a ModDown's conversion since the process started (eager issues and captures).
+pub fn ridden() -> u64 {
+    RIDDEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A prepared inner-product launch: a Q-row dot that `Join` issues after the ModDown's conversion.
+#[derive(Clone, Copy)]
+pub(crate) enum DotLaunch {
+    Stored(pc_kernels::Launch<KsArgs>, KsArgs),
+    Key(pc_kernels::Launch<KsKeyArgs>, KsKeyArgs),
+}
+
+thread_local! {
+    static FORCE_CROSS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+/// `PC_PDL_CROSS` for this thread's next forked dots (tests; None: the environment).
+pub fn force_pdl_cross(on: Option<bool>) {
+    FORCE_CROSS.with(|f| f.set(on));
+}
+
+impl DotLaunch {
+    fn mode(&mut self) -> &mut i32 {
+        match self {
+            DotLaunch::Stored(_, a) => &mut a.c0_mode,
+            DotLaunch::Key(_, a) => &mut a.ks.c0_mode,
+        }
+    }
+    /// Issue it on `s`; `ride`: beside the launch before it on `s` (`KS_RIDE`; a dot that adds onto an earlier one's
+    /// words waits for it as usual, unless those are `settled`: final before the fenced dot in front of it).
+    pub(crate) fn launch(mut self, s: &Stream<Compute>, ride: bool, settled: bool) -> Result<()> {
+        if ride && (settled || *self.mode() & pc_kernels::KS_ACC == 0) {
+            *self.mode() |= pc_kernels::KS_RIDE;
+            RIDDEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        // SAFETY: `dot_from` / `dot_key` built the arguments from live buffers (their notes); a deferred launch is
+        // issued before anything overwrites them, where a forked one is joined (`Executor::join_aux`, `Join`)
+        match self {
+            DotLaunch::Stored(f, a) => launch_result("ks_dot", unsafe { f(&a, s.raw()) })?,
+            DotLaunch::Key(f, a) => launch_result("ks_dot_key", unsafe { f(&a, s.raw()) })?,
+        }
+        Ok(())
+    }
+}
+
+/// What a ModDown must see done before its last transform's epilogue reads the Q rows: a dot forked onto `aux`
+/// (`event`), or dots not launched yet (`late`), which it issues right after its conversion, beside it.
+#[derive(Default)]
+pub struct Join<'e> {
+    pub(crate) event: Option<&'e Event>,
+    pub(crate) late: Vec<DotLaunch>,
+    /// The words the late dots add onto (KS_ACC) were final before the fenced dot that precedes them.
+    pub(crate) settled: bool,
+}
+
+impl Join<'_> {
+    pub const NONE: Join<'static> = Join { event: None, late: Vec::new(), settled: false };
+    /// The Q rows are in place for every later launch on `s`. `ride`: the launch before this one on `s` is the
+    /// conversion (it touches none of the late dots' words).
+    pub(crate) fn wait(&self, s: &Stream<Compute>, ride: bool) -> Result<()> {
+        for d in &self.late {
+            d.launch(s, ride, self.settled)?;
+        }
+        if let Some(e) = self.event {
+            s.wait(e)?;
+        }
+        Ok(())
     }
 }
 
@@ -475,9 +644,55 @@ pub struct KsWork<'a, W: DevWord> {
     pub stage_b: Option<DBuf<'a, Compute, W>>,
     pub k_max: usize,
     pub dnum: usize,
+    /// Some: the dots collect here instead of being launched (`deferred`).
+    sink: std::cell::RefCell<Option<Vec<DotLaunch>>>,
 }
 
 impl<'a, W: DevWord> KsWork<'a, W> {
+    /// The launches `f`'s dots would have issued.
+    pub(crate) fn deferred(&self, f: impl FnOnce() -> Result<()>) -> Result<Vec<DotLaunch>> {
+        *self.sink.borrow_mut() = Some(Vec::new());
+        let r = f();
+        let v = self.sink.borrow_mut().take().unwrap_or_default();
+        r.map(|()| v)
+    }
+    /// `f`'s dots on `s`, each after everything before it on `s` is done (`KS_FENCE`): the inputs of the dots kept for a
+    /// `Join`, which ride without waiting, are then final.
+    pub(crate) fn fenced(&self, s: &Stream<Compute>, f: impl FnOnce() -> Result<()>) -> Result<()> {
+        for mut d in self.deferred(f)? {
+            *d.mode() |= pc_kernels::KS_FENCE;
+            d.launch(s, false, false)?;
+        }
+        Ok(())
+    }
+    /// `f`'s dots on a stream that has just been made to wait for another one's event and that the other one joins by an
+    /// event (`Executor::fork_aux`, `end_aux`): in full stream order (`KS_FENCE`) and without letting a follower start early
+    /// (`KS_QUIET`). A dependent launch waits by itself (`griddepcontrol.wait`) for the grid before it in its own stream only;
+    /// CUDA documents no order across an event. Measured (RTX PRO 6000, job 6896): dots that let their follower start early
+    /// gave wrong rotations in 13 of 216 runs, the others in 0 of 252. `PC_PDL_CROSS` (tests): 1 = neither, 2 = `KS_FENCE` only.
+    pub(crate) fn forked(&self, s: &Stream<Compute>, f: impl FnOnce(&Stream<Compute>) -> Result<()>) -> Result<()> {
+        static CROSS: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+        let cross = match FORCE_CROSS.with(|f| f.get()) {
+            Some(on) => i32::from(on),
+            None => *CROSS.get_or_init(|| std::env::var("PC_PDL_CROSS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)),
+        };
+        if cross == 1 {
+            return f(s);
+        }
+        for mut d in self.deferred(|| f(s))? {
+            *d.mode() |= pc_kernels::KS_FENCE | if cross == 2 { 0 } else { pc_kernels::KS_QUIET };
+            d.launch(s, false, false)?;
+        }
+        Ok(())
+    }
+    /// Launch `d` on `s`, or keep it for later (`deferred`).
+    pub(crate) fn emit(&self, s: &Stream<Compute>, d: DotLaunch) -> Result<()> {
+        if let Some(v) = self.sink.borrow_mut().as_mut() {
+            v.push(d);
+            return Ok(());
+        }
+        d.launch(s, false, false)
+    }
     /// Ciphertexts of `ext`: k_max, or `SUM_KEYS` extended rotations of a batch of up to `KEY_KMAX` when more.
     pub fn ext_cts(k_max: usize) -> usize {
         k_max.max(SUM_KEYS * k_max.min(KEY_KMAX))
@@ -504,6 +719,7 @@ impl<'a, W: DevWord> KsWork<'a, W> {
             stage_b: None,
             k_max,
             dnum,
+            sink: Default::default(),
         })
     }
     /// Carve the key staging buffers (setup; section "ks.regen_a").
@@ -542,6 +758,14 @@ pub struct LevelPlan<'a> {
     ks_rows: ConstBuf<'a, u32>,
     /// ModDown conversion, jobs `[c < k_max][part]`: special rows -> Q rows 0..=top, ciphertext layout.
     moddown: BconvPlan<'a>,
+    /// `P mod q`, `P^-1 mod q` (value, Shoup each) of a `low` level's special set (its `KsPlans::scalars`).
+    scal: Option<[*const c_void; 4]>,
+    /// The ModUp's jobs have the same (sources, targets) and `intt`, `modup_ntt` list them job by job: it may run in one
+    /// launch (`ntt::conv_ntt`).
+    up_one: Option<(usize, usize, bool)>,
+    /// A special set shorter than the context's: its rows `[c < k_max][part][j < kp]` and their last-pass scales (the ModDown's
+    /// INTT over the rows its conversion reads only).
+    md_live: Option<(RowList<'a>, ConstBuf<'a, u8>)>,
 }
 
 impl LevelPlan<'_> {
@@ -550,6 +774,37 @@ impl LevelPlan<'_> {
         let v = self.intt_scale.vptr();
         (v, (v as *const W).wrapping_add(self.intt.len()) as *const c_void)
     }
+}
+
+/// The ModDown's INTT skips the special rows past the level's own (PC_MD_LIVE=1, or PC_TUNE_KS_STEPS or PC_TUNE_KS_MID on; default: every special row of the context,
+/// the extra ones read by nothing).
+fn md_live_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PC_MD_LIVE").is_ok_and(|v| v.trim() == "1") || steps_rows() > 0 || mid_rows() > 0)
+}
+
+/// `LevelPlan::md_live`'s rows and pre factors; None when the level's special primes are all of the context's or not its first.
+#[allow(clippy::type_complexity)]
+fn md_live_specs(primes: &[u64], lay: &Layout, sp: &LevelSpecs) -> Option<(Vec<(u32, i32)>, Vec<u64>)> {
+    let j0 = sp.moddown.first()?;
+    if sp.kp >= lay.kp || j0.src.iter().enumerate().any(|(i, r)| r.0 as usize != lay.nq + i || r.1 as usize != lay.nq + i) {
+        return None;
+    }
+    let pre = pre_factors(&primes[lay.nq..lay.nq + sp.kp]);
+    Some(sp.moddown.iter().flat_map(|j| j.src.iter().zip(&pre).map(|(r, &p)| ((j.src_off + r.0, r.1 as i32), p))).unzip())
+}
+
+/// The largest (sources, targets) of the jobs and whether all agree, when `src` / `dst` list the jobs' rows in order
+/// (`ntt::conv_ntt`).
+fn job_shape(jobs: &[JobSpec], src: &[(u32, i32)], dst: &[(u32, i32)]) -> Option<(usize, usize, bool)> {
+    let f = jobs.first()?;
+    let (ns, nt) = jobs.iter().fold((0, 0), |m, j| (m.0.max(j.src.len()), m.1.max(j.tgt.len())));
+    let row = |o: u32, r: &(u32, u32)| (o + r.0, r.1 as i32);
+    let ok = jobs.iter().all(|j| j.prescaled && !j.src.is_empty() && !j.tgt.is_empty())
+        && jobs.iter().flat_map(|j| j.src.iter().map(move |r| row(j.src_off, r))).eq(src.iter().copied())
+        && jobs.iter().flat_map(|j| j.tgt.iter().map(move |r| row(j.dst_off, r))).eq(dst.iter().copied());
+    let even = jobs.iter().all(|j| (j.src.len(), j.tgt.len()) == (f.src.len(), f.tgt.len()));
+    ok.then_some((ns, nt, even))
 }
 
 /// Host specs of one level (shared by sizing and building).
@@ -698,9 +953,30 @@ fn rowlist_bytes(n: usize) -> usize {
     Arena::bytes_for::<u32>(n) + Arena::bytes_for::<i32>(n)
 }
 
+/// Arena bytes of the `LevelPlan` of `sp`.
+fn level_plan_bytes<W: DevWord>(primes: &[u64], lay: &Layout, sp: &LevelSpecs) -> Result<usize> {
+    let live = if md_live_on() { md_live_specs(primes, lay, sp).map_or(0, |v| v.0.len()) } else { 0 };
+    let live = if live > 0 { rowlist_bytes(live) + Arena::bytes_for::<u8>(2 * live * std::mem::size_of::<W>()) } else { 0 };
+    Ok(live
+        + rowlist_bytes(sp.intt.len())
+        + Arena::bytes_for::<u32>(sp.intt_src.len())
+        + Arena::bytes_for::<u32>(sp.ks_rows.len())
+        + Arena::bytes_for::<u8>(2 * sp.intt.len() * std::mem::size_of::<W>())
+        + BconvPlan::bytes::<W>(primes, &sp.modup)?
+        + rowlist_bytes(sp.modup_ntt.len())
+        + BconvPlan::bytes::<W>(primes, &sp.moddown)?)
+}
+
+/// Arena bytes of `custom_level`.
+pub fn custom_level_bytes<W: DevWord>(chain: &Chain, lay: &Layout, top: usize, k_max: usize, digs: Vec<Vec<usize>>, specials: Vec<usize>) -> Result<usize> {
+    level_plan_bytes::<W>(&chain.primes(), lay, &level_specs_with(chain, lay, top, k_max, digs, specials))
+}
+
 /// Key-switching plans of every level for `k_max` ciphertexts (setup; MemPlan section "ks.plans").
 pub struct KsPlans<'a> {
+    /// By limb top, from `first` on.
     levels: Vec<LevelPlan<'a>>,
+    first: usize,
     /// prime id -> digit (Q ids), -1 for special ids.
     digit_of: ConstBuf<'a, i32>,
     /// 0..rows (key expansion row list).
@@ -713,6 +989,60 @@ pub struct KsPlans<'a> {
     pub dnum: usize,
     pub lay: Layout,
     pub method: KeySwitch,
+    /// Rotations at some limb tops over fewer special primes, by top (`add_low`).
+    low: BTreeMap<usize, LowPlans<'a>>,
+    /// ModUps of several ciphertexts in one launch per stage at the one-digit tops (`add_groups`).
+    groups: BTreeMap<usize, GroupPlan<'a>>,
+}
+
+/// The ModUp of up to `g` one-digit polynomials held in separate buffers (`modup_group`), packed: polynomial c's
+/// coefficient rows at `c (top + 1)` of the coefficient workspace, its special rows at `c kp` of the digit workspace (its
+/// own limbs are read from the input), so a workspace of one ciphertext holds a whole group.
+struct GroupPlan<'a> {
+    g: usize,
+    kp: usize,
+    intt: RowList<'a>,
+    intt_scale: ConstBuf<'a, u8>,
+    modup: BconvPlan<'a>,
+    ntt: RowList<'a>,
+    /// Products a 64-bit sum takes between reductions (`KsPairsArgs::every`).
+    every: usize,
+}
+
+/// `GroupPlan`'s host tables from a level's: (INTT rows, their pre factors, conversions, NTT rows); None when the level
+/// has more than one digit or its special primes are not the first ids past Q.
+#[allow(clippy::type_complexity)]
+fn group_specs(lay: &Layout, sp: &LevelSpecs, g: usize) -> Option<(Vec<(u32, i32)>, Vec<u64>, Vec<JobSpec>, Vec<(u32, i32)>)> {
+    let rows = sp.modup.first()?.src.len();
+    let ids = &sp.ks_rows[rows.min(sp.ks_rows.len())..];
+    if sp.ndig != 1 || ids.len() != sp.kp || ids.iter().enumerate().any(|(i, &t)| t as usize != lay.nq + i) {
+        return None;
+    }
+    let (mut intt, mut pre, mut jobs, mut ntt) = (vec![], vec![], vec![], vec![]);
+    for c in 0..g {
+        for t in 0..rows {
+            intt.push(((c * rows + t) as u32, t as i32));
+            pre.push(sp.intt_pre[t]);
+        }
+        let dst = (c * sp.kp) as u32;
+        jobs.push(JobSpec { src_off: (c * rows) as u32, dst_off: dst, tgt: ids.iter().enumerate().map(|(i, &t)| (i as u32, t)).collect(), ..sp.modup[0].clone() });
+        ntt.extend(ids.iter().enumerate().map(|(i, &t)| (dst + i as u32, t as i32)));
+    }
+    Some((intt, pre, jobs, ntt))
+}
+
+/// One limb top's plans over the special primes of its level keys (`KskShape::low`), the scalars they point at.
+struct LowPlans<'a> {
+    plans: Box<KsPlans<'a>>,
+    _scalars: [ConstBuf<'a, u8>; 2],
+}
+
+/// `level_specs` of `top` over the first `kp` special primes, for a P' close to the digit: exact conversions (the fast
+/// ones' overflow multiples of the digit would be multiplied by the key's noise over a small P').
+fn low_specs(chain: &Chain, lay: &Layout, top: usize, k_max: usize, kp: usize) -> LevelSpecs {
+    let mut sp = level_specs(chain, lay, top, k_max, Some(kp));
+    sp.modup.iter_mut().chain(&mut sp.moddown).for_each(|j| j.exact = true);
+    sp
 }
 
 impl<'a> KsPlans<'a> {
@@ -729,11 +1059,7 @@ impl<'a> KsPlans<'a> {
         let primes = chain.primes();
         let mut b = 2 * Arena::bytes_for::<i32>(lay.rows());
         for top in 0..ntops {
-            let sp = level_specs(chain, &lay, top, k_max, ps);
-            b += rowlist_bytes(sp.intt.len()) + Arena::bytes_for::<u32>(sp.intt_src.len()) + Arena::bytes_for::<u32>(sp.ks_rows.len());
-            b += Arena::bytes_for::<u8>(2 * sp.intt.len() * std::mem::size_of::<W>());
-            b += BconvPlan::bytes::<W>(&primes, &sp.modup)? + rowlist_bytes(sp.modup_ntt.len());
-            b += BconvPlan::bytes::<W>(&primes, &sp.moddown)?;
+            b += level_plan_bytes::<W>(&primes, &lay, &level_specs(chain, &lay, top, k_max, ps))?;
         }
         b += (2 + chain.low.len()) * Arena::bytes_for::<u8>(2 * 2 * k_max * lay.kp * std::mem::size_of::<W>());
         Ok(b)
@@ -756,11 +1082,25 @@ impl<'a> KsPlans<'a> {
         if k_max == 0 || k_max > ctx.k_max {
             return Err(Error::Mem { knob: "MemCfg::k_max", value: k_max, msg: format!("ks plans for {k_max} cts, context row tables cover {}", ctx.k_max) });
         }
+        let specs: Vec<(usize, LevelSpecs)> = (0..ntops).map(|top| (top, level_specs(chain, &lay, top, k_max, ps))).collect();
+        // [P, the plans' shorter set: P' (the bottom), or new_ps's prefix (its levels above the bottom)]
+        let mut sets = vec![lay.kp, ps.unwrap_or(chain.p_sparse).min(lay.kp)];
+        sets.extend(chain.low.iter().map(|l| l.1));
+        Self::build(arena, s, ctx, k_max, &specs, &sets)
+    }
+    /// The plans of consecutive levels from their specs; `sets`: the special-set sizes they switch over.
+    fn build<W: DevWord, M: DevStrategy<W>, S: Lane>(arena: &'a Arena, s: &Stream<S>, ctx: &Context<'_, W, M>, k_max: usize, specs: &[(usize, LevelSpecs)], sets: &[usize]) -> Result<Self> {
+        let chain = &ctx.chain;
+        let lay = ctx.lay;
         let primes = chain.primes();
-        let mut levels = Vec::with_capacity(ntops);
-        for top in 0..ntops {
-            let sp = level_specs(chain, &lay, top, k_max, ps);
+        let mut levels = Vec::with_capacity(specs.len());
+        for (_, sp) in specs {
             levels.push(LevelPlan {
+                up_one: job_shape(&sp.modup, &sp.intt, &sp.modup_ntt),
+                md_live: match md_live_specs(&primes, &lay, sp).filter(|_| md_live_on()) {
+                    Some((rows, pre)) => Some((RowList::new(arena, s, &rows)?, ConstBuf::new(arena, "ks.plans", s, &scale_bytes::<W>(&primes, lay.n, &rows, &pre))?)),
+                    None => None,
+                },
                 ndig: sp.ndig,
                 kp: sp.kp,
                 intt: RowList::new(arena, s, &sp.intt)?,
@@ -771,6 +1111,7 @@ impl<'a> KsPlans<'a> {
                 mu_rows: sp.mu_rows,
                 ks_rows: ConstBuf::new(arena, "ks.plans", s, &sp.ks_rows)?,
                 moddown: BconvPlan::new::<S, W>(arena, s, &primes, &sp.moddown)?,
+                scal: None,
             });
         }
         let digit_of: Vec<i32> = (0..lay.rows()).map(|t| chain.digit_of(t).map(|d| d as i32).unwrap_or(-1)).collect();
@@ -789,12 +1130,10 @@ impl<'a> KsPlans<'a> {
                 .unzip();
             v.iter().chain(&w).flat_map(|x| x.to_u64().to_le_bytes()[..std::mem::size_of::<W>()].to_vec()).collect()
         };
-        // [P, the plans' shorter set: P' (the bottom), or new_ps's prefix (its levels above the bottom)]
-        let mut sets = vec![lay.kp, ps.unwrap_or(chain.p_sparse).min(lay.kp)];
-        sets.extend(chain.low.iter().map(|l| l.1));
-        let md_scale = sets.into_iter().map(|k| Ok((k, ConstBuf::new(arena, "ks.plans", s, &md(k))?))).collect::<Result<Vec<_>>>()?;
+        let md_scale = sets.iter().map(|&k| Ok((k, ConstBuf::new(arena, "ks.plans", s, &md(k))?))).collect::<Result<Vec<_>>>()?;
         Ok(KsPlans {
             levels,
+            first: 0,
             digit_of: ConstBuf::new(arena, "ks.plans", s, &digit_of)?,
             ids: ConstBuf::new(arena, "ks.plans", s, &ids)?,
             md_scale,
@@ -802,22 +1141,132 @@ impl<'a> KsPlans<'a> {
             dnum: chain.dnum(),
             lay,
             method: KeySwitch::of(chain),
+            low: BTreeMap::new(),
+            groups: BTreeMap::new(),
         })
+    }
+
+    /// The specs of every top `add_groups` covers: the shared levels', then the level keys' at `low` tops.
+    fn group_levels(chain: &Chain, lay: &Layout, low: &[usize]) -> Result<Vec<(usize, bool, LevelSpecs)>> {
+        let one = |t: usize| (0..=t).all(|x| chain.digit_of(x) == chain.digit_of(0));
+        let mut v: Vec<(usize, bool, LevelSpecs)> = (0..lay.nq).filter(|&t| one(t)).map(|t| (t, false, level_specs(chain, lay, t, 1, None))).collect();
+        for &t in low.iter().filter(|&&t| one(t)) {
+            let kp = crate::keys::KskShape::low(chain, t).ok_or_else(|| shape("KsPlans::add_groups", format!("no level key shape at top {t}")))?.kp;
+            v.push((t, true, low_specs(chain, lay, t, 1, kp)));
+        }
+        Ok(v)
+    }
+    /// Arena bytes of `add_groups`.
+    pub fn group_bytes<W: DevWord>(chain: &Chain, g: usize, low: &[usize]) -> Result<usize> {
+        let lay = Layout::from_chain(chain);
+        let primes = chain.primes();
+        let mut b = 0;
+        for (_, _, sp) in Self::group_levels(chain, &lay, low)? {
+            let Some((intt, _, jobs, ntt)) = group_specs(&lay, &sp, g) else { continue };
+            b += rowlist_bytes(intt.len()) + rowlist_bytes(ntt.len()) + Arena::bytes_for::<u8>(2 * intt.len() * std::mem::size_of::<W>()) + BconvPlan::bytes::<W>(&primes, &jobs)?;
+        }
+        Ok(b)
+    }
+    /// Plans of `modup_group` for up to `g` polynomials at every one-digit top, over the shared and (tops `low`, after
+    /// `add_low`) the level keys' special primes. Setup only.
+    pub fn add_groups<W: DevWord, M: DevStrategy<W>, S: Lane>(&mut self, arena: &'a Arena, s: &Stream<S>, ctx: &Context<'_, W, M>, g: usize, low: &[usize]) -> Result<()> {
+        let primes = ctx.chain.primes();
+        let m = primes.iter().max().copied().unwrap_or(2) as u128;
+        let every = (((1u128 << 64) - m) / ((m - 1) * (m - 1))).clamp(1, pc_kernels::PAIRS_MAX as u128) as usize;
+        for (top, lowp, sp) in Self::group_levels(&ctx.chain, &ctx.lay, low)? {
+            let Some((intt, pre, jobs, ntt)) = group_specs(&ctx.lay, &sp, g) else { continue };
+            let plan = GroupPlan {
+                g,
+                kp: sp.kp,
+                intt: RowList::new(arena, s, &intt)?,
+                intt_scale: ConstBuf::new(arena, "ks.plans", s, &scale_bytes::<W>(&primes, ctx.lay.n, &intt, &pre))?,
+                modup: BconvPlan::new::<S, W>(arena, s, &primes, &jobs)?,
+                ntt: RowList::new(arena, s, &ntt)?,
+                every,
+            };
+            if !lowp {
+                self.groups.insert(top, plan);
+            } else if let Some(l) = self.low.get_mut(&top) {
+                l.plans.groups.insert(top, plan);
+            }
+        }
+        Ok(())
+    }
+    /// Special primes of the group plan at `top`.
+    pub(crate) fn group_kp(&self, top: usize) -> usize {
+        self.groups.get(&top).map_or(0, |p| p.kp)
+    }
+    /// The polynomials one `modup_group` takes at `top` with these workspaces (0: no group plan there).
+    pub(crate) fn group_max<W: DevWord>(&self, top: usize, coef: &DBuf<'_, Compute, W>, digits: &DBuf<'_, Compute, W>) -> usize {
+        let n = self.lay.n;
+        self.groups.get(&top).map_or(0, |p| p.g.min(coef.len() / ((top + 1) * n)).min(digits.len() / (p.kp * n)))
+    }
+
+    /// Arena bytes of `add_low`.
+    pub fn low_bytes<W: DevWord>(chain: &Chain, k_max: usize, tops: &[usize]) -> Result<usize> {
+        let lay = Layout::from_chain(chain);
+        let primes = chain.primes();
+        let w = std::mem::size_of::<W>();
+        let mut b = 0;
+        for &top in tops {
+            let sh = crate::keys::KskShape::low(chain, top).ok_or_else(|| shape("KsPlans::add_low", format!("no level key shape at top {top}")))?;
+            b += level_plan_bytes::<W>(&primes, &lay, &low_specs(chain, &lay, top, k_max, sh.kp))?;
+            b += 2 * Arena::bytes_for::<i32>(lay.rows()) + Arena::bytes_for::<u8>(4 * k_max * lay.kp * w) + 2 * Arena::bytes_for::<u8>(2 * lay.rows() * w);
+        }
+        Ok(b)
+    }
+    /// Plans for rotations at each limb top of `tops` over the special primes of its level keys (`KskShape::low`): the
+    /// ModUp, inner product and ModDown lose the rows of the other special primes. Setup only.
+    pub fn add_low<W: DevWord, M: DevStrategy<W>, S: Lane>(&mut self, arena: &'a Arena, s: &Stream<S>, ctx: &Context<'_, W, M>, tops: &[usize]) -> Result<()> {
+        let chain = &ctx.chain;
+        let primes = chain.primes();
+        for &top in tops {
+            let kp = crate::keys::KskShape::low(chain, top).ok_or_else(|| shape("KsPlans::add_low", format!("no level key shape at top {top}")))?.kp;
+            let table = |inv: bool| -> Result<ConstBuf<'a, u8>> {
+                let v: Vec<u64> = (0..primes.len())
+                    .map(|t| {
+                        let q = primes[t];
+                        let p = if t < chain.q.len() { chain.p[..kp].iter().fold(1 % q, |a, &x| mulmod(a, x % q, q)) } else { 0 };
+                        if inv && p != 0 { invmod(p, q) } else { p }
+                    })
+                    .collect();
+                let (a, b): (Vec<W>, Vec<W>) = v.iter().zip(&primes).map(|(&x, &q)| { let c = pc_core::modmul::shoup(W::from_u64(x), W::from_u64(q)); (c.w, c.w_prime) }).unzip();
+                let bytes: Vec<u8> = a.iter().chain(&b).flat_map(|w| w.to_u64().to_le_bytes()[..std::mem::size_of::<W>()].to_vec()).collect();
+                Ok(ConstBuf::new(arena, "ks.plans", s, &bytes)?)
+            };
+            let (pm, pi) = (table(false)?, table(true)?);
+            let at = |b: &ConstBuf<'a, u8>| [b.vptr(), (b.vptr() as *const W).wrapping_add(primes.len()) as *const c_void];
+            let ([a, b], [c, d]) = (at(&pm), at(&pi));
+            let mut plans = Self::build(arena, s, ctx, self.k_max, &[(top, low_specs(chain, &ctx.lay, top, self.k_max, kp))], &[kp])?;
+            plans.levels[0].scal = Some([a, b, c, d]);
+            plans.first = top;
+            self.low.insert(top, LowPlans { plans: Box::new(plans), _scalars: [pm, pi] });
+        }
+        Ok(())
+    }
+    /// The plans of `add_low` at `top`.
+    pub fn low(&self, top: usize) -> Option<&KsPlans<'a>> {
+        self.low.get(&top).map(|l| &*l.plans)
     }
 
     /// `md_scale` of a level's special set (P, P', a `LowP` tier's): values and Shoup companions.
     fn md_scale_ptrs<W: DevWord>(&self, lv: &LevelPlan<'_>) -> (*const c_void, *const c_void) {
-        let t = self.md_scale.iter().find(|(k, _)| *k == lv.kp).map_or(&self.md_scale[1].1, |(_, t)| t);
+        let t = self.md_scale.iter().find(|(k, _)| *k == lv.kp).map_or(&self.md_scale[self.md_scale.len().min(2) - 1].1, |(_, t)| t);
         let v = t.vptr();
         (v, (v as *const W).wrapping_add(2 * self.k_max * self.lay.kp) as *const c_void)
     }
 
-    fn level(&self, top: usize) -> Result<&LevelPlan<'a>> {
-        self.levels.get(top).ok_or_else(|| shape("ks level", format!("top {top} >= |Q| = {}", self.levels.len())))
+    pub(crate) fn level(&self, top: usize) -> Result<&LevelPlan<'a>> {
+        top.checked_sub(self.first).and_then(|i| self.levels.get(i)).ok_or_else(|| shape("ks level", format!("top {top} outside the plans' {} + {}", self.first, self.levels.len())))
     }
     /// Live digits at `top`.
     pub fn ndig(&self, top: usize) -> Result<usize> {
         Ok(self.level(top)?.ndig)
+    }
+    /// `P^-1 mod q` (value, Shoup) of the special set these plans switch over at `top`.
+    pub(crate) fn p_inv<W: DevWord, M: DevStrategy<W>>(&self, ctx: &Context<'_, W, M>, top: usize) -> Result<[*const c_void; 2]> {
+        let [_, _, v, sv] = level_scalars(ctx, self.level(top)?);
+        Ok([v, sv])
     }
     pub(crate) fn check_k(&self, k: usize) -> Result<()> {
         if k == 0 || k > self.k_max {
@@ -867,8 +1316,8 @@ pub(crate) fn check_cts<W: DevWord>(b: &CtBuf<'_, Compute, W>, first: usize, k: 
 pub(crate) enum Ew {
     Add,
     Copy,
-    /// out = (a - b) P^-1 (ModDown epilogue of a key switch at limb top `.0`: P or P', `p_inv_at`)
-    SubMulPinv(usize),
+    /// out = (a - b) c (c by prime id with its Shoup companions: a ModDown epilogue's P^-1, `KsPlans::p_inv`)
+    SubMul([*const c_void; 2]),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -886,10 +1335,7 @@ pub(crate) fn ew<W: DevWord, M: DevStrategy<W>>(
     let (f, name, sc, scs) = match kind {
         Ew::Add => (ctx.table.ew_add, "ew_add", std::ptr::null(), std::ptr::null()),
         Ew::Copy => (ctx.table.ew_copy, "ew_copy", std::ptr::null(), std::ptr::null()),
-        Ew::SubMulPinv(top) => {
-            let [v, sv] = p_inv_at(ctx, top);
-            (ctx.table.ew_sub_mul, "ew_sub_mul", v, sv)
-        }
+        Ew::SubMul([v, sv]) => (ctx.table.ew_sub_mul, "ew_sub_mul", v, sv),
     };
     let args = EwArgs { out: out.r(), a: a.r(), b: b.unwrap_or(a).r(), rs, sc, scs, pr: ctx.pr(), k: k as i32, nparts: nparts as i32, sub: 0, zero_p: 0 };
     // SAFETY: views are inside live compute-lane buffers of the context's layout (callers check the ciphertext
@@ -974,6 +1420,9 @@ pub fn modup_from<W: DevWord, M: DevStrategy<W>>(
     let lv = plans.level(top)?;
     let soff = lv.intt_src.dptr().wrapping_add((m - 1) * plans.k_max * (top + 1));
     let src = ntt::Src { base: src.base, soff, n: 1, stride: 0 };
+    if modup_one(ctx, s, lv, ks, coef, Some(src), k, top)? {
+        return Ok(());
+    }
     ntt::inverse_rows_prefix_scaled(ctx, s, coef, &lv.intt, k * (top + 1), Some(src), lv.scale_ptrs::<W>())?;
     modup_tail(ctx, s, lv, ks, coef, k)
 }
@@ -990,6 +1439,9 @@ pub fn modup_coef_ready<W: DevWord, M: DevStrategy<W>>(
 ) -> Result<()> {
     plans.check_k(k)?;
     let lv = plans.level(top)?;
+    if modup_one(ctx, s, lv, ks, coef, None, k, top)? {
+        return Ok(());
+    }
     ntt::inverse_rows_prefix_scaled(ctx, s, coef, &lv.intt, k * (top + 1), None, lv.scale_ptrs::<W>())?;
     modup_tail(ctx, s, lv, ks, coef, k)
 }
@@ -1002,6 +1454,11 @@ pub fn custom_level<'a, W: DevWord, M: DevStrategy<W>, S: Lane>(arena: &'a Arena
     let primes = chain.primes();
     let sp = level_specs_with(chain, &lay, top, k_max, digs, specials);
     Ok(LevelPlan {
+        up_one: job_shape(&sp.modup, &sp.intt, &sp.modup_ntt),
+        md_live: match md_live_specs(&primes, &lay, &sp).filter(|_| md_live_on()) {
+            Some((rows, pre)) => Some((RowList::new(arena, s, &rows)?, ConstBuf::new(arena, "ks.plans", s, &scale_bytes::<W>(&primes, lay.n, &rows, &pre))?)),
+            None => None,
+        },
         ndig: sp.ndig,
         kp: sp.kp,
         intt: RowList::new(arena, s, &sp.intt)?,
@@ -1012,6 +1469,7 @@ pub fn custom_level<'a, W: DevWord, M: DevStrategy<W>, S: Lane>(arena: &'a Arena
         mu_rows: sp.mu_rows,
         ks_rows: ConstBuf::new(arena, "ks.plans", s, &sp.ks_rows)?,
         moddown: BconvPlan::new::<S, W>(arena, s, &primes, &sp.moddown)?,
+        scal: None,
     })
 }
 
@@ -1023,6 +1481,9 @@ pub fn modup_from_level<W: DevWord, M: DevStrategy<W>>(ctx: &Context<'_, W, M>, 
     let m = if k > 1 { (src.ct_stride / cw) as usize } else { 1 };
     let soff = lv.intt_src.dptr().wrapping_add((m - 1) * plans.k_max * (top + 1));
     let src = ntt::Src { base: src.base, soff, n: 1, stride: 0 };
+    if modup_one(ctx, s, lv, ks, coef, Some(src), k, top)? {
+        return Ok(());
+    }
     ntt::inverse_rows_prefix_scaled(ctx, s, coef, &lv.intt, k * (top + 1), Some(src), lv.scale_ptrs::<W>())?;
     modup_tail(ctx, s, lv, ks, coef, k)
 }
@@ -1033,10 +1494,408 @@ impl LevelPlan<'_> {
     }
 }
 
+/// The whole ModUp in one launch (`ntt::conv_ntt`) when its shape allows and PC_TUNE_CNTT or PC_TUNE_SLAB asks for it; false: not launched.
+#[allow(clippy::too_many_arguments)]
+fn modup_one<W: DevWord, M: DevStrategy<W>>(ctx: &Context<'_, W, M>, s: &Stream<Compute>, lv: &LevelPlan<'_>, ks: &mut KsWork<'_, W>, coef: &mut DBuf<'_, Compute, W>, src: Option<ntt::Src>, k: usize, top: usize) -> Result<bool> {
+    let jobs = k * lv.ndig;
+    let (ni, nf, n) = (k * (top + 1), k * lv.mu_rows, ctx.lay.n);
+    let Some((ns, nt, even)) = lv.up_one.filter(|&(ns, nt, even)| if even { ntt::one_launch(ctx, false, jobs, ns, nt) } else { ntt::one_launch_uneven(ctx, ns, nf) }) else { return Ok(false) };
+    if (even && (ni != jobs * ns || nf != jobs * nt)) || nf > lv.modup_ntt.len() || lv.intt.span_limbs * n > coef.len() || lv.modup_ntt.span_limbs * n > ks.digits.len() {
+        return Ok(false); // the separate launches name the fault
+    }
+    let inv = (coef.vptr_mut(), lv.intt.first(ni));
+    let fwd = (ks.digits.vptr_mut(), lv.modup_ntt.first(nf));
+    let mid = if even { ntt::Mid::Conv(&lv.modup) } else { ntt::Mid::Uneven(&lv.modup, ns, nt) };
+    ntt::conv_ntt(ctx, s, inv, src, Some(lv.scale_ptrs::<W>()), mid, fwd, None, jobs)
+}
+
 /// The ModUp after its INTT: conversion of every live digit, NTT of the targets.
 fn modup_tail<W: DevWord, M: DevStrategy<W>>(ctx: &Context<'_, W, M>, s: &Stream<Compute>, lv: &LevelPlan<'_>, ks: &mut KsWork<'_, W>, coef: &DBuf<'_, Compute, W>, k: usize) -> Result<()> {
     lv.modup.run_prefix(ctx, s, coef, 0, &mut ks.digits, 0, k * lv.ndig)?;
     ntt::transform_rows_prefix(ctx, s, Dir::Forward, &mut ks.digits, &lv.modup_ntt, k * lv.mu_rows)
+}
+
+/// The ModUps of `k` one-digit polynomials, polynomial c's rows 0..=top at `base + soff[c (top + 1) + t] N` (evaluation
+/// form, separate buffers), in one launch per stage: the special rows, packed (`GroupPlan`), in `ks.digits`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn modup_group<W: DevWord, M: DevStrategy<W>>(
+    ctx: &Context<'_, W, M>,
+    s: &Stream<Compute>,
+    plans: &KsPlans<'_>,
+    ks: &mut KsWork<'_, W>,
+    coef: &mut DBuf<'_, Compute, W>,
+    base: *const c_void,
+    soff: *const u32,
+    k: usize,
+    top: usize,
+) -> Result<()> {
+    let p = plans.groups.get(&top).filter(|p| k <= p.g).ok_or_else(|| shape("ks modup_group", format!("no plan for {k} polynomials at top {top}")))?;
+    let v = p.intt_scale.vptr();
+    let scale = (v, (v as *const W).wrapping_add(p.intt.len()) as *const c_void);
+    let n = ctx.lay.n;
+    if ntt::one_launch(ctx, false, k, top + 1, p.kp) && p.intt.span_limbs * n <= coef.len() && p.ntt.span_limbs * n <= ks.digits.len() {
+        let inv = (coef.vptr_mut(), p.intt.first(k * (top + 1)));
+        let fwd = (ks.digits.vptr_mut(), p.ntt.first(k * p.kp));
+        if ntt::conv_ntt(ctx, s, inv, Some(ntt::Src { base, soff, n: 1, stride: 0 }), Some(scale), ntt::Mid::Conv(&p.modup), fwd, None, k)? {
+            return Ok(());
+        }
+    }
+    ntt::inverse_rows_prefix_scaled(ctx, s, coef, &p.intt, k * (top + 1), Some(ntt::Src { base, soff, n: 1, stride: 0 }), scale)?;
+    p.modup.run_prefix(ctx, s, coef, 0, &mut ks.digits, 0, k)?;
+    ntt::transform_rows_prefix(ctx, s, Dir::Forward, &mut ks.digits, &p.ntt, k * p.kp)
+}
+
+/// The inner products of a `modup_group` (its first `pairs.len()` polynomials, in order), pair j under its own key, summed
+/// into the extended ciphertext at `out` (`acc`: onto it). `key`: the keys' common form (its rows are per pair), `stored`: their `a` is read.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dot_pairs<W: DevWord, M: DevStrategy<W>>(
+    ctx: &Context<'_, W, M>,
+    s: &Stream<Compute>,
+    plans: &KsPlans<'_>,
+    ks: &KsWork<'_, W>,
+    pairs: &[pc_kernels::KsPair],
+    key: KeyForm,
+    stored: bool,
+    top: usize,
+    rows: DotRows,
+    out: *mut c_void,
+    acc: bool,
+) -> Result<()> {
+    let p = plans.groups.get(&top).filter(|p| !pairs.is_empty() && pairs.len() <= p.g.min(pc_kernels::PAIRS_MAX)).ok_or_else(|| shape("ks dot_pairs", format!("no plan for {} pairs at top {top}", pairs.len())))?;
+    let lv = plans.level(top)?;
+    let lay = ctx.lay;
+    let (rows, nrows) = dot_rows(lv, top, rows)?;
+    let [pm, pms, _, _] = level_scalars(ctx, lv);
+    let mut a = pc_kernels::KsPairsArgs {
+        // special row t of polynomial 0 sits at limb t - nq
+        modup: (ks.digits.vptr() as *const W).wrapping_sub(lay.nq * lay.n) as *const c_void,
+        out0: out,
+        out1: (out as *mut W).wrapping_add(lay.poly_words()) as *mut c_void,
+        rows,
+        pmod: pm,
+        pmods: pms,
+        pr: ctx.pr(),
+        mu_stride: (p.kp * lay.n) as u64,
+        key: pc_kernels::KeyTab {
+            row_words: key.row_words as u64,
+            bits: key.bits as i32,
+            q_top: -1,
+            nregen: if stored { pc_kernels::KEY_STORED } else { 1 },
+            ..Default::default()
+        },
+        n: pairs.len() as i32,
+        nq: lay.nq as i32,
+        nrows: nrows as i32,
+        acc: acc as i32,
+        every: p.every as i32,
+        ..Default::default()
+    };
+    a.pair[..pairs.len()].copy_from_slice(pairs);
+    // SAFETY: the pairs' inputs are live ciphertexts of the context layout and their keys live key storage of the form
+    // given; the output is the executor's extended workspace
+    launch_result("ks_dot_pairs", unsafe { (ctx.table.ks_dot_pairs)(&a, s.raw()) })?;
+    Ok(())
+}
+
+/// One key switch of `switch_steps`: its key and what its inner product reads and writes (`DotIo::out`: the extended
+/// ciphertext, the same for every item; one ciphertext).
+pub(crate) struct StepItem<'k, 'a> {
+    pub group: &'k KeyGroup<'a>,
+    pub key: usize,
+    pub io: DotIo,
+}
+
+/// `PC_TUNE_KS_STEPS=<rows>` (default 0 = off): key switches of single ciphertexts of at most that many Q rows run in five
+/// launches (pc-kernels ks_mid.cuh), each but the first starting on the blocks the one before has finished with. Same words.
+pub(crate) fn steps_rows() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PC_TUNE_KS_STEPS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// `PC_TUNE_KS_MID=<rows>` (default 0 = off): key switches of single ciphertexts of at most that many Q rows run the last pass
+/// of the digits' transforms, the inner product and the first pass of the ModDown's inverse transforms in one launch
+/// (pc-kernels ks_mid.cuh), everything around it in the usual ones: nine launches for eleven to thirteen. Same words.
+pub(crate) fn mid_rows() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PC_TUNE_KS_MID").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+}
+
+/// `PC_TUNE_KS_COL=<n>` (default 0 = off), with `PC_TUNE_KS_MID`: the inverse column pass, conversion and forward column pass
+/// on either side of the middle in one launch too (pc-kernels ks_cols.cuh), where it takes both: five launches for nine. 1: rows
+/// between the launches in plain order; 2: four by four, whole sectors for the column launch. The step flags. Same words.
+fn col_flags() -> i32 {
+    static V: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("PC_TUNE_KS_COL").ok().and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(0) {
+        n if n >= 2 => ks_step::COL | ks_step::TILE,
+        1 => ks_step::COL,
+        _ => 0,
+    })
+}
+
+/// `PC_KS_EPI=1` (default 0): a product's last weighted sum (`md_epilogue`, the ModDown's with its rescale) runs in the last
+/// pass of the ModDown's transform (`ntt::Epi::Lin`), with stored keys. Same words.
+pub(crate) fn epi_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PC_KS_EPI").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether `switch_steps` / `modup_dot_steps` may take a key switch at `top` over these keys (they still decide).
+fn steps_on<W: DevWord, M: DevStrategy<W>>(ctx: &Context<'_, W, M>, source: KskSource, items: &[StepItem<'_, '_>], top: usize) -> bool {
+    top < steps_rows().max(mid_rows()) && ntt::lazy_u32(ctx) && source == KskSource::Cached && !items.is_empty() && items.iter().all(|i| !i.group.needs_stage() && i.group.has_a())
+}
+
+/// The ModUp of one polynomial (`c1` of the item) and its inner product over `rows` as `ks_steps` arguments; None: a shape
+/// it does not take.
+#[allow(clippy::too_many_arguments)]
+fn step_args<W: DevWord, M: DevStrategy<W>>(ctx: &Context<'_, W, M>, plans: &KsPlans<'_>, ks: &mut KsWork<'_, W>, coef: &mut DBuf<'_, Compute, W>, it: &StepItem<'_, '_>, top: usize, rows: DotRows, md: pc_kernels::NttArgs) -> Result<Option<KsStepsArgs>> {
+    let lv = plans.level(top)?;
+    let n = ctx.lay.n;
+    let Some((ns, nt, even)) = lv.up_one else { return Ok(None) };
+    if lv.intt.span_limbs * n > coef.len() || lv.modup_ntt.span_limbs * n > ks.digits.len() {
+        return Ok(None);
+    }
+    let mid = if even { ntt::Mid::Conv(&lv.modup) } else { ntt::Mid::Uneven(&lv.modup, ns, nt) };
+    let src = ntt::Src { base: it.io.c1, soff: lv.intt_src.dptr(), n: 1, stride: 0 };
+    let inv = (coef.vptr_mut(), lv.intt.first(top + 1));
+    let fwd = (ks.digits.vptr_mut(), lv.modup_ntt.first(lv.mu_rows));
+    let c = ntt::conv_args(ctx, inv, Some(src), Some(lv.scale_ptrs::<W>()), mid, fwd, None, lv.ndig);
+    let mut a = dot_args(ctx, plans, ks, it.group, it.key, 1, 1, top, rows, it.io, false, 0)?;
+    // dense rows by prime id, or the key's own slot order
+    let mut key = pc_kernels::KeyTab { q_top: -1, nregen: pc_kernels::KEY_STORED, ..Default::default() };
+    if it.group.stored {
+        let tabs = it.group.tabs.as_ref().ok_or_else(|| shape("ks steps", "stored banded keys without their tables"))?;
+        key = pc_kernels::KeyTab { nregen: pc_kernels::KEY_STORED, ..tabs.tab(it.key)? };
+        a.key_digit_stride = key.srows as u64 * n as u64;
+    }
+    Ok(Some(KsStepsArgs { c, ks: KsKeyArgs { ks: a, key }, md, steps: 0, tops: 0 }))
+}
+
+/// The steps `steps` of `a`; false (only ever for `ASK`): not taken.
+fn run_steps<W: DevWord, M: DevStrategy<W>>(ctx: &Context<'_, W, M>, s: &Stream<Compute>, a: &KsStepsArgs, steps: i32) -> Result<bool> {
+    // SAFETY: `a` is built from live plan tables, workspaces and ciphertext views, each checked against its buffer by the
+    // callers as for the separate launches
+    match unsafe { (ctx.table.ks_steps)(&KsStepsArgs { steps, ..*a }, s.raw()) } {
+        -2 if steps & ks_step::ASK != 0 => Ok(false),
+        rc => launch_result("ks_steps", rc).map(|_| true).map_err(Into::into),
+    }
+}
+
+/// Whether ks_cols.cuh takes the ModUps `ups` and the ModDown `down` (its FIRST step done by a MIDDLE | MD): the flags, or 0.
+fn col_takes<'a, W: DevWord, M: DevStrategy<W>>(ctx: &Context<'_, W, M>, s: &Stream<Compute>, ups: impl IntoIterator<Item = &'a KsStepsArgs>, down: Option<&KsStepsArgs>) -> Result<i32> {
+    let f = col_flags();
+    if f == 0 {
+        return Ok(0);
+    }
+    for a in ups {
+        if !run_steps(ctx, s, a, ks_step::FIRST | ks_step::SLAB | f | ks_step::ASK)? {
+            return Ok(0);
+        }
+    }
+    Ok(match down {
+        Some(d) if !run_steps(ctx, s, d, ks_step::SLAB | ks_step::LAST | f | ks_step::ASK)? => 0,
+        _ => f,
+    })
+}
+
+/// The ModUp of `a` (`step_args`) up to its last pass, for a MIDDLE (PC_TUNE_KS_MID): inverse transform, conversion, columns;
+/// `col`: `col_takes`.
+fn mid_up<W: DevWord, M: DevStrategy<W>>(ctx: &Context<'_, W, M>, ex: &mut crate::executor::Executor<'_, W>, plans: &KsPlans<'_>, a: &KsStepsArgs, top: usize, col: i32) -> Result<()> {
+    if col != 0 {
+        return run_steps(ctx, &ex.compute, a, ks_step::FIRST | ks_step::SLAB | col).map(|_| ());
+    }
+    let lv = plans.level(top)?;
+    // SAFETY: `modup_from`'s inverse transform (`step_args` checked its rows against both buffers)
+    launch_result("ntt_inv", unsafe { (ctx.table.ntt_inv)(&a.c.inv, ex.compute.raw()) })?;
+    lv.modup.run_prefix(ctx, &ex.compute, &ex.bconv_work, 0, &mut ex.ks.digits, 0, lv.ndig)?;
+    run_steps(ctx, &ex.compute, a, ks_step::COLS).map(|_| ())
+}
+
+/// Conversion and transforms of the ModDown `down` after its MIDDLE | MD, by ks_cols.cuh (`col`: `col_takes`).
+pub(crate) fn col_down<W: DevWord, M: DevStrategy<W>>(ctx: &Context<'_, W, M>, s: &Stream<Compute>, down: &KsStepsArgs, col: i32) -> Result<()> {
+    run_steps(ctx, s, down, ks_step::SLAB | col)?;
+    run_steps(ctx, s, down, ks_step::LAST | col).map(|_| ())
+}
+
+/// The last pass of `a.c.inv`, whose first one a MIDDLE | MD did.
+pub(crate) fn inverse_cols<W: DevWord, M: DevStrategy<W>>(ctx: &Context<'_, W, M>, s: &Stream<Compute>, a: &KsStepsArgs) -> Result<()> {
+    run_steps(ctx, s, a, ks_step::ICOLS).map(|_| ())
+}
+
+/// `modup_dot_steps` for the ModDown `down`, whose `inv` is (the inverse transform of its special rows and of the Q rows from `lo` on, both
+/// parts of `ks.ext`), to which the Q rows from `lo` on add P `c` (one ciphertext of the layout) and, on part 0, `k` (one word
+/// a row): one launch from the digits' last pass to `inv`'s first. The arguments for `inverse_cols` and 0, or for `col_down` and
+/// its flags; None: nothing launched.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn modup_dot_tops<W: DevWord, M: DevStrategy<W>>(ctx: &Context<'_, W, M>, ex: &mut crate::executor::Executor<'_, W>, plans: &KsPlans<'_>, source: KskSource, it: &StepItem<'_, '_>, top: usize, lo: usize, c: View, k: *const c_void, down: &pc_kernels::ConvNttArgs) -> Result<Option<(KsStepsArgs, i32)>> {
+    if top >= mid_rows() || !steps_on(ctx, source, std::slice::from_ref(it), top) || plans.level(top)?.kp != ctx.lay.kp || it.io.c0_mode != 0 || c.part_stride != it.io.part_stride {
+        return Ok(None);
+    }
+    let md = pc_kernels::NttArgs { ex: k, ..down.inv };
+    let Some(mut a) = step_args(ctx, plans, &mut ex.ks, &mut ex.bconv_work, it, top, DotRows::All, md)? else { return Ok(None) };
+    (a.tops, a.ks.ks.c0) = (lo as i32 + 1, c.base);
+    let mid = ks_step::MIDDLE | ks_step::MD;
+    if !run_steps(ctx, &ex.compute, &a, mid | ks_step::ASK)? {
+        return Ok(None);
+    }
+    let d = KsStepsArgs { c: *down, tops: 0, ..a };
+    let col = col_takes(ctx, &ex.compute, [&a], Some(&d))?;
+    ex.join_aux()?;
+    mid_up(ctx, ex, plans, &a, top, col)?;
+    run_steps(ctx, &ex.compute, &a, mid | (col & ks_step::TILE))?;
+    Ok(Some((d, col)))
+}
+
+/// `modup_from` and `dot` over every row for one key switch, in three launches; false: nothing launched.
+pub(crate) fn modup_dot_steps<W: DevWord, M: DevStrategy<W>>(ctx: &Context<'_, W, M>, ex: &mut crate::executor::Executor<'_, W>, plans: &KsPlans<'_>, source: KskSource, it: &StepItem<'_, '_>, top: usize) -> Result<bool> {
+    if !steps_on(ctx, source, std::slice::from_ref(it), top) {
+        return Ok(false);
+    }
+    // the digits' own transform tables stand for the unused `md`
+    let none = ntt::no_rows(ctx);
+    let Some(a) = step_args(ctx, plans, &mut ex.ks, &mut ex.bconv_work, it, top, DotRows::All, none)? else { return Ok(false) };
+    let up = ks_step::FIRST | ks_step::SLAB;
+    if top < mid_rows() {
+        if !run_steps(ctx, &ex.compute, &a, ks_step::MIDDLE | ks_step::ASK)? {
+            return Ok(false);
+        }
+        let col = col_takes(ctx, &ex.compute, [&a], None)?;
+        ex.join_aux()?;
+        mid_up(ctx, ex, plans, &a, top, col)?;
+        return run_steps(ctx, &ex.compute, &a, ks_step::MIDDLE | (col & ks_step::TILE));
+    }
+    if !run_steps(ctx, &ex.compute, &a, up | ks_step::ASK)? || !run_steps(ctx, &ex.compute, &a, ks_step::MIDDLE | ks_step::ASK)? {
+        return Ok(false);
+    }
+    ex.join_aux()?;
+    run_steps(ctx, &ex.compute, &a, up)?;
+    run_steps(ctx, &ex.compute, &a, ks_step::MIDDLE)
+}
+
+/// `out` (`mode`) the ModDown of the sum of the items' key switches at `top`: per item inverse rows, slab and middle, then
+/// slab and forward rows of the one ModDown. The items after the first carry `KS_ACC`. `split`: the Q rows' inner products
+/// of a one-digit level on aux from the start (they read no ModUp digit); needs outputs apart from every input. False:
+/// nothing launched. No dot of its own is ever kept for a `Join`; those of an earlier key switch are launched first
+/// (`join_aux`). Same words as `modup`, `dot` and `moddown_to` one by one.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn switch_steps<W: DevWord, M: DevStrategy<W>>(
+    ctx: &Context<'_, W, M>,
+    ex: &mut crate::executor::Executor<'_, W>,
+    plans: &KsPlans<'_>,
+    source: KskSource,
+    items: &[StepItem<'_, '_>],
+    out: View,
+    mode: MdOut,
+    top: usize,
+    split: bool,
+) -> Result<bool> {
+    switch_steps_epi(ctx, ex, plans, source, items, out, mode, None, top, split)
+}
+
+/// `switch_steps` with the ModDown's epilogue `epi` (onto `out`) instead of `mode`'s; PC_TUNE_KS_MID only.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn switch_steps_epi<W: DevWord, M: DevStrategy<W>>(
+    ctx: &Context<'_, W, M>,
+    ex: &mut crate::executor::Executor<'_, W>,
+    plans: &KsPlans<'_>,
+    source: KskSource,
+    items: &[StepItem<'_, '_>],
+    out: View,
+    mode: MdOut,
+    epi: Option<ntt::Epi>,
+    top: usize,
+    split: bool,
+) -> Result<bool> {
+    let (lay, lv) = (ctx.lay, plans.level(top)?);
+    let mid = top < mid_rows();
+    if !steps_on(ctx, source, items, top) || !(lv.md_live.is_some() || lv.kp == lay.kp) {
+        return Ok(false);
+    }
+    check_md_out(ctx, out, mode, "ks steps")?;
+    let x = items[0].io.out;
+    if items.iter().any(|i| i.io.out != x || i.io.part_stride != lay.poly_words() as u64) {
+        return Err(shape("ks steps", "every item adds onto one ciphertext of the layout"));
+    }
+    // the ModDown's conversion and transforms, as `md_one`
+    let (from, scale) = match &lv.md_live {
+        Some((rows, scale)) => {
+            let (rows, scale) = md_live_rows::<W>(rows, scale);
+            (rows.first(2 * lv.kp), scale)
+        }
+        None => {
+            let (e, n) = ctx.rows.by_ct(Span::P, 1)?;
+            (ctx.rows.rows_at(e, n)?, plans.md_scale_ptrs::<W>(lv))
+        }
+    };
+    let (e, n) = ctx.rows.by_ct(Span::Q { top }, 1)?;
+    let to = ctx.rows.rows_at(e, n)?;
+    let [_, _, sc, scs] = level_scalars(ctx, lv);
+    if (epi.is_some() && !mid) || (mid && x != out.base && x as *const c_void != ex.ks.ext.buf.vptr()) {
+        return Ok(false);
+    }
+    let epi = epi.unwrap_or(match mode.onto() {
+        Some(d) => ntt::Epi::SubMulAcc { out: out.base, x, s: sc, ss: scs, d },
+        None => ntt::Epi::SubMul { out: out.base, x, s: sc, ss: scs },
+    });
+    check_cts(&ex.ks.conv, 0, 1, "ks steps")?;
+    let down = ntt::conv_args(ctx, (x, from), None, Some(scale), ntt::Mid::Conv(&lv.moddown), (ex.ks.conv.buf.vptr_mut(), to), Some(epi), 2);
+    // PC_OVL_ROT=2 keeps the Q rows off aux; here they belong to the middle launch then, and nothing is left to settle
+    let split = split && !mid && lv.ndig == 1 && !crate::executor::ride_rotations();
+    let rows = if split { DotRows::P } else { DotRows::All };
+    let mut ups = Vec::with_capacity(items.len());
+    for it in items {
+        match step_args(ctx, plans, &mut ex.ks, &mut ex.bconv_work, it, top, rows, down.inv)? {
+            Some(a) => ups.push(a),
+            None => return Ok(false),
+        }
+    }
+    let down = KsStepsArgs { c: down, ..ups[0] };
+    if mid {
+        for a in &ups {
+            if !run_steps(ctx, &ex.compute, a, ks_step::MIDDLE | ks_step::ASK)? {
+                return Ok(false);
+            }
+        }
+        let col = col_takes(ctx, &ex.compute, &ups, Some(&down))?;
+        ex.join_aux()?;
+        for (j, a) in ups.iter().enumerate() {
+            mid_up(ctx, ex, plans, a, top, col)?;
+            run_steps(ctx, &ex.compute, a, if j + 1 == ups.len() { ks_step::MIDDLE | ks_step::MD } else { ks_step::MIDDLE } | (col & ks_step::TILE))?;
+        }
+        if col != 0 {
+            col_down(ctx, &ex.compute, &down, col)?;
+            return Ok(true);
+        }
+        inverse_cols(ctx, &ex.compute, &down)?;
+        // (`x` is one ciphertext of the layout: ks.ext or `out` itself)
+        lv.moddown.run_from(ctx, &ex.compute, x, &mut ex.ks.conv.buf, 2)?;
+        // SAFETY: `moddown_to`'s last transform: the rows of ks.conv it checks, the epilogue's buffers by `check_md_out`
+        launch_result("ntt_fwd", unsafe { (ctx.table.ntt_fwd)(&down.c.fwd, ex.compute.raw()) })?;
+        return Ok(true);
+    }
+    let up = ks_step::FIRST | ks_step::SLAB;
+    if !run_steps(ctx, &ex.compute, &down, ks_step::SLAB | ks_step::LAST | ks_step::ASK)? {
+        return Ok(false);
+    }
+    for a in &ups {
+        if !run_steps(ctx, &ex.compute, a, up | ks_step::ASK)? || !run_steps(ctx, &ex.compute, a, ks_step::MIDDLE | ks_step::ASK)? {
+            return Ok(false);
+        }
+    }
+    ex.join_aux()?;
+    if split {
+        ex.fork_aux()?;
+        for it in items {
+            ex.ks.forked(&ex.aux, |s| dot(ctx, s, plans, &ex.ks, it.group, it.key, 1, 1, top, DotRows::Q, it.io, false))?;
+        }
+        ex.end_aux()?;
+    }
+    for (j, a) in ups.iter().enumerate() {
+        run_steps(ctx, &ex.compute, a, up)?;
+        run_steps(ctx, &ex.compute, a, if j + 1 == ups.len() { ks_step::MIDDLE | ks_step::MD } else { ks_step::MIDDLE })?;
+    }
+    run_steps(ctx, &ex.compute, &down, ks_step::SLAB)?;
+    ex.join_aux()?; // the epilogue reads the Q rows
+    run_steps(ctx, &ex.compute, &down, ks_step::LAST)
 }
 
 /// Which rows a dot computes.
@@ -1048,6 +1907,8 @@ pub enum DotRows {
     P,
     /// Q rows 0..=top only.
     Q,
+    /// The first so many prime ids of a device row table.
+    Table(*const u32, usize),
 }
 
 /// Inputs and outputs of one inner-product launch (raw views; the public ops build them from `Ct`s).
@@ -1068,11 +1929,25 @@ pub struct DotIo {
     pub c0_mode: i32,
 }
 
+/// The dot of keys `[first, first + r)` over every row, for the `moddown_*_j` that follows (`executor::ride_refresh`): the
+/// special rows now, the Q rows in the returned `Join`; without the switch all of them now, and nothing to join.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dot_for_moddown<W: DevWord, M: DevStrategy<W>>(ctx: &Context<'_, W, M>, ex: &crate::Executor<'_, W>, plans: &KsPlans<'_>, group: &KeyGroup<'_>, r: usize, k: usize, top: usize, io: DotIo, staged: bool) -> Result<Join<'static>> {
+    let run = |rows| dot(ctx, &ex.compute, plans, &ex.ks, group, 0, r, k, top, rows, io, staged);
+    if !crate::executor::ride_refresh() {
+        run(DotRows::All)?;
+        return Ok(Join::NONE);
+    }
+    ex.ks.fenced(&ex.compute, || run(DotRows::P))?;
+    Ok(Join { late: ex.ks.deferred(|| run(DotRows::Q))?, ..Join::NONE })
+}
+
 fn dot_rows(lv: &LevelPlan<'_>, top: usize, rows: DotRows) -> Result<(*const u32, usize)> {
     Ok(match rows {
         DotRows::All => (lv.ks_rows.dptr(), top + 1 + lv.kp),
         DotRows::Q => (lv.ks_rows.dptr(), top + 1),
         DotRows::P => (lv.ks_rows.dptr_at(top + 1)?, lv.kp),
+        DotRows::Table(p, n) => (p, n),
     })
 }
 
@@ -1080,6 +1955,9 @@ fn dot_rows(lv: &LevelPlan<'_>, top: usize, rows: DotRows) -> Result<(*const u32
 /// `LowP` tier's. (A `new_ps` level over a shorter prefix gets null pointers: its key switches take the extended c0 as stored and leave
 /// the ModDown to their caller's plans, `bts::cts::LtStage`.)
 fn level_scalars<W: DevWord, M: DevStrategy<W>>(ctx: &Context<'_, W, M>, lv: &LevelPlan<'_>) -> [*const c_void; 4] {
+    if let Some(p) = lv.scal {
+        return p;
+    }
     let k = &ctx.ks;
     if lv.kp < ctx.lay.kp && lv.kp != ctx.chain.p_sparse && !ctx.chain.low.iter().any(|l| l.1 == lv.kp) {
         return [std::ptr::null(); 4];
@@ -1143,11 +2021,10 @@ pub fn dot<W: DevWord, M: DevStrategy<W>>(
     dot_from(ctx, s, plans, ks, group, r0, r, k, top, rows, io, staged, 0)
 }
 
-/// `dot`'s single launch (k <= DOT_KMAX), the ModUp digits read from word `mu_off` of `ks.digits` on.
+/// The arguments of `dot_from`'s launch.
 #[allow(clippy::too_many_arguments)]
-fn dot_from<W: DevWord, M: DevStrategy<W>>(
+fn dot_args<W: DevWord, M: DevStrategy<W>>(
     ctx: &Context<'_, W, M>,
-    s: &Stream<Compute>,
     plans: &KsPlans<'_>,
     ks: &KsWork<'_, W>,
     group: &KeyGroup<'_>,
@@ -1159,8 +2036,8 @@ fn dot_from<W: DevWord, M: DevStrategy<W>>(
     io: DotIo,
     staged: bool,
     mu_off: usize,
-) -> Result<()> {
-    if k > DOT_KMAX || r == 0 || r0 + r > group.len() || (staged && r != 1) || (!staged && (r0..r0 + r).any(|j| group.staged_b(j))) {
+) -> Result<KsArgs> {
+    if k > DOT_KMAX || r == 0 || r0 + r > group.len() || (staged && r != 1) || (!staged && !group.stored && (r0..r0 + r).any(|j| group.staged_b(j))) {
         return Err(shape("ks dot", format!("k {k} (<= {DOT_KMAX}), keys [{r0}, {}) of {} (regen: one key per dot)", r0 + r, group.len())));
     }
     if top > group.q_band {
@@ -1182,7 +2059,7 @@ fn dot_from<W: DevWord, M: DevStrategy<W>>(
     let lay = ctx.lay;
     let (rows_ptr, nrows) = dot_rows(lv, top, rows)?;
     let [pm, pms, _, _] = level_scalars(ctx, lv);
-    let a = KsArgs {
+    Ok(KsArgs {
         c1: io.c1,
         modup: (ks.digits.vptr() as *const W).wrapping_add(mu_off) as *const c_void,
         c0: io.c0,
@@ -1212,11 +2089,55 @@ fn dot_from<W: DevWord, M: DevStrategy<W>>(
         c0_mode: io.c0_mode,
         nq: lay.nq as i32,
         nrows: nrows as i32,
-    };
-    // SAFETY: every pointer is a live arena buffer of the context layout (views checked by the callers, key tables
+    })
+}
+
+/// `dot`'s single launch (k <= DOT_KMAX), the ModUp digits read from word `mu_off` of `ks.digits` on.
+#[allow(clippy::too_many_arguments)]
+fn dot_from<W: DevWord, M: DevStrategy<W>>(
+    ctx: &Context<'_, W, M>,
+    s: &Stream<Compute>,
+    plans: &KsPlans<'_>,
+    ks: &KsWork<'_, W>,
+    group: &KeyGroup<'_>,
+    r0: usize,
+    r: usize,
+    k: usize,
+    top: usize,
+    rows: DotRows,
+    io: DotIo,
+    staged: bool,
+    mu_off: usize,
+) -> Result<()> {
+    let lay = ctx.lay;
+    let a = dot_args(ctx, plans, ks, group, r0, r, k, top, rows, io, staged, mu_off)?;
+    if !staged && group.stored {
+        // slot-order keys: one launch per run of keys sharing a stored form
+        let tabs = group.tabs.as_ref().ok_or_else(|| shape("ks dot", "stored banded keys without their tables"))?;
+        let mut j = r0;
+        while j < r0 + r {
+            let len = tabs.run_len(j, r0 + r - j);
+            let key = pc_kernels::KeyTab { nregen: pc_kernels::KEY_STORED, ..tabs.tab(j)? };
+            let out = (io.out as *mut W).wrapping_add((j - r0) * io.out_rot_stride as usize) as *mut c_void;
+            let run = KsArgs {
+                out0: out,
+                out1: (out as *mut W).wrapping_add(io.part_stride as usize) as *mut c_void,
+                kb: group.kb.dptr_at(j)? as *const *const c_void,
+                ka: group.ka.dptr_at(j)? as *const *const c_void,
+                autok: group.autok.dptr_at(j)?,
+                key_digit_stride: key.srows as u64 * lay.n as u64,
+                r: len as i32,
+                ..a
+            };
+            // as below; every key's `b` and `a` hold `srows` rows per digit (`KskShape::rows`)
+            ks.emit(s, DotLaunch::Key(ctx.table.ks_dot_key, KsKeyArgs { ks: run, key }))?;
+            j += len;
+        }
+        return Ok(());
+    }
+    // every pointer is a live arena buffer of the context layout (views checked by the callers, key tables
     // built at setup from live keys); outputs never alias the ModUp digits or the keys
-    launch_result("ks_dot", unsafe { (ctx.table.ks_dot)(&a, s.raw()) })?;
-    Ok(())
+    ks.emit(s, DotLaunch::Stored(ctx.table.ks_dot, a))
 }
 
 /// Keys `[r0, r0 + r)` of `group` read in place (`ks_dot_key`: `a` regenerated from the seed, `b` dense / packed /
@@ -1257,13 +2178,13 @@ fn dot_key<W: DevWord, M: DevStrategy<W>>(
     while j < r0 + r {
         let len = tabs.run_len(j, r0 + r - j);
         let mut key = tabs.tab(j)?;
-        let hybrid = group.has_a && !group.needs_stage() && group.regen_digits < lv.ndig;
+        let hybrid = group.has_a && !group.stored && !group.needs_stage() && group.regen_digits < lv.ndig;
         if hybrid {
             key.nregen = group.regen_digits as i32;
         }
         let mut c = 0;
         while c < k {
-            let kk = (k - c).min(KEY_KMAX);
+            let kk = (k - c).min(split_kmax(KEY_KMAX));
             let at = |p: *const c_void, stride: u64| (p as *const W).wrapping_add(c * stride as usize) as *const c_void;
             // KS_SUM: every run of keys sums into rotation 0's output, the runs after the first onto it
             let sum = io.c0_mode & pc_kernels::KS_SUM != 0;
@@ -1298,8 +2219,8 @@ fn dot_key<W: DevWord, M: DevStrategy<W>>(
                 nrows: nrows as i32,
             };
             let ka = KsKeyArgs { ks: a, key };
-            // SAFETY: as `dot`; the key tables (seed pointers, stored `b`) were built at setup from live keys
-            launch_result("ks_dot_key", unsafe { (ctx.table.ks_dot_key)(&ka, s.raw()) })?;
+            // as `dot`; the key tables (seed pointers, stored `b`) were built at setup from live keys
+            ks.emit(s, DotLaunch::Key(ctx.table.ks_dot_key, ka))?;
             c += kk;
         }
         j += len;
@@ -1381,7 +2302,7 @@ pub fn dot_regen_ex<W: DevWord, M: DevStrategy<W>>(
     }
     let mut c = 0;
     while c < k {
-        let kk = (k - c).min(REGEN_KMAX);
+        let kk = (k - c).min(split_kmax(REGEN_KMAX));
         let at = |p: *const c_void, stride: u64| (p as *const W).wrapping_add(c * stride as usize) as *const c_void;
         let out = at(io.out, io.out_ct_stride);
         let ks_args = KsArgs {
@@ -1434,7 +2355,60 @@ fn md_intt<W: DevWord, M: DevStrategy<W>>(
     k: usize,
     src: Option<ntt::Src>,
 ) -> Result<()> {
+    if let Some((rows, scale)) = &lv.md_live {
+        let (rows, scale) = md_live_rows::<W>(rows, scale);
+        let src = src.map(|v| ntt::Src { soff: rows.roff.dptr(), ..v });
+        return ntt::inverse_rows_within_scaled(ctx, s, &mut x.buf, rows, 2 * k * lv.kp, 2 * k * ctx.lay.rows(), src, scale);
+    }
     ntt::inverse_k_scaled(ctx, s, x, Span::P, Parts::Both, k, src, plans.md_scale_ptrs::<W>(lv))
+}
+
+/// `LevelPlan::md_live`'s rows with its scale pointers.
+#[allow(clippy::type_complexity)]
+fn md_live_rows<'b, 'a, W: DevWord>(rows: &'b RowList<'a>, scale: &ConstBuf<'_, u8>) -> (&'b RowList<'a>, (*const c_void, *const c_void)) {
+    let v = scale.vptr();
+    (rows, (v, (v as *const W).wrapping_add(rows.len()) as *const c_void))
+}
+
+/// Whether the ModDown of `k` ciphertexts at `top` may run in one launch (`md_one`).
+pub(crate) fn md_one_on<W: DevWord, M: DevStrategy<W>>(ctx: &Context<'_, W, M>, lv: &LevelPlan<'_>, k: usize, top: usize) -> bool {
+    (lv.md_live.is_some() || lv.kp == ctx.lay.kp) && ntt::one_launch(ctx, false, 2 * k, lv.kp, top + 1)
+}
+
+/// A whole ModDown, INTT of x's special rows to the NTT of the conversion's rows (`epi`: its last step), in one launch;
+/// false: not launched. Its conversion is `plan` (jobs `[c][part]`, as the level's). x's special rows are left as they were.
+#[allow(clippy::too_many_arguments)]
+fn md_one<W: DevWord, M: DevStrategy<W>>(
+    ctx: &Context<'_, W, M>,
+    s: &Stream<Compute>,
+    plans: &KsPlans<'_>,
+    lv: &LevelPlan<'_>,
+    plan: &BconvPlan<'_>,
+    x: &mut CtBuf<'_, Compute, W>,
+    conv: &mut CtBuf<'_, Compute, W>,
+    k: usize,
+    top: usize,
+    src: Option<ntt::Src>,
+    epi: Option<ntt::Epi>,
+) -> Result<bool> {
+    if !md_one_on(ctx, lv, k, top) {
+        return Ok(false);
+    }
+    let (from, scale) = match &lv.md_live {
+        Some((rows, scale)) => {
+            let (rows, scale) = md_live_rows::<W>(rows, scale);
+            (rows.first(2 * k * lv.kp), scale)
+        }
+        None => {
+            // any launch start serves the scale table: it is periodic in the special rows (`inverse_k_scaled`)
+            let (e, n) = ctx.rows.by_ct(Span::P, k)?;
+            (ctx.rows.rows_at(e, n)?, plans.md_scale_ptrs::<W>(lv))
+        }
+    };
+    let (e, n) = ctx.rows.by_ct(Span::Q { top }, k)?;
+    let to = ctx.rows.rows_at(e, n)?;
+    let src = src.map(|v| ntt::Src { soff: from.0, ..v });
+    ntt::conv_ntt(ctx, s, (x.buf.vptr_mut(), from), src, Some(scale), ntt::Mid::Conv(plan), (conv.buf.vptr_mut(), to), epi, 2 * k)
 }
 
 /// First half of ModDown on the first `k` ciphertexts of `x` (both parts): INTT of x's special rows (in place),
@@ -1452,6 +2426,9 @@ pub fn moddown_conv<W: DevWord, M: DevStrategy<W>>(
     check_cts(x, 0, k, "ks moddown")?;
     check_cts(conv, 0, k, "ks moddown")?;
     let lv = plans.level(top)?;
+    if md_one(ctx, s, plans, lv, &lv.moddown, x, conv, k, top, None, None)? {
+        return Ok(());
+    }
     md_intt(ctx, s, plans, lv, x, k, None)?;
     lv.moddown.run_prefix(ctx, s, &x.buf, 0, &mut conv.buf, 0, 2 * k)?;
     ntt::transform_k(ctx, s, Dir::Forward, conv, Span::Q { top }, Parts::Both, k)?;
@@ -1490,6 +2467,9 @@ pub fn moddown_conv_with<W: DevWord, M: DevStrategy<W>>(
     if lv.kp != ctx.lay.kp {
         return Err(shape("ks moddown", format!("an exact conversion over all {} special primes at a level over {}", ctx.lay.kp, lv.kp)));
     }
+    if md_one(ctx, s, plans, lv, plan, x, conv, k, top, None, None)? {
+        return Ok(());
+    }
     md_intt(ctx, s, plans, lv, x, k, None)?;
     plan.run_prefix(ctx, s, &x.buf, 0, &mut conv.buf, 0, 2 * k)?;
     ntt::transform_k(ctx, s, Dir::Forward, conv, Span::Q { top }, Parts::Both, k)?;
@@ -1506,12 +2486,15 @@ pub fn moddown_conv_j<W: DevWord, M: DevStrategy<W>>(
     conv: &mut CtBuf<'_, Compute, W>,
     k: usize,
     top: usize,
-    join: Option<&Event>,
+    join: Join<'_>,
 ) -> Result<()> {
-    moddown_conv(ctx, s, plans, x, conv, k, top)?;
-    if let Some(e) = join {
-        s.wait(e)?;
+    if join.late.is_empty() || md_one_on(ctx, plans.level(top)?, k, top) {
+        moddown_conv(ctx, s, plans, x, conv, k, top)?;
+        return join.wait(s, false);
     }
+    moddown_conv_coef(ctx, s, plans, x, conv, k, top)?;
+    join.wait(s, true)?;
+    ntt::transform_k(ctx, s, Dir::Forward, conv, Span::Q { top }, Parts::Both, k)?;
     Ok(())
 }
 
@@ -1527,12 +2510,30 @@ pub fn moddown_conv_coef<W: DevWord, M: DevStrategy<W>>(
     k: usize,
     top: usize,
 ) -> Result<()> {
+    moddown_conv_coef_with(ctx, s, plans, x, conv, k, top, None)
+}
+
+/// `moddown_conv_coef` over the conversion `plan` (None: the level's own).
+#[allow(clippy::too_many_arguments)]
+pub fn moddown_conv_coef_with<W: DevWord, M: DevStrategy<W>>(
+    ctx: &Context<'_, W, M>,
+    s: &Stream<Compute>,
+    plans: &KsPlans<'_>,
+    x: &mut CtBuf<'_, Compute, W>,
+    conv: &mut CtBuf<'_, Compute, W>,
+    k: usize,
+    top: usize,
+    plan: Option<&BconvPlan<'_>>,
+) -> Result<()> {
     plans.check_k(k)?;
     check_cts(x, 0, k, "ks moddown")?;
     check_cts(conv, 0, k, "ks moddown")?;
     let lv = plans.level(top)?;
+    if plan.is_some() && lv.kp != ctx.lay.kp {
+        return Err(shape("ks moddown", format!("a conversion over all {} special primes at a level over {}", ctx.lay.kp, lv.kp)));
+    }
     md_intt(ctx, s, plans, lv, x, k, None)?;
-    lv.moddown.run_prefix(ctx, s, &x.buf, 0, &mut conv.buf, 0, 2 * k)
+    plan.unwrap_or(&lv.moddown).run_prefix(ctx, s, &x.buf, 0, &mut conv.buf, 0, 2 * k)
 }
 
 /// The rest of `moddown_conv_coef`'s ModDown for ciphertexts `[c0, c0 + k)`: `out` (Some: k consecutive ciphertexts
@@ -1561,6 +2562,29 @@ pub fn moddown_conv_out<W: DevWord, M: DevStrategy<W>>(
         None => None,
     };
     ntt::forward_k_at(ctx, s, conv, c0, Span::Q { top }, Parts::Both, k, epi)
+}
+
+/// `moddown_conv_out` for ciphertexts `[c0, c0 + outs.len())` with one output view each, anywhere, in one NTT launch per
+/// pass. The same words.
+#[allow(clippy::too_many_arguments)]
+pub fn moddown_conv_each<W: DevWord, M: DevStrategy<W>>(
+    ctx: &Context<'_, W, M>,
+    s: &Stream<Compute>,
+    plans: &KsPlans<'_>,
+    x: &CtBuf<'_, Compute, W>,
+    conv: &mut CtBuf<'_, Compute, W>,
+    c0: usize,
+    outs: &[View],
+    top: usize,
+) -> Result<()> {
+    check_cts(x, c0, outs.len(), "ks moddown_conv_each")?;
+    let lv = plans.level(top)?;
+    for o in outs {
+        check_md_out(ctx, *o, MdOut::Set, "ks moddown_conv_each")?;
+    }
+    let [_, _, sc, scs] = level_scalars(ctx, lv);
+    let to: Vec<*mut c_void> = outs.iter().map(|o| o.base).collect();
+    ntt::forward_each(ctx, s, conv, c0, top, &to, View::of(x, c0).base, (sc, scs))
 }
 
 /// What a fused ModDown stores in its output view, md = (x - conv) P^-1 over Q rows 0..=top: `Set` out = md, `Add`
@@ -1612,7 +2636,7 @@ pub fn moddown_to<W: DevWord, M: DevStrategy<W>>(
     k: usize,
     top: usize,
 ) -> Result<()> {
-    moddown_to_j(ctx, s, plans, x, conv, out, mode, k, top, None)
+    moddown_to_j(ctx, s, plans, x, conv, out, mode, k, top, Join::NONE)
 }
 
 /// `moddown_to`, `s` waiting for `join` (a forked Q-row dot whose rows the epilogue reads) before the NTT.
@@ -1627,24 +2651,41 @@ pub fn moddown_to_j<W: DevWord, M: DevStrategy<W>>(
     mode: MdOut,
     k: usize,
     top: usize,
-    join: Option<&Event>,
+    join: Join<'_>,
 ) -> Result<()> {
     plans.check_k(k)?;
     check_cts(x, 0, k, "ks moddown")?;
     check_cts(conv, 0, k, "ks moddown")?;
     check_md_out(ctx, out, mode, "ks moddown_to")?;
     let lv = plans.level(top)?;
-    md_intt(ctx, s, plans, lv, x, k, None)?;
-    lv.moddown.run_prefix(ctx, s, &x.buf, 0, &mut conv.buf, 0, 2 * k)?;
     let [_, _, sc, scs] = level_scalars(ctx, lv);
     let (o, xv) = (out.base, x.buf.vptr());
     let epi = match mode.onto() {
         Some(d) => ntt::Epi::SubMulAcc { out: o, x: xv, s: sc, ss: scs, d },
         None => ntt::Epi::SubMul { out: o, x: xv, s: sc, ss: scs },
     };
-    if let Some(e) = join {
-        s.wait(e)?;
+    moddown_epi(ctx, s, plans, x, conv, epi, k, top, join)
+}
+
+/// `moddown_to_j` with any epilogue `epi` (its buffers the caller's to check): the ModDown's conversion transformed through it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn moddown_epi<W: DevWord, M: DevStrategy<W>>(ctx: &Context<'_, W, M>, s: &Stream<Compute>, plans: &KsPlans<'_>, x: &mut CtBuf<'_, Compute, W>, conv: &mut CtBuf<'_, Compute, W>, epi: ntt::Epi, k: usize, top: usize, mut join: Join<'_>) -> Result<()> {
+    plans.check_k(k)?;
+    check_cts(x, 0, k, "ks moddown")?;
+    check_cts(conv, 0, k, "ks moddown")?;
+    let lv = plans.level(top)?;
+    if md_one_on(ctx, lv, k, top) {
+        // the one launch reads the joined rows from its start
+        join.wait(s, false)?;
+        if md_one(ctx, s, plans, lv, &lv.moddown, x, conv, k, top, None, Some(epi))? {
+            return Ok(());
+        }
+        join.late.clear();
+        join.event = None;
     }
+    md_intt(ctx, s, plans, lv, x, k, None)?;
+    lv.moddown.run_prefix(ctx, s, &x.buf, 0, &mut conv.buf, 0, 2 * k)?;
+    join.wait(s, true)?;
     ntt::forward_k_epi(ctx, s, conv, Span::Q { top }, Parts::Both, k, epi)
 }
 
@@ -1667,7 +2708,7 @@ pub fn moddown_sum_to<W: DevWord, M: DevStrategy<W>>(
     k: usize,
     top: usize,
 ) -> Result<()> {
-    moddown_sum_to_j(ctx, s, plans, x, n, stride, conv, out, mode, k, top, None)
+    moddown_sum_to_j(ctx, s, plans, x, n, stride, conv, out, mode, k, top, Join::NONE)
 }
 
 /// `moddown_sum_to`, `s` waiting for `join` before the NTT (see `moddown_to_j`).
@@ -1684,7 +2725,7 @@ pub fn moddown_sum_to_j<W: DevWord, M: DevStrategy<W>>(
     mode: MdOut,
     k: usize,
     top: usize,
-    join: Option<&Event>,
+    mut join: Join<'_>,
 ) -> Result<()> {
     plans.check_k(k)?;
     check_cts(x, 0, (n - 1) * stride + k, "ks moddown_sum")?;
@@ -1696,16 +2737,22 @@ pub fn moddown_sum_to_j<W: DevWord, M: DevStrategy<W>>(
     let words = stride * lay.ct_words();
     let xb = x.buf.vptr();
     let src = ntt::Src { base: xb, soff: std::ptr::null(), n, stride: words };
-    md_intt(ctx, s, plans, lv, x, k, Some(src))?;
-    lv.moddown.run_prefix(ctx, s, &x.buf, 0, &mut conv.buf, 0, 2 * k)?;
     let [_, _, sc, scs] = level_scalars(ctx, lv);
     let epi = match d {
         Some(d) => ntt::Epi::SubMulAccSum { out: out.base, x: xb, n, stride: words, s: sc, ss: scs, d },
         None => ntt::Epi::SubMulSum { out: out.base, x: xb, n, stride: words, s: sc, ss: scs },
     };
-    if let Some(e) = join {
-        s.wait(e)?;
+    if md_one_on(ctx, lv, k, top) {
+        join.wait(s, false)?;
+        if md_one(ctx, s, plans, lv, &lv.moddown, x, conv, k, top, Some(src), Some(epi))? {
+            return Ok(());
+        }
+        join.late.clear();
+        join.event = None;
     }
+    md_intt(ctx, s, plans, lv, x, k, Some(src))?;
+    lv.moddown.run_prefix(ctx, s, &x.buf, 0, &mut conv.buf, 0, 2 * k)?;
+    join.wait(s, true)?;
     ntt::forward_k_epi(ctx, s, conv, Span::Q { top }, Parts::Both, k, epi)
 }
 
@@ -1810,3 +2857,38 @@ pub fn stage_key<W: DevWord, M: DevStrategy<W>>(
     Ok(())
 }
 
+#[cfg(test)]
+mod stored_band_tests {
+    use crate::keys::KskShape;
+    use pc_core::params::{Chain, ChainSpec};
+
+    /// The stored-key kernels' row rule (ks.cuh `key_row`, kskey::slot_of: Q ids at slot = id, special ids moved down by
+    /// nq - 1 - q_top) is `KskShape::slot_of` for every banded key and every StC input key over P'.
+    #[test]
+    fn stored_band_rows() {
+        let mut ps = 0;
+        for preset in ["n32", "n32a4", "n32sph"] {
+            let chain = Chain::generate(&ChainSpec::preset(preset).expect(preset)).expect(preset);
+            let nq = chain.q.len();
+            let mut shapes: Vec<KskShape> = (0..nq).map(|t| KskShape::banded(&chain, t).expect("band")).collect();
+            for t in 0..nq {
+                for kp in 1..=chain.p_sparse {
+                    if let Ok(s) = KskShape::stc_ps_kp(&chain, t, kp) {
+                        ps += 1;
+                        shapes.push(s);
+                    }
+                }
+            }
+            for sh in shapes {
+                let shift = nq - 1 - sh.q_top;
+                let mut slots: Vec<usize> = (0..=sh.q_top).collect();
+                slots.extend((nq..nq + sh.kp).map(|t| t - shift));
+                let want: Vec<usize> = (0..=sh.q_top).chain(nq..nq + sh.kp).map(|t| sh.slot_of(t).expect("held row")).collect();
+                assert_eq!(slots, want, "{preset} {sh:?}");
+                // the rows fill the digit: srows * N words apart
+                assert_eq!(slots, (0..sh.rows()).collect::<Vec<_>>(), "{preset} {sh:?}");
+            }
+        }
+        assert!(ps > 0);
+    }
+}

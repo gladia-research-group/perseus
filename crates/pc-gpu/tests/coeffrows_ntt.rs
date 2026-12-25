@@ -102,7 +102,7 @@ fn stored_ntt_rows_give_the_expanding_sums() -> Res<()> {
             ct: [std::ptr::null(); COEFF_MAXT],
             outs: [std::ptr::null_mut(); COEFF_MAXM],
             m: if m > 1 { m as i32 } else { 0 },
-            pad2: 0,
+            lazy: 0,
         };
         for k in 0..m.max(1) {
             if m > 1 {

@@ -19,7 +19,7 @@ use pc_gpu::limbs::MonomialTable;
 use pc_gpu::matmul::ccmm::{self, Ccmm, CcmmCfg};
 use pc_gpu::{Ct, CtBuf, MemPlan};
 use pc_program::bind::FinishStep;
-use pc_program::program::GRID_INPUTS;
+use pc_program::fleet::output_devices;
 use pc_program::replay::{copy_ct, FinishExec, RemoteLane};
 use pc_shadow::{CtMeta, Route};
 use pyo3::prelude::*;
@@ -237,19 +237,33 @@ impl CcmmRt {
             // device's conversions), then both local halves
             let h = NBIG / 2;
             let fr = far.as_deref_mut().ok_or_else(|| pc_gpu::Error::Shape { what: "ccmm service", msg: "no remote lane".into() })?;
+            // (PC_REMOTE_CHECK: what may be converted elsewhere)
+            let h0 = if fr.devices() > 2 { 1 } else { h };
             for (side, (xs, f)) in [(&mut self.a, fa), (&mut self.b, fb)].into_iter().enumerate() {
-                let m0 = xs[0].meta;
                 if check {
-                    for (j, x) in xs[h..NBIG].iter().enumerate() {
-                        op_stash.push((side * NBIG + h + j, x.meta, download_one(cx, x)?));
+                    for (j, x) in xs[h0..NBIG].iter().enumerate() {
+                        op_stash.push((side * NBIG + h0 + j, x.meta, download_one(cx, x)?));
                     }
                 }
-                fr.ccmm_operands_far(&cx.ex.compute, cx.sh, side, &mut xs[h..NBIG], &hi(f), check).map_err(|e| ctx_err("remote operand stc_high (kept)", &[m0], e))?;
+            }
+            let (ma, mb) = (self.a[0].meta, self.b[0].meta);
+            // three devices or more: every one converts its share
+            let dealt = fr.ccmm_operands_deal(&cx.ex.compute, cx.sh, [&mut self.a[..NBIG], &mut self.b[..NBIG]], [&hi(fa), &hi(fb)], check).map_err(|e| ctx_err("remote operand stc_high (dealt)", &[ma, mb], e))?;
+            if dealt.is_none() {
+                for (side, (xs, f)) in [(&mut self.a, fa), (&mut self.b, fb)].into_iter().enumerate() {
+                    let m0 = xs[0].meta;
+                    fr.ccmm_operands_far(&cx.ex.compute, cx.sh, side, &mut xs[h..NBIG], &hi(f), check).map_err(|e| ctx_err("remote operand stc_high (kept)", &[m0], e))?;
+                }
             }
             op_far = true;
+            let k = dealt.unwrap_or(h);
             for (xs, f) in [(&mut self.a, fa), (&mut self.b, fb)] {
                 let m0 = xs[0].meta;
-                Staged::stc_high(route, cx, &mut xs[..h], &hi(f)).map_err(|e| ctx_err("operand stc_high", &[m0], e))?;
+                Staged::stc_high(route, cx, &mut xs[..k], &hi(f)).map_err(|e| ctx_err("operand stc_high", &[m0], e))?;
+            }
+            if let Some(n) = dealt {
+                let fr = far.as_deref_mut().ok_or_else(|| pc_gpu::Error::Shape { what: "ccmm service", msg: "no remote lane".into() })?;
+                fr.ccmm_operands_dealt(&cx.ex.compute, n, [&self.a[..NBIG], &self.b[..NBIG]])?;
             }
         }
         for (side, (xs, f)) in [(&mut self.a, fa), (&mut self.b, fb)].into_iter().enumerate().filter(|_| !split) {
@@ -355,8 +369,16 @@ impl CcmmRt {
                 far.as_deref_mut().ok_or_else(|| pc_gpu::Error::Shape { what: "ccmm service", msg: "no remote lane".into() })?.ccmm_far_merge(g)?;
             }
             // the merged outputs a[g i] -> a[i] (buffer handles swap, no copy)
-            for i in 1..NBIG / g {
-                self.a.swap(i, g * i);
+            if ccmm_batch() > 1 && far.is_none() {
+                // PC_CCMM_BATCH: copied instead (a few limbs; a[i] was merged before a[g i]), so they lie back to back
+                for i in 1..NBIG / g {
+                    let (lo, hi) = self.a.split_at_mut(g * i);
+                    ccmm::leaf::clone_into(cx.ctx, &cx.ex.compute, &hi[0], &mut lo[i])?;
+                }
+            } else {
+                for i in 1..NBIG / g {
+                    self.a.swap(i, g * i);
+                }
             }
             NBIG / g
         } else {
@@ -432,7 +454,7 @@ impl CcmmRt {
                     }
                 }
             }
-            sinc_boot_scaled(cx, route, &st, &mut self.a[lo..mid], nf_split, factor)
+            sinc_boot_batched(cx, route, &st, &mut self.a[lo..mid], nf_split, factor)
                 .map_err(|e| ctx_err(&format!("SinCBoot outputs {lo}..{mid} (operand {m:?})"), &outs, e))?;
             if let (Some(lane), true) = (far.as_deref_mut(), !far_outs.is_empty()) {
                 lane.join(&cx.ex.compute)?;
@@ -477,38 +499,6 @@ impl CcmmRt {
     }
 }
 
-/// The device that refreshes each of a run's `n` CCMM outputs on `devs` devices (0 = the session's): as even a deal as
-/// the device's batch limit allows. Two devices: the last half on the second. More: a split product (PC_CCMM_SPLIT)
-/// leaves the last half of the outputs on the first helper, so this device and that one each keep the front of their
-/// half and the others take what is left of both.
-pub(crate) fn output_devices(n: usize, devs: usize) -> Vec<u8> {
-    let mut of = vec![0u8; n];
-    if devs < 2 || n < 2 {
-        return of;
-    }
-    if devs == 2 {
-        of[n - (n / 2).min(GRID_INPUTS)..].fill(1);
-        return of;
-    }
-    let quota: Vec<usize> = pc_gpu::matmul::pcmm::even_parts(n, devs);
-    let h = n - n / 2;
-    let q1 = quota[1].min(GRID_INPUTS).min(n - h);
-    of[h..h + q1].fill(1);
-    // (what the others' batch limit leaves over stays here)
-    let mut left = (quota[0]..h).chain(h + q1..n);
-    for (d, &q) in quota.iter().enumerate().skip(2) {
-        for i in left.by_ref().take(q.min(GRID_INPUTS)) {
-            of[i] = d as u8;
-        }
-    }
-    // an output no helper took, behind this device's range: the front of the run is this device's, so swap it there
-    while let Some(i) = (0..n).rev().find(|&i| of[i] == 0).filter(|&i| of[..i].iter().any(|&d| d != 0)) {
-        let j = of.iter().position(|&d| d != 0).unwrap_or(0);
-        of.swap(i, j);
-    }
-    of
-}
-
 /// `ccmm::sinc_boot` with the StC stage-0 transform scaled by `factor` (its plaintexts: exact, no extra level).
 impl CcmmRt {
     /// `PC_FINISH_PROFILE`: record phase event `i` on the compute lane.
@@ -524,6 +514,38 @@ impl CcmmRt {
 fn download_one(cx: &BtsCx<'_, 'static, W, M>, x: &Ct<'static, W>) -> pc_gpu::Result<[Vec<W>; 2]> {
     let rows: Vec<usize> = (0..=x.top(cx.ctx.shape)?).collect();
     Ok([x.buf.download_rows(&cx.ex.compute, 0, 0, &rows)?, x.buf.download_rows(&cx.ex.compute, 0, 1, &rows)?])
+}
+
+/// `PC_CCMM_BATCH=<n>` (2..=4; default off = one by one): the output refreshes of a matrix product run as batches of up to
+/// n (at most the route's `k_max`, the PCMM finish batch). The same words.
+fn ccmm_batch() -> usize {
+    static V: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PC_CCMM_BATCH").ok().and_then(|v| v.trim().parse::<usize>().ok()).filter(|n| (2..=4).contains(n)).unwrap_or(1))
+}
+
+/// `sinc_boot_scaled` in the batches `PC_CCMM_BATCH` allows: outputs back to back in memory, through a view of them.
+fn sinc_boot_batched(cx: &mut BtsCx<'_, 'static, W, M>, route: &StcFirstRoute<'static, W, M>, st: &BtsState, cts: &mut [Ct<'static, W>], nf_split: f64, factor: f64) -> pc_gpu::Result<()> {
+    let most = ccmm_batch().min(route.setup.k_max);
+    if most < 2 {
+        return sinc_boot_scaled(cx, route, st, cts, nf_split, factor);
+    }
+    for xs in cts.chunks_mut(most) {
+        // (the scales are restamped at the split)
+        let same = xs.iter().all(|x| CtMeta { nf: 0.0, ..x.meta } == CtMeta { nf: 0.0, ..xs[0].meta });
+        // SAFETY: the members are borrowed mutably here and used only through the view until it is dropped
+        let view = if same { unsafe { pc_gpu::ct::run_view(cx.ctx.lay, &xs.iter().collect::<Vec<_>>()) } } else { None };
+        static SAY: std::sync::Once = std::sync::Once::new();
+        SAY.call_once(|| eprintln!("[ccmm] output refreshes: batches of {most} (PC_CCMM_BATCH), first one {}", if view.is_some() { "in place" } else { "NOT back to back: one by one" }));
+        match view {
+            Some(mut v) => {
+                sinc_boot_scaled(cx, route, st, std::slice::from_mut(&mut v), nf_split, factor)?;
+                let m = v.meta;
+                xs.iter_mut().for_each(|x| x.meta = m);
+            }
+            None => sinc_boot_scaled(cx, route, st, xs, nf_split, factor)?,
+        }
+    }
+    Ok(())
 }
 
 fn sinc_boot_scaled(cx: &mut BtsCx<'_, 'static, W, M>, route: &StcFirstRoute<'static, W, M>, st: &BtsState, cts: &mut [Ct<'static, W>], nf_split: f64, factor: f64) -> pc_gpu::Result<()> {

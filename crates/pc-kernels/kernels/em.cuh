@@ -3,6 +3,7 @@
 // MulTableArgs, MulAddArgs). The composite rescale lives in rescale.cuh.
 #pragma once
 #include "arith.cuh"
+#include "tune.cuh"
 #include "chacha.cuh"
 
 namespace pc {
@@ -11,12 +12,14 @@ constexpr int BX = 256;
 
 template <class W, class MM, bool Y = false>
 __global__ void tensor(TensorArgs A, TensorYArgs B = {}) {
+    const DepScope dep;
     using Wd = WideOf<W>;
     const int row = blockIdx.y, c = blockIdx.z;
     const PrimeConst& q = A.pr[row];
     const W p = (W)q.p;
     const int i = (blockIdx.x * BX + threadIdx.x) * 4;
     Wd s0[4] = {0, 0, 0, 0}, s1[4] = {0, 0, 0, 0}, s2[4] = {0, 0, 0, 0};
+    dep.wait();
     for (int j = 0; j < A.npairs && j < 2; ++j) {
         const PolyRef& a = j ? A.a1 : A.a0;
         const PolyRef& b = j ? A.b1 : A.b0;
@@ -382,6 +385,7 @@ __global__ void __launch_bounds__(256, SEED_MINB) tensor_seeded(TensorSeededArgs
 
 template <class W>
 __global__ void md_epilogue(MdEpiArgs A) {
+    const DepScope dep;
     const int row = blockIdx.y, c = blockIdx.z >> 1, part = blockIdx.z & 1;
     const W p = (W)A.pr[row].p;
     const int i = (blockIdx.x * BX + threadIdx.x) * 4;
@@ -389,6 +393,7 @@ __global__ void md_epilogue(MdEpiArgs A) {
     const W bi = ((const W*)A.binv)[row], bis = ((const W*)A.binvs)[row];
     const W* k = (const W*)A.k;
     const W kk = k && part == 0 ? (k[row] >= p ? (W)(k[row] - p) : k[row]) : (W)0;
+    dep.wait();
     const V4<W> x = load4<W>(at<W>(A.x, c, part, row) + i), t = load4<W>(at<W>(A.t, c, part, row) + i), dv = load4<W>(d);
     W r[4];
 #pragma unroll
@@ -402,11 +407,13 @@ __global__ void md_epilogue(MdEpiArgs A) {
 
 template <class W>
 __global__ void md_epilogue_to(MdEpiToArgs B) {
+    const DepScope dep;
     const MdEpiArgs& A = B.m;
     const int row = blockIdx.y, c = blockIdx.z >> 1, part = blockIdx.z & 1;
     const W p = (W)A.pr[row].p;
     const int i = (blockIdx.x * BX + threadIdx.x) * 4;
     const W bi = ((const W*)A.binv)[row], bis = ((const W*)A.binvs)[row];
+    dep.wait();
     const V4<W> x = load4<W>(at<W>(A.x, c, part, row) + i), t = load4<W>(at<W>(A.t, c, part, row) + i), a = load4<W>(at<W>(B.a, c, part, row) + i);
     W r[4];
 #pragma unroll
@@ -419,10 +426,12 @@ __global__ void md_epilogue_to(MdEpiToArgs B) {
 
 template <class W, bool KADD>
 __global__ void wsum(WsumArgs A, const void* kc) {
+    const DepScope dep;
     const int row = blockIdx.y, c = blockIdx.z;
     const W p = (W)A.pr[row].p;
     const int i = (blockIdx.x * BX + threadIdx.x) * 4;
     W r0[4] = {0, 0, 0, 0}, r1[4] = {0, 0, 0, 0};
+    dep.wait();
     for (int j = 0; j < A.nsrc; ++j) {
         const W w = ((const W*)A.w)[j * A.rowstride + row], ws = ((const W*)A.ws)[j * A.rowstride + row];
         const V4<W> x0 = load4<W>(at<W>(A.src[j], c, 0, row) + i), x1 = load4<W>(at<W>(A.src[j], c, 1, row) + i);
@@ -444,6 +453,7 @@ __global__ void wsum(WsumArgs A, const void* kc) {
 
 template <class W>
 __global__ void wsum_multi(WsumMultiArgs A) {
+    const DepScope dep;
     const int row = blockIdx.y, c = blockIdx.z;
     const W p = (W)A.pr[row].p;
     const int i = (blockIdx.x * BX + threadIdx.x) * 4;
@@ -451,6 +461,7 @@ __global__ void wsum_multi(WsumMultiArgs A) {
     bool on[3];
 #pragma unroll
     for (int m = 0; m < 3; ++m) on[m] = m < A.nout && row < A.n[m];
+    dep.wait();
     for (int j = 0; j < A.nsrc; ++j) {
         const V4<W> x0 = load4<W>(at<W>(A.src[j], c, 0, row) + i), x1 = load4<W>(at<W>(A.src[j], c, 1, row) + i);
 #pragma unroll
@@ -495,32 +506,38 @@ __global__ void rescale_combine_to(RescaleCombineToArgs R) {
 
 template <class W>
 __global__ void add_const(AddConstArgs A) {
+    const DepScope dep;
     const int row = blockIdx.y, c = blockIdx.z;
     const W p = (W)A.pr[row].p;
     const int i = (blockIdx.x * BX + threadIdx.x) * 4;
     W* d = at<W>(A.x, c, 0, row) + i;
     const W k = ((const W*)A.k)[row];
     const W kr = k >= p ? (W)(k - p) : k;
+    dep.wait();
     const V4<W> x = load4<W>(d);
     store4<W>(d, add<W>(x.v[0], kr, p), add<W>(x.v[1], kr, p), add<W>(x.v[2], kr, p), add<W>(x.v[3], kr, p));
 }
 
 template <class W, class MM>
 __global__ void mul_table(MulTableArgs A) {
+    const DepScope dep;
     const int row = blockIdx.y, part = blockIdx.z & 1, cc = blockIdx.z >> 1;
     const PrimeConst& q = A.pr[row];
     const int i = (blockIdx.x * BX + threadIdx.x) * 4;
+    dep.wait();
     const V4<W> x = load4<W>(at<W>(A.in, cc, part, row) + i), t = load4<W>((const W*)A.t + (size_t)row * N + i);
     store4<W>(at<W>(A.out, cc, part, row) + i, MM::mul(x.v[0], t.v[0], q), MM::mul(x.v[1], t.v[1], q), MM::mul(x.v[2], t.v[2], q), MM::mul(x.v[3], t.v[3], q));
 }
 
 template <class W, class MM>
 __global__ void mul_add(MulAddArgs B) {
+    const DepScope dep;
     const MulTableArgs& A = B.m;
     const int row = blockIdx.y, part = blockIdx.z & 1, cc = blockIdx.z >> 1;
     const PrimeConst& q = A.pr[row];
     const W p = (W)q.p;
     const int i = (blockIdx.x * BX + threadIdx.x) * 4;
+    dep.wait();
     const V4<W> x = load4<W>(at<W>(A.in, cc, part, row) + i), t = load4<W>((const W*)A.t + (size_t)row * N + i);
     const V4<W> y = load4<W>(at<W>(B.y, cc, part, row) + i);
     W r[4];
@@ -579,18 +596,21 @@ __global__ void submul_many(SubMulManyArgs A) {
 
 template <class W, class MM>
 int tensor_l(const TensorArgs* a, cudaStream_t s) {
+    const DepLaunch dep(tune().dep & 4);
     tensor<W, MM><<<dim3(N / (4 * BX), a->n, a->K), BX, 0, s>>>(*a);
     return (int)cudaGetLastError();
 }
 template <class W, class MM>
 int tensor_y_l(const TensorYArgs* a, cudaStream_t s) {
     if (!a->c || !a->cs) return -1;
+    const DepLaunch dep(tune().dep & 4);
     tensor<W, MM, true><<<dim3(N / (4 * BX), a->t.n, a->t.K), BX, 0, s>>>(a->t, *a);
     return (int)cudaGetLastError();
 }
 template <class W>
 int wsum_multi_l(const WsumMultiArgs* a, cudaStream_t s) {
     if (a->nsrc < 1 || a->nsrc > 8 || a->nout < 1 || a->nout > 3) return -1;
+    const DepLaunch dep(tune().dep & 4);
     wsum_multi<W><<<dim3(N / (4 * BX), a->nmax, a->K), BX, 0, s>>>(*a);
     return (int)cudaGetLastError();
 }
@@ -635,23 +655,27 @@ int tensor_seeded_l(const TensorSeededArgs* a, cudaStream_t s) {
 }
 template <class W>
 int md_epilogue_l(const MdEpiArgs* a, cudaStream_t s) {
+    const DepLaunch dep(tune().dep & 4);
     md_epilogue<W><<<dim3(N / (4 * BX), a->n, 2 * a->K), BX, 0, s>>>(*a);
     return (int)cudaGetLastError();
 }
 template <class W>
 int md_epilogue_to_l(const MdEpiToArgs* a, cudaStream_t s) {
+    const DepLaunch dep(tune().dep & 4);
     md_epilogue_to<W><<<dim3(N / (4 * BX), a->m.n, 2 * a->m.K), BX, 0, s>>>(*a);
     return (int)cudaGetLastError();
 }
 template <class W>
 int wsum_l(const WsumArgs* a, cudaStream_t s) {
     if (a->nsrc > 8) return -1;
+    const DepLaunch dep(tune().dep & 4);
     wsum<W, false><<<dim3(N / (4 * BX), a->n, a->K), BX, 0, s>>>(*a, nullptr);
     return (int)cudaGetLastError();
 }
 template <class W>
 int wsum_k_l(const WsumKArgs* a, cudaStream_t s) {
     if (a->w.nsrc > 8 || !a->k) return -1;
+    const DepLaunch dep(tune().dep & 4);
     wsum<W, true><<<dim3(N / (4 * BX), a->w.n, a->w.K), BX, 0, s>>>(a->w, a->k);
     return (int)cudaGetLastError();
 }
@@ -662,12 +686,14 @@ int combine_to_l(const RescaleCombineToArgs* a, cudaStream_t s) {
 }
 template <class W>
 int add_const_l(const AddConstArgs* a, cudaStream_t s) {
+    const DepLaunch dep(tune().dep & 4);
     add_const<W><<<dim3(N / (4 * BX), a->n, a->K), BX, 0, s>>>(*a);
     return (int)cudaGetLastError();
 }
 template <class W, class MM>
 int mul_add_l(const MulAddArgs* a, cudaStream_t s) {
     if (a->sub < 0 || a->sub > 2) return -1;
+    const DepLaunch dep(tune().dep & 4);
     mul_add<W, MM><<<dim3(N / (4 * BX), a->m.n, 2 * a->m.K), BX, 0, s>>>(*a);
     return (int)cudaGetLastError();
 }
@@ -685,6 +711,7 @@ int submul_many_l(const SubMulManyArgs* a, cudaStream_t s) {
 }
 template <class W, class MM>
 int mul_table_l(const MulTableArgs* a, cudaStream_t s) {
+    const DepLaunch dep(tune().dep & 4);
     mul_table<W, MM><<<dim3(N / (4 * BX), a->n, 2 * a->K), BX, 0, s>>>(*a);
     return (int)cudaGetLastError();
 }

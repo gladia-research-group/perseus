@@ -2,11 +2,16 @@
 //! packed to the instantiation's word size on upload.
 #![allow(dead_code)]
 use pc_cuda::{Arena, Compute, DBuf, Device, Stream};
+use std::cell::Cell;
 use std::ffi::c_void;
+
+/// Size of the arenas after the first.
+const GROW: usize = 1 << 30;
 
 pub struct Ctx<'a> {
     pub dev: &'a Device,
-    pub arena: &'a Arena,
+    /// the arena in use: `zeros` moves on to a new one when it is full (never freed: the checks end with the process)
+    pub arena: Cell<&'a Arena>,
     pub s: Stream<Compute>,
     /// word bytes of the instantiation under test
     pub wb: usize,
@@ -56,7 +61,14 @@ impl<'a> Ctx<'a> {
         self.zeros_wb(len, self.wb)
     }
     pub fn zeros_wb(&self, len: usize, wb: usize) -> Dev<'a> {
-        self.zeros_in(self.arena, len, wb)
+        let n = u32_words(len, wb);
+        let a = self.arena.get();
+        if a.used_bytes() + 2 * Arena::bytes_for::<u32>(n) > a.capacity() {
+            let next = Arena::new(self.dev, Arena::bytes_for::<u32>(n).max(GROW)).unwrap_or_else(|e| panic!("selftest: a further arena: {e}"));
+            println!("[selftest] arena of {} MiB full, going on in another of {} MiB", a.capacity() >> 20, next.capacity() >> 20);
+            self.arena.set(Box::leak(Box::new(next)));
+        }
+        self.zeros_in(self.arena.get(), len, wb)
     }
     /// zero-filled buffer carved from another arena (filled on this context's stream)
     pub fn zeros_in<'b>(&self, arena: &'b Arena, len: usize, wb: usize) -> Dev<'b> {
@@ -69,7 +81,9 @@ impl<'a> Ctx<'a> {
         self.up_wb(data, self.wb)
     }
     pub fn up_wb(&self, data: &[u64], wb: usize) -> Dev<'a> {
-        self.up_in(self.arena, data, wb)
+        let mut d = self.zeros_wb(data.len(), wb);
+        d.write(self, data);
+        d
     }
     pub fn up_in<'b>(&self, arena: &'b Arena, data: &[u64], wb: usize) -> Dev<'b> {
         let mut d = self.zeros_in(arena, data.len(), wb);

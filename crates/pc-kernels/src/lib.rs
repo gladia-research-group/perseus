@@ -12,6 +12,16 @@ pub use table::{table, Instance, TableError};
 extern "C" {
     /// PC_TL (diagnostic): `buf[idx]` = the device's %globaltimer (ns) when the launch on `stream` runs; 0 = launched.
     pub fn pc_stamp(buf: *mut u64, idx: i32, stream: *mut std::ffi::c_void) -> i32;
+    /// PC_PDL_STRICT (diagnostic): the next launch on `stream` is a plain one, whatever its launcher asked for.
+    pub fn pc_launch_plain_next(stream: *mut std::ffi::c_void);
+    /// u32 words of a conversion job's table for `nt` targets (kernels/bconv_table.cuh, PC_TUNE_BCONV_TAB).
+    pub fn pc_bconv_table_words(nt: i32) -> i64;
+    /// That table of the job whose pool words (u32) start at `job_pool`, `primes` by prime id, into `out`.
+    pub fn pc_bconv_table(job_pool: *const u32, ns: i32, nt: i32, exact: i32, prescaled: i32, primes: *const u64, out: *mut u32);
+    /// PC_FORK_SOLID: an empty plain launch, which starts when all before it on `stream` is complete.
+    pub fn pc_solid(stream: *mut std::ffi::c_void) -> i32;
+    /// PC_FORK_DELAY (a test): holds `stream` for `us` microseconds.
+    pub fn pc_spin(us: u32, stream: *mut std::ffi::c_void) -> i32;
     /// `n` u64 of mapped, portable pinned host memory (null on failure); never freed (a diagnostic's lifetime).
     pub fn pc_stamp_alloc(n: usize) -> *mut u64;
 }

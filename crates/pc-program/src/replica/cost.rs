@@ -13,11 +13,13 @@ pub(crate) fn cost<W: DevWord>(b: &Bound<'_, W>, i: usize) -> f64 {
         }
     }
     match &b.steps[i].op {
-        StepOp::Finish { f } => 11.7 * b.finishes.get(*f as usize).map_or(1, |fs| fs.outs.len().max(1)) as f64,
+        StepOp::Finish { f } => b.finishes.get(*f as usize).map_or(11.7, |fs| finish_ms(Some(&fs.desc), fs.ins.len(), fs.outs.len())),
         // a refresh: ~11.9 ms on the dense route (Llama's complex payloads), ~7.5 ms a single on the others, a complex
         // pair ~10 ms (5 per step)
         StepOp::Bootstrap { kind, .. } => match b.unit_of.get(i).filter(|&&u| u != NONE).map(|&u| &b.units[u as usize].kind) {
             Some(UnitKind::Pair { .. }) => 5.0,
+            // a dense batch placed whole: 7 % less a refresh than one by one (measured in pairs)
+            Some(UnitKind::Refresh { route, .. }) if prefill_cost() && super::batch_whole() => 0.93 * refresh_ms(route),
             _ if matches!(kind, RouteKind::Dense) => 11.9,
             _ => 7.5,
         },
@@ -42,14 +44,7 @@ pub(crate) fn cost<W: DevWord>(b: &Bound<'_, W>, i: usize) -> f64 {
 fn measured_cost<W: DevWord>(b: &Bound<'_, W>, i: usize) -> Option<f64> {
     let st = &b.steps[i];
     match &st.op {
-        StepOp::Bootstrap { kind, route, .. } if b.unit_of.get(i).is_none_or(|&u| u == NONE) => Some(match kind {
-            RouteKind::StcFirst if !route.real => 15.1 - 0.86 * f64::from(route.raise_drop),
-            RouteKind::StcFirst if route.raise_drop == 0 => 10.75,
-            RouteKind::StcFirst => 10.26 - 0.487 * f64::from(route.raise_drop),
-            RouteKind::Spru { .. } => 5.43 - 0.27 * f64::from(route.raise_drop),
-            RouteKind::Sparse(n) => (if *n <= 256 { 8.8 } else if *n <= 1024 { 9.36 } else { 15.2 }) - 0.467 * f64::from(route.raise_drop),
-            RouteKind::Dense => 13.5,
-        }),
+        StepOp::Bootstrap { route, .. } if b.unit_of.get(i).is_none_or(|&u| u == NONE) => Some(refresh_ms(route)),
         StepOp::CoeffSum { c } => {
             let n = b.coeff_sums.get(*c as usize).map_or(32, |c| c.ins.len()) as f64 / 32.0;
             Some(n * (0.03 + 0.0279 * (54.0 - f64::from(st.meta.level)).max(1.0)))
@@ -62,6 +57,44 @@ fn measured_cost<W: DevWord>(b: &Bound<'_, W>, i: usize) -> Option<f64> {
         StepOp::RotateSum { l, .. } => Some(key_switch_ms(st.meta.level) * (1.0 + 0.18 * b.step_lists.get(*l as usize).map_or(1, |v| v.len()) as f64)),
         StepOp::Mult | StepOp::Square | StepOp::MultRescale { .. } => Some(0.085 + 0.0035 * (42.0 - f64::from(st.meta.level)).max(0.0)),
         _ => None,
+    }
+}
+
+/// PC_REPLICA_COST=prefill (default off): finishes and shipped-order refreshes at a step profile of the Llama prefill
+/// (one RTX PRO 6000, the 23 December kernels) instead of the decode's averages.
+pub(crate) fn prefill_cost() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PC_REPLICA_COST").is_ok_and(|v| v.trim() == "prefill"))
+}
+
+/// A finish by its inputs and outputs (ms, n32, `prefill_cost`): a plaintext matmul's 56 outputs 478, 12 118, 8 of 28
+/// inputs 100; a ciphertext product's 8 outputs 111 to 135.
+pub(crate) fn finish_ms(desc: Option<&str>, ins: usize, outs: usize) -> f64 {
+    if !prefill_cost() {
+        return 11.7 * outs.max(1) as f64;
+    }
+    match desc.is_some_and(|d| d.contains("\"op\":\"ccmm\"") || d.contains("\"op\": \"ccmm\"")) {
+        true => 15.4 * outs as f64,
+        false => 1.2 * ins as f64 + 8.37 * outs.max(1) as f64,
+    }
+}
+
+/// One refresh by its route (ms, n32; `measured_cost`'s figures; the shipped order: a profile of the Llama prefill).
+pub(crate) fn refresh_ms(r: &pc_shadow::Route) -> f64 {
+    let d = f64::from(r.raise_drop);
+    match r.slots % 32768 {
+        _ if r.spru_h > 0 => 5.43 - 0.27 * d,
+        0 if !r.stc_first && !prefill_cost() => 13.5,
+        0 if !r.stc_first && r.real => 10.5,
+        0 if !r.stc_first => 12.08,
+        0 if !r.real => 15.1 - 0.86 * d,
+        0 if r.raise_drop == 0 => 10.75,
+        0 => 10.26 - 0.487 * d,
+        1..=256 => 8.8 - 0.467 * d,
+        257..=1024 => 9.36 - 0.467 * d,
+        1025..=4096 if prefill_cost() => 10.95,
+        1025..=4096 => 15.2 - 0.467 * d,
+        _ => 15.2 - 0.467 * d,
     }
 }
 

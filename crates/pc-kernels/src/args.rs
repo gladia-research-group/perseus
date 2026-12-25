@@ -6,7 +6,7 @@ use std::ffi::c_void;
 /// `cudaStream_t`
 pub type CudaStream = *mut c_void;
 
-pub const ABI: u32 = 32;
+pub const ABI: u32 = 36;
 // a layout change bumps both sides: the header's PC_KERNELS_ABI must equal ABI
 const _: () = assert!(ABI == crate::cuh_define(crate::ARGS_CUH, "PC_KERNELS_ABI"), "ABI != args.cuh PC_KERNELS_ABI");
 pub const LOG_N: u32 = 16;
@@ -83,7 +83,18 @@ pub struct NttArgs {
     pub xstride: u64,
     /// ABI 12: the rows epilogue 2 accumulates onto (word offsets of eout; null = eout itself).
     pub ed: *const c_void,
+    /// Grouped epilogue outputs (`erows` > 0): row i of the launch stores at `eouts[(erow0 + i) / erows]` + its word offset in
+    /// `base`, in place of `eout` + it.
+    pub eouts: [*mut c_void; NTT_EOUTS],
+    pub erows: i32,
+    pub erow0: i32,
 }
+
+/// `NttArgs::lazy | NTT_HALVES` (with lazy 2): `rprime[i] == rprime[i + nrows / 2]` for the first half of the rows, so a row pass
+/// may take the two together (PC_TUNE_NTT_PAIR). The words do not depend on it.
+pub const NTT_HALVES: i32 = 256;
+/// Outputs of a grouped forward epilogue (`NttArgs::eouts`).
+pub const NTT_EOUTS: usize = 8;
 
 /// Forward NTT epilogues (args.cuh NttArgs `epi`).
 pub mod ntt_epi {
@@ -93,6 +104,11 @@ pub mod ntt_epi {
     pub const SUB_MUL_ACC: i32 = 2;
     /// eout = ex es + v
     pub const MUL_ADD: i32 = 3;
+    /// MUL_ADD for at most `NTT_EOUTS / 2` ciphertexts with an x each: `eouts[NTT_EOUTS / 2 + c]` (`eouts[c]`: the outputs)
+    pub const MUL_ADD_EACH: i32 = 4;
+    /// eout = f (ed w + (ex - v) es) + k: w = `eouts[0]` (Shoup `eouts[1]`; null: 1), f = `xnum`, k = `eouts[2]` on the launch's
+    /// first `xstride` rows
+    pub const LIN: i32 = 5;
 }
 
 #[repr(C)]
@@ -126,6 +142,8 @@ pub struct BconvArgs {
     /// alone); the wide kernel ignores it.
     pub kind: i32,
     pub pad: i32,
+    /// ABI 35: host copy of the jobs for the short launches' kernel (`kernels/bconv_quick.cuh`); null: none.
+    pub hjobs: *const BconvJob,
 }
 
 /// Polynomials per `ew_many` launch (PC_EWM_MAX).
@@ -199,6 +217,13 @@ pub struct PtDotArgs {
 pub const KS_ACC: i32 = 4;
 /// `c0_mode | KS_SUM`: the K = 1 segment dot (u32) sums its R rotations into rotation 0's output (`ks_dot_seg`).
 pub const KS_SUM: i32 = 8;
+/// `c0_mode | KS_RIDE`: the dot runs beside the launch before it in its stream (no word in common) and ends after it.
+/// Scheduling only; not with `KS_ACC`, whose input is an earlier dot's output.
+pub const KS_RIDE: i32 = 16;
+/// `KsArgs::c0_mode` bit: a dot never launched dependent, the one before a riding dot (args.cuh).
+pub const KS_FENCE: i32 = 32;
+/// `KsArgs::c0_mode` bit: a dot on a stream another one joins by an event; it does not let a dependent launch start early (args.cuh).
+pub const KS_QUIET: i32 = 64;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -348,7 +373,7 @@ pub struct CtsArgs {
     pub ngrp: i32,
     pub nrows: i32,
     pub kmax: i32,
-    /// > 0: giant pair l of a launch at res + l * pair_cts cts (one K=1 launch of up to 4 giant steps); 0: G <= 2
+    /// > 0: giant pair l of a launch at res + l * pair_cts cts (one launch of up to 4 giant steps; K > 1: ct c at c * (giant steps of the pair) inside it); 0: G <= 2
     pub pair_cts: i32,
     /// ABI 20: non-null: baby 0 read from here as stored (extended rows, ct c at + c * ct_stride: a key-switched
     /// identity); null: (P c0, P c1) of x
@@ -639,6 +664,22 @@ pub struct RescaleArgs {
     pub ndrop: i32,
 }
 
+/// ABI 33: inverse transforms, a conversion (kind 0) or a rescale's correction (kind 1) and the forward transforms in one
+/// launch (args.cuh ConvNttArgs); -2: not taken.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ConvNttArgs {
+    pub inv: NttArgs,
+    pub fwd: NttArgs,
+    pub rs: RescaleArgs,
+    pub jobs: *const BconvJob,
+    pub pool: *const c_void,
+    pub kind: i32,
+    pub ns: i32,
+    pub nt: i32,
+    pub njobs: i32,
+}
+
 /// ABI 14: `rescale_fwd` = rescale_coef and the forward NTT of its rows in one pipeline (args.cuh RescaleNttArgs).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -849,7 +890,40 @@ pub struct CoeffArgs {
     /// m >= 2: m sums over the same terms, sum k's rows at rows\[k n ..\], its output at outs\[k\] (ABI 31)
     pub outs: [*mut c_void; COEFF_MAXM],
     pub m: i32,
-    pub pad2: i32,
+    /// as `NttArgs::lazy` (0 = the reduced butterflies; ABI 36)
+    pub lazy: i32,
+}
+
+/// Rows per `coeff_many` launch and its ops (args.cuh PC_COEFF_MAXR, PC_COEFF_SUM / EXPAND / DOT).
+pub const COEFF_MAXR: usize = 64;
+pub const COEFF_SUM: i32 = 0;
+pub const COEFF_STORE: i32 = 1;
+pub const COEFF_DOT: i32 = 2;
+/// `COEFF_SUM` by a caller whose consecutive launches never share a scratch.
+pub const COEFF_PIPE: i32 = 3;
+/// Bit 0 of a stored row's address: the row keeps the first N / 2 words of each limb, word N - 1 - i being word i.
+pub const COEFF_HALF: usize = 1;
+
+/// Several weight sums over the same terms, or their rows' expansion (args.cuh CoeffManyArgs, ABI 31).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CoeffManyArgs {
+    pub scratch: *mut c_void,
+    pub fw: *const c_void,
+    pub fws: *const c_void,
+    pub pr: *const PrimeConst,
+    pub overflow: *mut u64,
+    pub part_stride: u64,
+    pub scale: f64,
+    pub n: i32,
+    pub m: i32,
+    pub l: i32,
+    pub accumulate: i32,
+    pub lazy: i32,
+    pub op: i32,
+    pub rows: [*const c_void; COEFF_MAXR],
+    pub ct: [*const c_void; COEFF_MAXT],
+    pub outs: [*mut c_void; COEFF_MAXR],
 }
 
 /// SPRU extraction (args.cuh SpruExtractArgs).
@@ -906,9 +980,13 @@ pub struct KeyTab {
     pub bits: i32,
     pub q_top: i32,
     pub srows: i32,
-    /// digits below regenerate `a`, the rest read the resident dense `a` (`cts.ka` / `ks.ka`)
+    /// digits below regenerate `a`, the rest read the resident dense `a` (`cts.ka` / `ks.ka`); `KEY_STORED`
     pub nregen: i32,
 }
+
+/// `KeyTab::nregen`: no digit regenerates, dense `b` and `a` (`ks.kb` / `ks.ka`, `cts.kb` / `cts.ka`) are both read in
+/// the key's slot order, digits `srows * N` words apart (`key_digit_stride`): the stored-key kernels.
+pub const KEY_STORED: i32 = -1;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -922,6 +1000,71 @@ pub struct CtsRegenArgs {
 pub struct KsKeyArgs {
     pub ks: KsArgs,
     pub key: KeyTab,
+}
+
+/// `KsStepsArgs::steps` (args.cuh KS_STEP_*).
+pub mod ks_step {
+    pub const FIRST: i32 = 1;
+    pub const SLAB: i32 = 2;
+    pub const LAST: i32 = 4;
+    pub const MIDDLE: i32 = 8;
+    pub const MD: i32 = 16;
+    pub const ASK: i32 = 32;
+    pub const COLS: i32 = 64;
+    pub const ICOLS: i32 = 128;
+    pub const COL: i32 = 256;
+    pub const TILE: i32 = 512;
+}
+
+/// ABI 34: the pieces of a key switch as launches of their own (args.cuh KsStepsArgs); -2: not taken.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KsStepsArgs {
+    pub c: ConvNttArgs,
+    pub ks: KsKeyArgs,
+    pub md: NttArgs,
+    pub steps: i32,
+    /// Rows of the dot that leave for the ModDown with the special ones: from prime id `tops - 1` on; 0 = none (args.cuh)
+    pub tops: i32,
+}
+
+/// Most key switches one `ks_dot_pairs` launch sums (args.cuh PC_PAIRS_MAX).
+pub const PAIRS_MAX: usize = 16;
+
+/// One key switch of `KsPairsArgs`: the polynomial, its c0, its key and automorphism exponent.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KsPair {
+    pub c1: *const c_void,
+    pub c0: *const c_void,
+    pub kb: *const c_void,
+    pub ka: *const c_void,
+    pub seed: *const u32,
+    pub autok: u32,
+    /// `KeyTab::q_top` of this key.
+    pub q_top: i32,
+}
+
+/// Key switches of different polynomials under different keys summed into one extended ciphertext (args.cuh, ABI 32).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct KsPairsArgs {
+    pub pair: [KsPair; PAIRS_MAX],
+    pub modup: *const c_void,
+    pub out0: *mut c_void,
+    pub out1: *mut c_void,
+    pub rows: *const u32,
+    pub pmod: *const c_void,
+    pub pmods: *const c_void,
+    pub pr: *const PrimeConst,
+    pub mu_stride: u64,
+    pub key: KeyTab,
+    pub n: i32,
+    pub nq: i32,
+    pub nrows: i32,
+    pub acc: i32,
+    pub every: i32,
+    pub pad: i32,
 }
 
 /// PCMM op codes (args.cuh PcmmOp, ABI 5).
@@ -943,6 +1086,10 @@ pub mod pcmm_op {
     pub const PACK_C: i32 = 14;
     pub const ADD_BPK: i32 = 15;
     pub const COMPOSE: i32 = 16;
+    pub const KS_FWD: i32 = 17;
+    pub const KS_INV: i32 = 18;
+    pub const DIGITS7: i32 = 19;
+    pub const RECOMBINE7: i32 = 20;
 }
 
 /// One PCMM kernel launch (args.cuh PcmmArgs: per-op field meanings there).
@@ -1017,7 +1164,7 @@ pub struct CcmmArgs {
 zeroed_default!(
     SpruFftArgs, SpruScatterArgs, SpruExtractArgs, NttArgs, BconvArgs, EwArgs, PtDotArgs, KsArgs, EpiArgs, KsRegenArgs, KskExpandArgs, CtsArgs, TensorArgs, MdEpiArgs,
     WsumArgs, AddConstArgs, MulTableArgs, RescaleArgs, RescaleCombineArgs, AutomorphArgs, EncodeArgs, EncryptArgs, KskGenArgs, KskUnpackArgs, ModRaiseArgs, SmallIntTab, SmallIntArgs,
-    KeyTab, CtsRegenArgs, KsKeyArgs, PcmmArgs, CcmmArgs, WsumKArgs, RescaleCombineToArgs, MdEpiToArgs, SmallInt1Args, CoeffArgs, MulAddArgs,
+    KeyTab, CtsRegenArgs, KsKeyArgs, KsPair, KsPairsArgs, PcmmArgs, CcmmArgs, WsumKArgs, RescaleCombineToArgs, MdEpiToArgs, SmallInt1Args, CoeffArgs, CoeffManyArgs, MulAddArgs,
     RescaleNttArgs, MulAddNArgs, TensorYArgs, WsumMultiArgs, TfheArgs
 );
 
@@ -1141,6 +1288,14 @@ pub struct KernelTable {
     pub submul_many: Launch<SubMulManyArgs>,
     pub pack_split: Launch<PackSplitArgs>,
     pub pack_dot: Launch<PackDotArgs>,
+    /// ABI 31
+    pub coeff_many: Launch<CoeffManyArgs>,
+    /// ABI 32
+    pub ks_dot_pairs: Launch<KsPairsArgs>,
+    /// ABI 33
+    pub conv_ntt: Launch<ConvNttArgs>,
+    /// ABI 34
+    pub ks_steps: Launch<KsStepsArgs>,
 }
 
 // Sizes must equal the static_asserts in args.cuh.
@@ -1149,9 +1304,9 @@ const _: () = {
     assert!(size_of::<PrimeConst>() == 64);
     assert!(size_of::<RowSet>() == 16);
     assert!(size_of::<PolyRef>() == 24);
-    assert!(size_of::<NttArgs>() == 176);
+    assert!(size_of::<NttArgs>() == 248);
     assert!(size_of::<BconvJob>() == 32);
-    assert!(size_of::<BconvArgs>() == 56);
+    assert!(size_of::<BconvArgs>() == 64);
     assert!(size_of::<EwArgs>() == 128);
     assert!(size_of::<PtDotArgs>() == 128);
     assert!(size_of::<KsArgs>() == 176);
@@ -1171,7 +1326,9 @@ const _: () = {
     assert!(size_of::<AddConstArgs>() == 48);
     assert!(size_of::<MulTableArgs>() == 72);
     assert!(size_of::<RescaleArgs>() == 152);
-    assert!(size_of::<RescaleNttArgs>() == 328);
+    assert!(size_of::<RescaleNttArgs>() == 400);
+    assert!(size_of::<ConvNttArgs>() == 680);
+    assert!(size_of::<KsStepsArgs>() == 1152);
     assert!(size_of::<RescaleCombineArgs>() == 80);
     assert!(size_of::<AutomorphArgs>() == 112);
     assert!(size_of::<EncodeArgs>() == 80);
@@ -1190,7 +1347,8 @@ const _: () = {
     assert!(size_of::<PcmmArgs>() == 168);
     assert!(size_of::<CcmmArgs>() == 280);
     assert!(size_of::<SmallInt1Args>() == 56);
-    assert!(size_of::<KernelTable>() == 16 + 52 * 8);
+    assert!(size_of::<KernelTable>() == 16 + 56 * 8);
+    assert!(size_of::<KsPairsArgs>() == 48 * PAIRS_MAX + 128);
     assert!(size_of::<PackSplitArgs>() == 64);
     assert!(size_of::<PackDotArgs>() == 120);
     assert!(size_of::<EwManyArgs>() == 4 * EWM_MAX * 8 + 16);
@@ -1199,6 +1357,7 @@ const _: () = {
     assert!(size_of::<MulAddNArgs>() == 328);
     assert!(size_of::<TfheArgs>() == 32 + 6 * 8 + 16 + 64);
     assert!(size_of::<CoeffArgs>() == 88 + 16 * COEFF_MAXT + 8 * COEFF_MAXM);
+    assert!(size_of::<CoeffManyArgs>() == 80 + 16 * COEFF_MAXR + 8 * COEFF_MAXT);
     assert!(size_of::<MdEpiToArgs>() == 152);
     assert!(size_of::<RescaleCombineToArgs>() == 104);
 };

@@ -46,7 +46,11 @@ fn check(a: &PcmmArgs) -> i32 {
         pcmm_op::KS_MAC if a.i0 < 1 || a.i0 > 65535 => -1,
         pcmm_op::NTT | pcmm_op::INTT if a.n < 4096 || a.n % 4096 != 0 || a.count < 1 || a.count > 65535 => -1,
         pcmm_op::DIGITS if (a.i0 + 31) / 32 > 65535 => -1,
-        0..=16 => 0,
+        pcmm_op::KS_FWD if a.n != 4096 || a.i0 < 1 || a.i1 < 1 || a.i2 < 1 => -1,
+        pcmm_op::KS_INV if a.n != 4096 || a.i0 < 1 || a.i1 < 1 || a.count < 1 => -1,
+        pcmm_op::DIGITS7 if a.i0 % 64 != 0 || a.i1 % 4 != 0 || a.p[0] as u128 * a.p[1] as u128 > 1 << 56 => -1,
+        pcmm_op::RECOMBINE7 if a.i4 < 7 || a.i4 > 10 => -1,
+        0..=20 => 0,
         _ => -2,
     }
 }
@@ -55,7 +59,7 @@ pub extern "C" fn pcmm<W: Hw>(a: *const PcmmArgs, s: CudaStream) -> i32 {
     launch(a, s, check, run::<W>)
 }
 
-const OPS: [&str; 17] = ["pcmm.gather", "pcmm.scatter", "pcmm.in_rescale", "pcmm.lift", "pcmm.ks_digits", "pcmm.ks_mac", "pcmm.mod_down", "pcmm.add", "pcmm.ntt", "pcmm.intt", "pcmm.mlwe_a", "pcmm.mlwe_b", "pcmm.digits", "pcmm.recombine", "pcmm.pack_c", "pcmm.add_bpk", "pcmm.compose"];
+const OPS: [&str; 21] = ["pcmm.gather", "pcmm.scatter", "pcmm.in_rescale", "pcmm.lift", "pcmm.ks_digits", "pcmm.ks_mac", "pcmm.mod_down", "pcmm.add", "pcmm.ntt", "pcmm.intt", "pcmm.mlwe_a", "pcmm.mlwe_b", "pcmm.digits", "pcmm.recombine", "pcmm.pack_c", "pcmm.add_bpk", "pcmm.compose", "pcmm.ks_fwd", "pcmm.ks_inv", "pcmm.digits7", "pcmm.recombine7"];
 
 fn run<W: Hw>(a: &PcmmArgs) {
     let n = a.n as usize;
@@ -237,6 +241,68 @@ fn run<W: Hw>(a: &PcmmArgs) {
                 *o = rd(a.y, (pi * 16 + k % 16) * N1 + k / 16);
             }
         }),
+        pcmm_op::KS_FWD => {
+            let (outs, nl, g) = (a.i0 as usize, a.i1 as usize, a.i2 as usize);
+            par_for(nl.div_ceil(g) * outs * 3, a, |a, t| {
+                let (part, o, pi) = (t / (3 * outs), t / 3 % outs, t % 3);
+                let p = a.p[pi];
+                let (mut ra, mut rb, mut d) = (buf::<u32>(n), buf::<u32>(n), buf::<u32>(n));
+                for l in part * g..((part + 1) * g).min(nl) {
+                    for j in 0..2 {
+                        let q = a.p[j];
+                        let x = rows::<u32>(a.y, (j * outs * nl + o * nl + l) * n, n);
+                        for k in 0..n {
+                            d[k] = smod(centered(mulm(x[k], a.c[j], q, a.mu[j]) as u64, q), p);
+                        }
+                        ntt_polys(d.as_mut_ptr(), n, 1, rows::<u32>(a.tw, pi * n, n).as_ptr(), &a.p[pi..pi + 1], None, |_| 0);
+                        let kb = (((l * 2 + j) * 3 + pi) * 2) * n;
+                        crate::simd::mac_mod(&mut ra, &d, rows::<u32>(a.z, kb, n), p);
+                        crate::simd::mac_mod(&mut rb, &d, rows::<u32>(a.z, kb + n, n), p);
+                    }
+                }
+                rows_mut::<u32>(a.x, ((part * 6 + pi) * outs + o) * n, n).copy_from_slice(&ra);
+                rows_mut::<u32>(a.x, ((part * 6 + 3 + pi) * outs + o) * n, n).copy_from_slice(&rb);
+            });
+        }
+        pcmm_op::KS_INV => {
+            let (i0, np, count) = (a.i0 as usize, a.i1 as usize, a.count as usize);
+            par_for(count, a, |a, t| {
+                let p = a.p[t / i0 % 3];
+                let x = rows_mut::<u32>(a.x, t * n, n);
+                x.copy_from_slice(rows::<u32>(a.y, t * n, n));
+                for k in 1..np {
+                    for (o, &v) in x.iter_mut().zip(rows::<u32>(a.y, (k * count + t) * n, n)) {
+                        *o = crate::mm::addm(*o, v, p);
+                    }
+                }
+            });
+            ntt_polys(a.x as *mut u32, n, count, a.tw as *const u32, &a.p[..3], Some(&a.c[..3]), move |k| (k / i0) % 3);
+        }
+        pcmm_op::DIGITS7 => {
+            let (nr, nc) = (a.i0 as usize, a.i1 as usize);
+            par_for(nc, a, |a, c| {
+                let (p0, p1) = (a.p[0] as u64, a.p[1] as u64);
+                let mut d: [&mut [i8]; 7] = std::array::from_fn(|t| rows_mut::<i8>(a.x, (t * nc + c) * nr, nr));
+                for r in 0..nr {
+                    let (x0, x1) = (rd::<u32>(a.y, r * nc + c) as u64, rd::<u32>(a.y, (nr + r) * nc + c) as u64);
+                    let mut v = x0 + p0 * ((x1 + p1 - x0 % p1) % p1 * a.c[0] as u64 % p1) + 0x80808080808080;
+                    if v >> 56 != 0 {
+                        v -= p0 * p1;
+                    }
+                    for (t, d) in d.iter_mut().enumerate() {
+                        d[r] = ((v >> (8 * t)) as u8 ^ 0x80) as i8;
+                    }
+                }
+            });
+        }
+        pcmm_op::RECOMBINE7 => {
+            let (rc, off, rows_out, cols, e) = (a.i0 as usize, a.i1 as usize, a.i2 as usize, a.i3 as usize, a.i4 as usize);
+            par_for(rc * 2, a, |a, t| {
+                let (r, pi) = (t / 2, t % 2);
+                let g: Vec<&[i32]> = (0..e).map(|ee| rows::<i32>(a.y, (r * e + ee) * cols, cols)).collect();
+                crate::simd::horner256(rows_mut::<u32>(a.x, (pi * rows_out + off + r) * cols, cols), &g, a.p[pi]);
+            });
+        }
         _ => {}
     }
     crate::mm::op_prof(OPS.get(a.op as usize).copied().unwrap_or("?"), t0);

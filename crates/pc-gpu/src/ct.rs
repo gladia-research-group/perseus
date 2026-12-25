@@ -26,6 +26,20 @@ impl<'a, W: pc_cuda::Pod> Ct<'a, W> {
     }
 }
 
+/// Ciphertext `c` of the batch `x` as a single ciphertext in place, with the batch's metadata. None: no such member, or
+/// a buffer without both polynomials' full rows.
+///
+/// # Safety
+/// The view aliases `x`: the caller does not use `x` while it uses the view.
+pub unsafe fn member_view<'a, W: pc_cuda::Pod>(x: &Ct<'a, W>, c: usize) -> Option<Ct<'a, W>> {
+    let words = x.buf.lay.ct_words();
+    if c >= x.k() || x.buf.seeds || x.buf.packed || x.buf.buf.len() < (c + 1) * words {
+        return None;
+    }
+    let buf = pc_cuda::DBuf::from_raw((x.buf.buf.dptr() as *mut W).wrapping_add(c * words), words);
+    Some(Ct::new(x.meta, CtBuf { buf, k: 1, lay: x.buf.lay, seeds: false, packed: false }))
+}
+
 /// Single ciphertexts of layout `lay` that lie back to back in memory, member c one ciphertext past member c - 1
 /// (consecutive slots of one slab), as one `cs.len()`-ciphertext buffer with the first member's metadata: a K-batch
 /// reads or writes them in place instead of through a gather buffer. None when they do not.

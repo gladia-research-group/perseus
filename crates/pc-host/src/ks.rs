@@ -3,7 +3,7 @@
 // task per row (prime id); the digit loop accumulates lazily in the double word and reduces once, as the device.
 use crate::arith::{automorph_slot, Hw};
 use crate::expand::{expand_row, seed_at, TAG_KSKA};
-use crate::launch;
+use crate::{launch, launch_if};
 use crate::raw::{buf, el, par_for, Buf};
 use crate::simd::w as v;
 use pc_kernels::args::*;
@@ -150,7 +150,7 @@ fn row_id(a: &KsArgs, y: usize) -> usize {
 
 pub extern "C" fn ks_dot<W: Hw>(a: *const KsArgs, s: S) -> i32 {
     // the summed rotations (KS_SUM): ks_dot_key only, as the device
-    launch(a, s, |a| if a.c0_mode & KS_SUM != 0 { -3 } else if a.k > 8 { -1 } else { 0 }, |a| {
+    launch_if(a, s, |a| if a.c0_mode & KS_SUM != 0 { -3 } else if a.k > 8 { -1 } else { 0 }, |a| a.c0_mode & KS_FENCE == 0, |a| {
         let n = chunk::<W>();
         par_for(a.nrows as usize * (N / n), a, |a, task| {
             let (t, lo) = (row_id(a, task / (N / n)), task % (N / n) * n);
@@ -167,17 +167,25 @@ pub extern "C" fn ks_dot<W: Hw>(a: *const KsArgs, s: S) -> i32 {
     })
 }
 
+/// The row of a resident dense `a` that holds prime id `t`: the id, or the key's slot when its rows are stored in slot
+/// order (`KEY_STORED`).
+fn a_row(kt: &KeyTab, t: usize, slot: usize) -> usize {
+    if kt.nregen == KEY_STORED { slot } else { t }
+}
+
 pub extern "C" fn ks_dot_key<W: Hw>(a: *const KsKeyArgs, s: S) -> i32 {
     let bad = |g: &KsKeyArgs| {
         if g.key.bits < 0 || g.key.bits > 32 || (g.key.bits > 0 && W::BITS != 32) {
             -1
-        } else if g.ks.k > 4 {
+        } else if g.key.nregen == KEY_STORED && (g.key.bits != 0 || g.ks.kb.is_null() || g.ks.ka.is_null()) {
+            -1
+        } else if g.ks.k > if g.key.nregen == KEY_STORED { 8 } else { 4 } {
             -2
         } else {
             0
         }
     };
-    launch(a, s, bad, |g| {
+    launch_if(a, s, bad, |g| g.ks.c0_mode & KS_FENCE == 0, |g| {
         if g.ks.c0_mode & KS_SUM != 0 {
             return key_sum::<W>(g);
         }
@@ -195,7 +203,7 @@ pub extern "C" fn ks_dot_key<W: Hw>(a: *const KsKeyArgs, s: S) -> i32 {
                         a_chunk::<W>(&seed, d, p, lo, ar);
                     } else {
                         let ka = el::<*const std::ffi::c_void>(a.ka as _, r);
-                        ar.copy_from_slice(&row::<W>(ka, d * a.key_digit_stride as usize + t * N + lo)[..n]);
+                        ar.copy_from_slice(&row::<W>(ka, d * a.key_digit_stride as usize + a_row(kt, t, slot) * N + lo)[..n]);
                     }
                     b_chunk::<W>(kt, kb, d * kt.srows as usize + slot, lo, b);
                 });
@@ -217,7 +225,7 @@ fn key_dot<W: Hw>(g: &KsKeyArgs, t: usize, r: usize, lo: usize, n: usize) -> (Bu
             a_chunk::<W>(&seed, d, p, lo, ar);
         } else {
             let ka = el::<*const std::ffi::c_void>(a.ka as _, r);
-            ar.copy_from_slice(&row::<W>(ka, d * a.key_digit_stride as usize + t * N + lo)[..n]);
+            ar.copy_from_slice(&row::<W>(ka, d * a.key_digit_stride as usize + a_row(kt, t, slot) * N + lo)[..n]);
         }
         b_chunk::<W>(kt, kb, d * kt.srows as usize + slot, lo, b);
     })
@@ -261,6 +269,60 @@ fn key_sum<W: Hw>(g: &KsKeyArgs) {
                 }
             }
         }
+    })
+}
+
+/// ks_dot_pairs (kspairs.cuh): one-digit key switches of different polynomials under different keys, summed.
+pub extern "C" fn ks_dot_pairs<W: Hw>(a: *const KsPairsArgs, s: S) -> i32 {
+    let bad = |g: &KsPairsArgs| {
+        if W::BITS != 32 {
+            -3
+        } else if g.n < 1 || g.n as usize > PAIRS_MAX || g.every < 1 || g.nrows < 1 || g.key.bits < 0 || g.key.bits > 32 || (g.key.nregen == KEY_STORED && g.key.bits != 0) {
+            -1
+        } else {
+            0
+        }
+    };
+    launch(a, s, bad, |g| {
+        par_for(g.nrows as usize, g, |g, y| {
+            let t = el::<u32>(g.rows as _, y) as usize;
+            let q = prime(g.pr, t);
+            let p = W::from_u64(q.p);
+            let isq = (t as i32) < g.nq;
+            let (mut a0, mut a1) = (buf::<W>(N), buf::<W>(N));
+            a0.fill(W::default());
+            a1.fill(W::default());
+            let (mut b, mut ar) = (buf::<W>(N), buf::<W>(N));
+            for (r, x) in g.pair[..g.n as usize].iter().enumerate() {
+                let xr = if isq { row::<W>(x.c1, t * N) } else { row::<W>((g.modup as *const W).wrapping_add(r * g.mu_stride as usize) as _, t * N) };
+                let slot = slot_of(&KeyTab { q_top: x.q_top, ..g.key }, t, g.nq as usize);
+                b_chunk::<W>(&g.key, x.kb, slot, 0, &mut b);
+                if g.key.nregen == KEY_STORED {
+                    ar.copy_from_slice(row::<W>(x.ka, slot * N));
+                } else {
+                    a_chunk::<W>(&seed_at(x.seed), 0, q.p, 0, &mut ar);
+                }
+                let c0 = isq.then(|| row::<W>(x.c0, t * N));
+                for i in 0..N {
+                    let mut r0 = W::mul(xr[i], b[i], q);
+                    if let Some(c) = c0 {
+                        r0 = W::add(r0, W::mul_shoup(c[i], el::<W>(g.pmod, t), el::<W>(g.pmods, t), p), p);
+                    }
+                    let o = if x.autok == 1 { i } else { automorph_slot(x.autok, i as u32, LOG_N) as usize };
+                    a0[o] = W::add(a0[o], r0, p);
+                    a1[o] = W::add(a1[o], W::mul(xr[i], ar[i], q), p);
+                }
+            }
+            for (out, x) in [(g.out0, &a0), (g.out1, &a1)] {
+                // SAFETY: row t of the output
+                let o = unsafe { std::slice::from_raw_parts_mut((out as *mut W).add(t * N), N) };
+                if g.acc != 0 {
+                    v::add_rows::<W>(o, x, p);
+                } else {
+                    o.copy_from_slice(x);
+                }
+            }
+        })
     })
 }
 

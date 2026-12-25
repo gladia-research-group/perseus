@@ -15,6 +15,7 @@ fn main() {
         .flat_map(|a| ["-gencode".to_string(), format!("arch=compute_{a},code=sm_{a}")])
         .collect();
     assert!(!gencode.is_empty(), "PERSEUS_CORE_ARCH names no architecture");
+    let gencode05: Vec<String> = gencode.iter().map(|g| if g == "arch=compute_100,code=sm_100" { "arch=compute_100a,code=sm_100a".to_string() } else { g.clone() }).collect();
     let jobs: usize = std::env::var("PC_NVCC_JOBS").ok().and_then(|v| v.parse().ok()).unwrap_or(2).max(1);
     let out = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     let kdir = Path::new("kernels");
@@ -54,6 +55,13 @@ fn main() {
             }
         }
     }
+    // the launch hook (inst/launch.cu): the only object whose launch calls reach the CUDA runtime
+    tus.push(("launch".to_string(), "launch.cu".to_string(), Vec::new()));
+    // the tcgen05 conversion: sm_100a in place of sm_100
+    tus.push(("tc05".to_string(), "tc05.cu".to_string(), Vec::new()));
+    // the short launches' conversion
+    tus.push(("bconv_line".to_string(), "bconv_line.cu".to_string(), Vec::new()));
+    tus.push(("bconv_quick".to_string(), "bconv_quick.cu".to_string(), Vec::new()));
     // PC_TL's timestamp kernel (diagnostic)
     tus.push(("stamp".to_string(), "stamp.cu".to_string(), Vec::new()));
     let mut objs = Vec::new();
@@ -64,7 +72,7 @@ fn main() {
             let o = out.join(format!("{tu}.o"));
             let child = Command::new(&nvcc)
                 .args(["-O3", "-std=c++17", "-lineinfo", "--use_fast_math", "-Xcompiler", "-fPIC"])
-                .args(&gencode)
+                .args(if tu == "tc05" { &gencode05 } else { &gencode })
                 .args(defs)
                 .args(["-I", "kernels", "-c"])
                 .arg(&src)
@@ -77,6 +85,14 @@ fn main() {
         for (mut c, o, s) in kids {
             let st = c.wait().expect("nvcc wait");
             assert!(st.success(), "nvcc failed on {}", s.display());
+            if !o.ends_with("launch.o") {
+                let st = Command::new("objcopy")
+                    .args(["--redefine-sym", "__cudaLaunchKernel=pc_hook_launch", "--redefine-sym", "cudaLaunchKernelExC=pc_hook_launch_ex"])
+                    .arg(&o)
+                    .status()
+                    .expect("objcopy");
+                assert!(st.success(), "objcopy failed on {}", o.display());
+            }
             objs.push(o);
         }
     }

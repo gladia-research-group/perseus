@@ -402,7 +402,9 @@ impl PyProgram {
         let b = {
             let env = BindEnv { arena: dev.arena_static(), stream: &ex.compute, lay: dev.ctx.lay, keys: &*keys, stage, scalars: &scalars, streams: Some(&pl.streams) };
             let routes = pl.routes();
-            pc_program::bind::Bound::new_shared(&self.prog, &env, &routes, &dr).map_err(perr)?
+            let mut b = pc_program::bind::Bound::new_shared(&self.prog, &env, &routes, &dr).map_err(perr)?;
+            b.add_acc_srcs(dev.arena_static(), &ex.compute, &dev.ctx.lay, dev.ctx.shape).map_err(perr)?;
+            b
         };
         // the weight frame's content id: blocks of different program classes streaming the same linears share it
         let tag = if b.coeff_sums.is_empty() {

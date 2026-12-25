@@ -17,7 +17,7 @@ use crate::ntt::{self, Dir, RowList};
 use crate::poly::{CtBuf, Layout};
 use pc_core::modmul::{mulmod, shoup};
 use pc_cuda::{launch_result, Arena, Compute, ConstBuf, Lane, Stream};
-use pc_kernels::{EwArgs, PolyRef, RescaleArgs, RescaleCombineArgs, RescaleCombineToArgs, RescaleNttArgs, RowSet};
+use pc_kernels::{NTT_EOUTS, EwArgs, PolyRef, RescaleArgs, RescaleCombineArgs, RescaleCombineToArgs, RescaleNttArgs, RowSet};
 use std::ffi::c_void;
 
 /// Which rescale algorithm (a config choice; both produce identical words).
@@ -338,13 +338,6 @@ impl<'a, W: DevWord> Rescaler<'a, W> {
         let ct = self.comp.as_ref().ok_or_else(|| shape("rescale", "no composite tables (level unit != 2)"))?;
         let h = self.host[top].as_ref().ok_or_else(|| shape("rescale", format!("no composite drop from top {top}")))?;
         let tops = &self.intt2[top][k - 1];
-        match src {
-            Some(src) if self.ct_layout(src) => {
-                let from = ntt::Src { base: src.base, soff: tops.roff.dptr(), n: 1, stride: 0 };
-                ntt::transform_rows_prefix_ex(ctx, s, Dir::Inverse, &mut x.buf, tops, tops.len(), Some(from), None)?
-            }
-            _ => ntt::transform_rows(ctx, s, Dir::Inverse, &mut x.buf, tops)?,
-        }
         let (a, a_s) = ct.a.at(top)?;
         let (b, b_s) = ct.b.at(top)?;
         let (ca, cb, al, als) = match fold {
@@ -380,6 +373,16 @@ impl<'a, W: DevWord> Rescaler<'a, W> {
             ndrop: 2,
         };
         let new_top = top - 2;
+        if src.map_or(true, |v| self.ct_layout(v)) && self.one_launch(ctx, s, x, src, tops, args, &self.fwd_tmp[new_top][k - 1], al, als)? {
+            return Ok(());
+        }
+        match src {
+            Some(src) if self.ct_layout(src) => {
+                let from = ntt::Src { base: src.base, soff: tops.roff.dptr(), n: 1, stride: 0 };
+                ntt::transform_rows_prefix_ex(ctx, s, Dir::Inverse, &mut x.buf, tops, tops.len(), Some(from), None)?
+            }
+            _ => ntt::transform_rows(ctx, s, Dir::Inverse, &mut x.buf, tops)?,
+        }
         match src {
             Some(src) if !self.ct_layout(src) => {
                 // SAFETY: x (k cts) and tmp (k_max >= k cts) are distinct context-layout buffers, exclusively borrowed;
@@ -407,6 +410,117 @@ impl<'a, W: DevWord> Rescaler<'a, W> {
                 Ok(())
             }
         }
+    }
+
+    /// The most ciphertexts of a `rescale_each` launch sequence.
+    pub fn each_max(&self) -> usize {
+        self.k_max.min(NTT_EOUTS / 2)
+    }
+
+    /// `rescale_to` of several ciphertexts lying anywhere, one launch sequence for all of them and nothing gathered:
+    /// `outs[c]` = the rescale of `srcs[c]`, both one ciphertext of the context's layout, live top limb `top`; an output is its
+    /// own source or no source at all. `soff`: the first pass's source rows in units of N words from `from`, one entry per
+    /// dropped row (`each_rows`). The words of `rescale_to` one by one.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rescale_each<M: DevStrategy<W>>(
+        &mut self,
+        ctx: &Context<'_, W, M>,
+        s: &Stream<Compute>,
+        srcs: &[PolyRef],
+        outs: &[PolyRef],
+        (from, soff): (*const c_void, *const u32),
+        top: usize,
+        fold: Option<(&[u64], *const c_void, *const c_void)>,
+    ) -> Result<()> {
+        let (k, np) = (srcs.len(), self.lay.rows());
+        let two = ctx.chain.drop_at(top) == Some(2);
+        if k == 0 || k > self.each_max() || outs.len() != k || !self.one_pass_at(ctx, top) || srcs.iter().chain(outs).any(|r| !self.ct_layout(*r)) {
+            return Err(shape("rescale_each", format!("{k} sources, {} outputs at top {top}, at most {}", outs.len(), self.each_max())));
+        }
+        if outs.iter().enumerate().any(|(c, o)| srcs.iter().enumerate().any(|(d, x)| d != c && x.base == o.base) || outs[..c].iter().any(|x| x.base == o.base)) {
+            return Err(shape("rescale_each", "an output on another's source or output"));
+        }
+        let g = if two { 2 } else { 1 };
+        let new_top = top - g;
+        let tops = if two { &self.intt2[top][k - 1] } else { &self.intt1[top][k - 1] };
+        // the tops go to tmp's own top rows; nothing else of tmp is read before it is written
+        ntt::transform_rows_prefix_ex(ctx, s, Dir::Inverse, &mut self.tmp.buf, tops, tops.len(), Some(ntt::Src { base: from, soff, n: 1, stride: 0 }), None)?;
+        let ((a, a_s), (b, b_s), (al0, als0), qam, qbm, qinv_ab, c_ab) = if two {
+            let ct = self.comp.as_ref().ok_or_else(|| shape("rescale_each", "no composite tables (level unit != 2)"))?;
+            let h = self.host[top].as_ref().ok_or_else(|| shape("rescale_each", format!("no composite drop from top {top}")))?;
+            (ct.a.at(top)?, ct.b.at(top)?, ct.alpha.at(top)?, ct.qam.dptr_at(top * np)?, ct.qbm.dptr_at(top * np)?, h.qinv_ab, h.c_ab)
+        } else {
+            let nul = std::ptr::null();
+            (self.s_a.at(top)?, (nul, nul), self.s_alpha.at(top)?, self.s_qam.dptr_at(top * np)?, std::ptr::null(), 0, 0)
+        };
+        let q = &ctx.chain.q;
+        let (ca, cb, al, als) = match fold {
+            Some((c, v, vs)) => (c[top] % q[top], if two { c[top - 1] % q[top - 1] } else { 1 }, v, vs),
+            None => (1, 1, al0, als0),
+        };
+        if ca == 1 && cb != 1 {
+            return Err(shape("rescale_each", "c[top] == 1 with c[top-1] != 1: the kernel would skip the top scaling"));
+        }
+        let (tmp, qam, qbm) = (self.tmp.w(), qam as *const c_void, qbm as *const c_void);
+        let args = RescaleArgs { x: tmp, tmp, a, b, a_s, b_s, qam, qbm, pr: ctx.pr(), qinv_ab, c_ab, ca, cb, top: top as i32, nrows: (new_top + 1) as i32, k: k as i32, ndrop: g as i32 };
+        let mut at = [std::ptr::null_mut(); NTT_EOUTS];
+        for c in 0..k {
+            let biased = |r: &PolyRef| (r.base as *mut W).wrapping_sub(c * self.lay.ct_words()) as *mut c_void;
+            at[c] = biased(&outs[c]);
+            at[NTT_EOUTS / 2 + c] = biased(&srcs[c]);
+        }
+        let list = &self.fwd_tmp[new_top][k - 1];
+        let epi = ntt::Epi::MulAddEach { at, rows: list.len() / k, s: al, ss: als };
+        // SAFETY: tmp (k_max >= k cts) holds the tops in coefficient form and is exclusively borrowed; the kernels read a
+        // coefficient's two tops before they write its rows (x and tmp are the same rows there); the outputs are the caller's,
+        // each written where no other ciphertext of the launch is read
+        unsafe {
+            if two {
+                let ntt = ntt::forward_args(ctx, &mut self.tmp.buf, list, list.len(), Some(epi))?;
+                launch_result("rescale_fwd", (ctx.table.rescale_fwd)(&RescaleNttArgs { rs: args, ntt }, s.raw()))?;
+                return Ok(());
+            }
+            launch_result("rescale_coef", (ctx.table.rescale_coef)(&args, s.raw()))?;
+        }
+        ntt::transform_rows_prefix_ex(ctx, s, Dir::Forward, &mut self.tmp.buf, list, list.len(), None, Some(epi))
+    }
+
+    /// The source rows of `rescale_each`: (the lowest source's base, per dropped row its offset from there in units of N words).
+    /// None when a source is not a whole number of rows away.
+    pub fn each_rows<M: DevStrategy<W>>(&self, ctx: &Context<'_, W, M>, srcs: &[PolyRef], top: usize) -> Option<(*const c_void, Vec<u32>)> {
+        let (row, np) = (self.lay.n * std::mem::size_of::<W>(), self.lay.rows());
+        let g = ctx.chain.drop_at(top)?;
+        let lo = srcs.iter().map(|r| r.base as usize).min()?;
+        let mut v = Vec::with_capacity(2 * g * srcs.len());
+        for r in srcs {
+            let d = r.base as usize - lo;
+            if d % row != 0 {
+                return None;
+            }
+            for part in 0..2 {
+                for t in top + 1 - g..=top {
+                    v.push(u32::try_from(d / row + part * np + t).ok()?);
+                }
+            }
+        }
+        Some((lo as *const c_void, v))
+    }
+
+    /// The whole rescale of x (or of `src`, of the ciphertext layout) in one launch (`ntt::conv_ntt`, PC_TUNE_RS1): the
+    /// words of the separate launches in x's kept rows, its tops left as they were. `tops`, `kept`: the dropped rows and tmp's
+    /// kept rows, both by ciphertext and part. False: not launched.
+    #[allow(clippy::too_many_arguments)]
+    fn one_launch<M: DevStrategy<W>>(&self, ctx: &Context<'_, W, M>, s: &Stream<Compute>, x: &mut CtBuf<'_, Compute, W>, src: Option<PolyRef>, tops: &RowList<'_>, rs: RescaleArgs, kept: &RowList<'_>, al: *const c_void, als: *const c_void) -> Result<bool> {
+        let (jobs, n) = (2 * x.k, self.lay.n);
+        if !ntt::one_launch(ctx, true, jobs, tops.len() / jobs, kept.len() / jobs) || tops.span_limbs * n > x.buf.len() || kept.span_limbs * n > self.tmp.buf.len() {
+            return Ok(false);
+        }
+        let base = src.map(|r| r.base as *const c_void).unwrap_or(x.buf.vptr());
+        let from = ntt::Src { base, soff: tops.roff.dptr(), n: 1, stride: 0 };
+        let epi = ntt::Epi::MulAdd { out: x.buf.vptr_mut(), x: base, s: al, ss: als };
+        let inv = (x.buf.vptr_mut(), tops.first(tops.len()));
+        let fwd = (rs.tmp.base, kept.first(kept.len()));
+        ntt::conv_ntt(ctx, s, inv, Some(from), None, ntt::Mid::Rescale(rs), fwd, Some(epi), jobs)
     }
 
     fn single<M: DevStrategy<W>>(&mut self, ctx: &Context<'_, W, M>, s: &Stream<Compute>, x: &mut CtBuf<'_, Compute, W>, top: usize) -> Result<()> {
@@ -455,13 +569,6 @@ impl<'a, W: DevWord> Rescaler<'a, W> {
         let k = x.k;
         let np = self.lay.rows();
         let list = &self.intt1[top][k - 1];
-        match src {
-            Some(sv) => {
-                let from = ntt::Src { base: sv.base, soff: list.roff.dptr(), n: 1, stride: 0 };
-                ntt::transform_rows_prefix_ex(ctx, s, Dir::Inverse, &mut x.buf, list, list.len(), Some(from), None)?
-            }
-            None => ntt::transform_rows(ctx, s, Dir::Inverse, &mut x.buf, list)?,
-        }
         let (a, a_s) = self.s_a.at(top)?;
         let (ca, al, als) = match fold {
             Some((c, av, avs)) => (c[top] % ctx.chain.q[top], av, avs),
@@ -489,6 +596,16 @@ impl<'a, W: DevWord> Rescaler<'a, W> {
             k: k as i32,
             ndrop: 1,
         };
+        if self.one_launch(ctx, s, x, src, list, args, &self.fwd_tmp[top - 1][k - 1], al, als)? {
+            return Ok(());
+        }
+        match src {
+            Some(sv) => {
+                let from = ntt::Src { base: sv.base, soff: list.roff.dptr(), n: 1, stride: 0 };
+                ntt::transform_rows_prefix_ex(ctx, s, Dir::Inverse, &mut x.buf, list, list.len(), Some(from), None)?
+            }
+            None => ntt::transform_rows(ctx, s, Dir::Inverse, &mut x.buf, list)?,
+        }
         // SAFETY: as in `composite` (x's top row in coefficient form, written by the INTT above)
         launch_result("rescale_coef", unsafe { (ctx.table.rescale_coef)(&args, s.raw()) })?;
         let from = src.map(|r| r.base as *const c_void).unwrap_or(x.buf.vptr());

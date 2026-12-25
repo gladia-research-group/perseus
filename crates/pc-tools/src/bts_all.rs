@@ -3,6 +3,16 @@
 //!
 //!   pc-bench bts --all [--k 1,2,4,8] [--reps 10] [--routes dense,stcf,512,256,1] [--pair-members cf:amp,... --k 2]
 //!
+//! `plain<d>` (not in the default list): the prefill's shipped-order dense refreshes on their own `DenseRoute`
+//! at raise drop d (complex payload; five CtS stages at drops >= 1), then the K inputs once more
+//! with a correction factor each (`run_members`) against their single refreshes. `PC_BENCH_HALF=1` with route stcf, K > 1: the
+//! refresh from the split on K singles one by one and as one batch in place (`run_view`: `PC_CCMM_BATCH`).
+//!
+//! `stcf<d>` (not in the default list): `stcf` at raise drop d, CF 9, every such drop a variant of the one route;
+//! PC_BENCH_CTS_ALT=5: the plans' five CtS stages at drops >= 1; PC_EM_LOW (`EmLow::parse`): the second EvalMod series
+//! of the cut variants. `--grid` prints the error beside the exact sine too (`bend-free`); PC_BENCH_GRID_TOO=1: the grid,
+//! then the timing.
+//!
 //! One setup per K; every route's tables and `BtsWork` are carved between aligned arena offsets and must equal the
 //! MemPlan prediction. Per route and K, on K fresh inputs: `ref` (each alone), `eager` (one K-batch `Ct`), `batched`
 //! (`BtsBatch`), `graph` (`BtsGraphs`); device ms median of `reps` after 2 warm-ups; every output must equal its input's
@@ -60,7 +70,8 @@ struct Opts {
     /// key storage (`--keys dense|packed`): sessions run packed keys (no resident `a`: every key switch and every
     /// CtS baby regenerates it); default dense
     packed: bool,
-    /// `--grid cfs:amps`: decrypted bits of one refresh per route x CF x amplitude (no timing), over `--seeds` inputs
+    /// `--grid cfs:amps`: decrypted bits of one refresh per route x CF x amplitude (no timing), over `--seeds` inputs;
+    /// an amplitude `r<f>` (kept as -f) is f x 2^CF
     grid: Option<(Vec<u32>, Vec<f64>)>,
     seeds: usize,
     /// `--pair-members`: (CF, amplitude) of refresh-pair members (route stcf)
@@ -98,7 +109,7 @@ fn parse(a: &[String]) -> Res<Opts> {
             "--grid" => {
                 let (c, a) = v.split_once(':').ok_or("--grid cfs:amps")?;
                 let cfs = c.split(',').map(|x| x.parse()).collect::<std::result::Result<_, _>>()?;
-                let amps = a.split(',').map(|x| x.parse()).collect::<std::result::Result<_, _>>()?;
+                let amps = a.split(',').map(|x| x.strip_prefix('r').map_or_else(|| x.parse(), |r| r.parse().map(|v: f64| -v))).collect::<std::result::Result<_, _>>()?;
                 o.grid = Some((cfs, amps));
             }
             "--keys" => {
@@ -176,6 +187,11 @@ fn env_u32(knob: &str, default: u32) -> Res<u32> {
     }
 }
 
+/// `stcf<d>`: the raise drop d of an StC-first route name (`stcf` itself: None).
+fn stcf_drop(name: &str) -> Option<u32> {
+    name.strip_prefix("stcf").and_then(|d| d.parse().ok())
+}
+
 fn case(name: &str, n: usize, nq: usize, lean: bool, shape: pc_shadow::ChainShape) -> Res<RouteCase> {
     let n2 = (n / 2) as u32;
     // input levels: the dense ones two levels above the StC-first entry, SparseB at its deepest (the g0 inputs' top 5
@@ -194,6 +210,7 @@ fn case(name: &str, n: usize, nq: usize, lean: bool, shape: pc_shadow::ChainShap
         "dense" => RouteCase { route: Route { cf: Some(6), real: true, ..Route::dense() }, level: dense_lv, slots: n2, period: n / 2 },
         // StC-first, real payload, CF 13 (the shipped dense route and timing case)
         "stcf" => RouteCase { route: Route { cf: Some(13), real: true, stc_first: true, ..Route::dense() }, level: dense_lv, slots: n2, period: n / 2 },
+        s if stcf_drop(s).is_some() => RouteCase { route: Route { cf: Some(9), real: true, stc_first: true, raise_drop: stcf_drop(s).unwrap_or(0), ..Route::dense() }, level: dense_lv, slots: n2, period: n / 2 },
         // SparseB, raise drop 1 (PC_BENCH_DROP_SPARSE: another total drop), CF 6, input at top 5 (the g0 bootstrap
         // inputs' top)
         "512" | "256" => {
@@ -206,6 +223,7 @@ fn case(name: &str, n: usize, nq: usize, lean: bool, shape: pc_shadow::ChainShap
             let drop = env_u32("PC_BENCH_DROP_SPRU", 0)?;
             RouteCase { route: Route { slots: 1, spru_h: 64, raise_drop: drop, cf: Some(6), ..Route::dense() }, level: 26, slots: 1, period: 1 }
         }
+        o if o.starts_with("plain") => RouteCase { route: Route { cf: Some(2), raise_drop: o[5..].parse()?, ..Route::dense() }, level: dense_lv, slots: n2, period: n / 2 },
         o => return Err(format!("unknown route {o}").into()),
     })
 }
@@ -279,6 +297,12 @@ fn run(o: &Opts) -> Res<bool> {
             old_ms(&r.route).map(|x| format!("{x}")).unwrap_or_else(|| "-".into())
         );
     }
+    if pc_gpu::bts::evalmod::em_group() > 1 {
+        println!("[bts-all] PC_EM_GROUP={}: {} EvalMod products ran in batches", pc_gpu::bts::evalmod::em_group(), pc_gpu::bts::evalmod::em_grouped());
+    }
+    if pc_gpu::bts::evalmod::em_rs_group() > 1 {
+        println!("[bts-all] PC_EM_RS_GROUP={}: {} EvalMod rescales ran in batches", pc_gpu::bts::evalmod::em_rs_group(), pc_gpu::bts::evalmod::em_rs_grouped());
+    }
     println!("[bts-all] verdict: mismatches {bad}, MemPlan differences {mem_bad}");
     for (k, secs, n) in pc_host::profile() {
         println!("[bts-all] host kernel {k}: {secs:.3} s over {n} launches");
@@ -287,6 +311,16 @@ fn run(o: &Opts) -> Res<bool> {
 }
 
 #[allow(clippy::too_many_lines)]
+/// Bytes the level relinearization keys add to the dense + StC-first tables (every variant's EvalMod plans).
+fn stcf_level_bytes(plan: &StcFirstPlan, setup: &BtsSetup, st: &pc_core::scale::ScaleTables, levels: &[pc_gpu::keys::LevelRelinSpec]) -> pc_gpu::Result<usize> {
+    let mut b = 0;
+    for v in &plan.dense.variants {
+        let one = pc_gpu::bts::evalmod::EvalModPlan::<W>::level_table_bytes(&plan.dense.chain, st, v.em_in, plan.dense.em_of(v).0, plan.dense.em_of(v).1, setup.k_max, levels, setup.em_relin == KskSource::Cached)?;
+        b += (1 + setup.real as usize) * one;
+    }
+    Ok(b)
+}
+
 fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(String, usize, &'static str, usize, usize)>) -> Res<()> {
     let t0 = Instant::now();
     let chain = Chain::generate(&bench_spec()?)?;
@@ -310,12 +344,36 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
     if let Err(e) = crate::bts_stc_first::em_table_env(&mut setup) {
         return Err(e.to_string().into());
     }
+    let drops: BTreeSet<u32> = o.routes.iter().filter_map(|r| stcf_drop(r)).collect();
+    if !drops.is_empty() {
+        setup.raise_drops = drops.into_iter().chain((want("dense") || want("stcf")).then_some(0)).collect::<BTreeSet<u32>>().into_iter().collect();
+    }
+    setup.cts_alt_budget = env_u32("PC_BENCH_CTS_ALT", 0)?;
+    if let Ok(v) = std::env::var("PC_EM_LOW") {
+        if !v.is_empty() {
+            setup.em_low = Some(pc_gpu::bts::EmLow::parse(&v).ok_or("PC_EM_LOW=<w14|frozen|deg:da>[@drops]")?);
+        }
+    }
     let mut sf = StcFirstSetup::n32_shipped();
-    sf.cache_slots = 4;
+    sf.cache_slots = if setup.raise_drops.len() > 1 { 8 * setup.raise_drops.len() } else { 4 };
     // --pair-members: pairs up to the members' largest CF (above the reference CF: the pair's last stage at CF + 1)
     sf.pair_cf_max = o.pair_members.iter().map(|m| m.0).max();
     let plan = StcFirstPlan::new(&chain, &setup, &sf)?;
+    for v in &plan.dense.variants {
+        let (_, da) = plan.dense.em_of(v);
+        println!("[bts-all] variant drop {}: raise top {}, {} CtS stages, EvalMod {} ({da} double angles) top {} -> {} deg {}, nf 2^{:.9}", v.drop, v.raise_top, v.cts.len(), if v.low { "em_low" } else { "main" }, v.em_in.top, v.em_out.top, v.em_out.nl, v.em_out.nf.log2());
+    }
+    let plain = if o.routes.iter().any(|r| r.starts_with("plain")) {
+        let mut ps = BtsSetup { merge_s2d: false, stc_ps: 0, cts_alt_budget: 5, ..setup.clone() };
+        ps.raise_drops = o.routes.iter().filter_map(|r| r.strip_prefix("plain")).map(|d| d.parse()).collect::<std::result::Result<_, _>>()?;
+        Some(pc_gpu::bts::dense::DensePlan::new(&chain, &ps)?)
+    } else {
+        None
+    };
     let mut geoms: Vec<LtGeom> = Vec::new();
+    for v in plain.iter().flat_map(|p| &p.variants) {
+        geoms.extend(v.cts.iter().chain(&v.stc).chain(v.stc_real0.iter()).map(|h| h.geom));
+    }
     for v in &plan.dense.variants {
         geoms.extend(v.cts.iter().chain(&v.stc).map(|h| h.geom));
     }
@@ -371,11 +429,23 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
     let mut shapes: Vec<KskShape> = spec.keys(&chain)?.into_iter().map(|(_, s)| s).collect();
     shapes.extend(extra.keys(&chain)?.into_iter().map(|(_, s)| s));
     shapes.push(KskShape::bottom(&chain)?);
+    // PC_BENCH_LEVEL_KEYS=1: the session's level relinearization keys (PC_EM_LEVEL_KEYS; read by the fused EvalMod
+    // relinearization-rescales, PC_EM_FUSE_RESCALE=1; 14: pc-client LEVEL_RELIN_CAP)
+    let levels: Vec<pc_gpu::keys::LevelRelinSpec> = if std::env::var("PC_BENCH_LEVEL_KEYS").is_ok_and(|v| v == "1") {
+        (16..=46).step_by(2).filter_map(|t| pc_gpu::keys::level_relin_spec(&chain, t, 14)).collect()
+    } else {
+        Vec::new()
+    };
+    shapes.extend(levels.iter().map(|l| l.shape));
     shapes.sort();
     shapes.dedup();
     let layout = if o.packed { KskLayout::packed_for::<W>(&chain)? } else { KskLayout::Dense };
     mp.reserve("keys", spec.bytes::<W>(&chain, layout)? + extra.bytes::<W>(&chain, layout)?);
     mp.reserve("keygen", KeyGen::<W>::bytes(&lay, &shapes));
+    if !levels.is_empty() {
+        mp.reserve("keys.level", KeySet::<W>::relin_levels_bytes(&levels, layout, n));
+        mp.reserve("keygen.level", KeyGen::<W>::levels_bytes(&lay, levels.len()));
+    }
     mp.reserve("secret", 2 * DevSecret::<W>::bytes(&lay));
     mp.reserve("encrypt", Encryptor::<W>::bytes(&lay, false));
     mp.reserve("decrypt", Decryptor::<W>::bytes(&lay, chain.level_unit, 1));
@@ -388,13 +458,13 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
     // predictions: route tables and each route's own work shape
     let (sf_req, sf_shape) = plan.mem::<W>()?;
     let mut pred: Vec<(String, &'static str, usize)> = Vec::new();
-    pred.push(("dense+stcf".into(), "tables", sf_req.total()));
+    pred.push(("dense+stcf".into(), "tables", sf_req.total() + stcf_level_bytes(&plan, &setup, &st_tab, &levels)?));
     pred.push(("dense+stcf".into(), "bts.work", BtsWork::<W>::bytes(&lay, sf_shape)));
     let mut sb_shapes = Vec::new();
     pred.push(("sparse".into(), "tails", SparseBPrecomp::<W>::tails_bytes(&chain, &st_tab, &lay, &sb_cfgs)?));
     for c in &sb_cfgs {
         let (b, ws) = SparseBPrecomp::<W>::bytes(&chain, &st_tab, &lay, c)?;
-        pred.push((c.slots.to_string(), "tables", b + EncapsKeys::bytes() + Pow2::<W>::bytes(lay.rows())));
+        pred.push((c.slots.to_string(), "tables", b + EncapsKeys::bytes() + Pow2::<W>::bytes(lay.rows()) + SparseBPrecomp::<W>::level_table_bytes(&chain, &st_tab, c, &levels)?));
         pred.push((c.slots.to_string(), "bts.work", BtsWork::<W>::bytes(&lay, ws)));
         sb_shapes.push(ws);
     }
@@ -402,6 +472,11 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
     if want("1") {
         pred.push(("1".into(), "tables", Spru::<W>::bytes(&lay, &scfg, &chain)? + Spru::<W>::bind_bytes(&scfg, n)));
         pred.push(("1".into(), "bts.work", BtsWork::<W>::bytes(&lay, spru_shape)));
+    }
+    let plain_mem = plain.as_ref().map(|p| p.mem::<W>()).transpose()?;
+    if let Some((r, w)) = &plain_mem {
+        pred.push(("plain".into(), "tables", r.total()));
+        pred.push(("plain".into(), "bts.work", BtsWork::<W>::bytes(&lay, *w)));
     }
     pred.push(("all".into(), "bts.batch", BtsGraphs::<W>::bytes(&lay, kb)));
     for (_, sec, b) in &pred {
@@ -426,6 +501,7 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
     }
     let mut keys = KeySet::<W>::carve(&arena, &chain, &spec, layout)?;
     keys.carve_extra(&arena, &chain, &extra)?;
+    keys.carve_relin_levels(&arena, &levels)?;
     let mut prng = test_prng(0x6d);
     let sk = SecretKey::sample(&mut prng, n)?;
     let mut sec = DevSecret::<W>::carve(&arena, lay)?;
@@ -440,6 +516,14 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
     let mut prng_x = test_prng(0x6e);
     for k in keys.rots_ps.values_mut().chain(keys.sparse_rots.values_mut()) {
         kg.generate(&ctx, &mut ex, &sec, k, &mut prng_x)?;
+    }
+    if !levels.is_empty() {
+        let mut prng_l = test_prng(0x6f);
+        kg.add_levels(&arena, &ex.compute, &chain, &levels)?;
+        for l in &levels {
+            let k = &mut keys.relin_levels.get_mut(&l.top).ok_or("level key not carved")?.1;
+            kg.generate_level(&ctx, &mut ex, &sec, k, l.top, &mut prng_l)?;
+        }
     }
     ex.sync_compute()?;
     println!("[bts-all] keygen {} keys in {:.1} s (+{nextra} extra)", tk.keys, tk.total);
@@ -468,7 +552,7 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
             println!("[bts-all]   LT top {} width {} geom {:?}: carved {c} predicted {p} {}", h.top, h.width, h.geom, if c == p { "" } else { "<-" });
         }
         for (v, h) in sfr.variants.iter().zip(&plan.dense.variants) {
-            let em_p = pc_gpu::bts::evalmod::EvalModPlan::<W>::table_bytes(&st_tab, &lay, h.em_in, &plan.dense.ps, setup.evalmod_da_its, kb)?;
+            let em_p = pc_gpu::bts::evalmod::EvalModPlan::<W>::table_bytes(&st_tab, &lay, h.em_in, plan.dense.em_of(h).0, plan.dense.em_of(h).1, kb)?;
             println!("[bts-all]   drop {}: EvalMod carved {} / real {:?} vs predicted {em_p}", h.drop, v.em.bytes(), v.em_real.as_ref().map(|e| e.bytes()));
         }
     }
@@ -505,6 +589,15 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
         spru_work = Some(BtsWork::<W>::new(&arena, lay, spru_shape)?);
         carved.push(mark(&arena) - u);
     }
+    let mut plain_route = None;
+    if let (Some(p), Some((_, w))) = (&plain, &plain_mem) {
+        let u = mark(&arena);
+        let r = p.build(&arena, &ex.compute, &ctx, &keys, stage)?;
+        carved.push(mark(&arena) - u);
+        let u = mark(&arena);
+        plain_route = Some((r, BtsWork::<W>::new(&arena, lay, *w)?));
+        carved.push(mark(&arena) - u);
+    }
     let u = mark(&arena);
     let mut graphs = BtsGraphs::<W>::new(&arena, lay, kb, 64)?;
     carved.push(mark(&arena) - u);
@@ -523,10 +616,14 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
     for name in &o.routes {
         let c = case(name, n, nq, chain.lone_top().is_some(), ctx.shape)?;
         let (route, work, locks): (&dyn BtsRoute<'_, W, M>, &mut BtsWork<'_, W>, Vec<&dyn CaptureLock>) = match name.as_str() {
-            "dense" | "stcf" => (&sfr, &mut sf_work, sfr.last.iter().map(|l| l as &dyn CaptureLock).collect()),
+            r if matches!(r, "dense" | "stcf") || stcf_drop(r).is_some() => (&sfr, &mut sf_work, sfr.last.iter().map(|l| l as &dyn CaptureLock).collect()),
             "512" | "256" => {
                 let i = sbs.iter().position(|&s| s.to_string() == *name).ok_or("route not built")?;
                 (&sb_routes[i], &mut sb_works[i], vec![])
+            }
+            p if p.starts_with("plain") => {
+                let (r, w) = plain_route.as_mut().ok_or("plain route not built")?;
+                (&*r, w, vec![])
             }
             "1" => (spru_route.as_ref().ok_or("spru not built")?, spru_work.as_mut().ok_or("spru work")?, vec![]),
             o => return Err(format!("route {o}").into()),
@@ -538,7 +635,10 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
             // relative to the input's max; rms: of the real-part error; min and mean over the seeds
             for &amp in amps {
                 for &cf in cfs {
+                    let amp = if amp < 0.0 { -amp * (cf as f64).exp2() } else { amp };
                     let (mut bits, mut bits_r) = (vec![], vec![]);
+                    // over every seed: the largest and the mean square absolute error beside the exact sine of the input
+                    let (mut fmax, mut fsq, mut fbad) = (0f64, 0f64, 0f64);
                     let mut lv = 0;
                     for seed in 0..o.seeds {
                         let mut meta = CtMeta::new(c.level, 1).with_nf(sf_);
@@ -561,13 +661,22 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
                         let er = (out.iter().zip(&v).map(|(x, y)| (x.re - y.re).powi(2)).sum::<f64>() / v.len() as f64).sqrt() / a;
                         bits.push(-e.log2());
                         bits_r.push(-er.log2());
+                        let p = (cf as f64).exp2() / std::f64::consts::TAU;
+                        for (x, y) in out.iter().zip(&v) {
+                            let d = x.re - p * (y.re / p).sin();
+                            (fmax, fsq, fbad) = (fmax.max(d.abs()), fsq + d * d, fbad + d);
+                        }
                     }
+                    let nv = (o.seeds * n / 2) as f64;
+                    println!("[bts-all] free {name} cf {cf} A {amp}: beside the exact sine, over {nv} values: max {:.3e} rms {:.3e} mean {:+.2e} (relative to A: max 2^{:.2} rms 2^{:.2})", fmax, (fsq / nv).sqrt(), fbad / nv, (fmax / amp).log2(), ((fsq / nv).sqrt() / amp).log2());
                     let stat = |b: &[f64]| (b.iter().copied().fold(f64::INFINITY, f64::min), b.iter().sum::<f64>() / b.len() as f64);
                     let ((mn, me), (_, mer)) = (stat(&bits), stat(&bits_r));
                     println!("[bts-all] grid {name} cf {cf} A {amp}: bits min {mn:.2} mean {me:.2}; rms {mer:.2} ({} seeds), out level {lv}", o.seeds);
                 }
             }
-            continue;
+            if !std::env::var("PC_BENCH_GRID_TOO").is_ok_and(|v| v == "1") {
+                continue;
+            }
         }
         if !o.pair_members.is_empty() && name == "stcf" {
             if kb < 2 {
@@ -692,6 +801,8 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
             }
             Ok(())
         };
+        // PC_BENCH_EVERY=1: every eager repetition's words, not the last one's alone (the replays are always checked)
+        let every = std::env::var("PC_BENCH_EVERY").is_ok_and(|v| v == "1");
         // eager: one contiguous K-batch (the inputs gathered into the batch slots, untimed)
         let mut em = Vec::new();
         for rep in 0..o.reps + 2 {
@@ -706,6 +817,11 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
             ev1.sync()?;
             if rep >= 2 {
                 em.push(ev0.elapsed_ms(&ev1)? as f64);
+            }
+            if every {
+                for i in 0..kb {
+                    cmp(&ex, &graphs.slots.x, i, i)?;
+                }
             }
         }
         for i in 0..kb {
@@ -727,6 +843,11 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
             ev1.sync()?;
             if rep >= 2 {
                 bm.push(ev0.elapsed_ms(&ev1)? as f64);
+            }
+            if every {
+                for i in 0..kb {
+                    cmp(&ex, &sep[i], 0, i)?;
+                }
             }
         }
         for i in 0..kb {
@@ -773,6 +894,173 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
                 gm.push(ev0.elapsed_ms(&ev1)? as f64);
             }
         }
+        // PC_BTS_GRAPHS: the path of a decode program's single refreshes (`RefreshGraphs`: input -> slot -> output)
+        if kb == 1 && pc_gpu::graph::refresh_graphs() > 0 {
+            let mut rg = pc_gpu::graph::RefreshGraphs::new(pc_gpu::graph::refresh_graphs());
+            let mut ms = Vec::new();
+            for rep in 0..o.reps + 3 {
+                // in place and from another ciphertext in turn
+                let inplace = rep % 2 == 1;
+                if inplace {
+                    restore(&ex, &mut sep[0], &src[0])?;
+                }
+                ev0.record(&ex.compute)?;
+                let mut cx = BtsCx { ctx: &ctx, ex: &mut ex, sh: &sh, ks: &kplans, ops: &mut ops, work: &mut *work };
+                let served = rg.refresh(route, &mut cx, &mut graphs.slots.x, (!inplace).then_some(&src[0]), &mut sep[0], &c.route, &locks)?;
+                ev1.record(&ex.compute)?;
+                ev1.sync()?;
+                if served {
+                    cmp(&ex, &sep[0], 0, 0)?;
+                } else if !matches!(route.kind(), pc_gpu::bts::RouteKind::Spru { .. }) {
+                    return Err(format!("{name}: refresh graph not served").into());
+                }
+                if rep >= 3 {
+                    ms.push(ev0.elapsed_ms(&ev1)? as f64);
+                }
+            }
+            println!("[bts-all] route {name} refresh graphs: {:.2} ms, {} captured, {} replayed, {} eager", median(ms), rg.stats.captures, rg.stats.replays, rg.eager);
+            // a cache that evicted an entry since the capture: the graphs go, the caller runs the refresh
+            struct Moved;
+            impl CaptureLock for Moved {
+                fn set_locked(&self, _: bool) {}
+                fn evictions(&self) -> u64 {
+                    1
+                }
+            }
+            if rg.len() > 0 {
+                let mut l2 = locks.clone();
+                l2.push(&Moved);
+                let mut cx = BtsCx { ctx: &ctx, ex: &mut ex, sh: &sh, ks: &kplans, ops: &mut ops, work: &mut *work };
+                if rg.refresh(route, &mut cx, &mut graphs.slots.x, Some(&src[0]), &mut sep[0], &c.route, &l2)? || rg.len() > 0 {
+                    return Err(format!("{name}: a refresh graph outlived an eviction").into());
+                }
+            }
+            rg.clear(&mut BtsCx { ctx: &ctx, ex: &mut ex, sh: &sh, ks: &kplans, ops: &mut ops, work: &mut *work })?;
+        }
+        // a correction factor per member (PC_DENSE_CF): the batch against each member's own refresh
+        if name.starts_with("plain") && kb > 1 {
+            let rs: Vec<Route> = (0..kb).map(|i| Route { cf: Some([2, 3, 5, 2][i % 4]), ..c.route }).collect();
+            let mut ms = vec![];
+            let mut out: [Vec<W>; 2] = [vec![], vec![]];
+            let mut metas = vec![];
+            for i in 0..kb {
+                restore(&ex, &mut sep[i], &src[i])?;
+                let mut cx = BtsCx { ctx: &ctx, ex: &mut ex, sh: &sh, ks: &kplans, ops: &mut ops, work: &mut *work };
+                route.run(&mut cx, std::slice::from_mut(&mut sep[i]), &rs[i])?;
+                metas.push(sep[i].meta);
+                let rows: Vec<usize> = (0..=sep[i].top(ctx.shape)?).collect();
+                for part in 0..2 {
+                    out[0].extend(sep[i].buf.download_rows(&ex.compute, 0, part, &rows)?);
+                }
+            }
+            for rep in 0..o.reps + 2 {
+                let mut cx = BtsCx { ctx: &ctx, ex: &mut ex, sh: &sh, ks: &kplans, ops: &mut ops, work: &mut *work };
+                let b = BtsBatch::new(c.route, src.iter_mut().collect())?;
+                graphs.slots.gather(&cx, &b)?;
+                ev0.record(&cx.ex.compute)?;
+                route.run_members(&mut cx, &mut graphs.slots.x, &rs)?;
+                ev1.record(&cx.ex.compute)?;
+                ev1.sync()?;
+                if rep >= 2 {
+                    ms.push(ev0.elapsed_ms(&ev1)? as f64);
+                }
+            }
+            let x = &graphs.slots.x;
+            let rows: Vec<usize> = (0..=x.top(ctx.shape)?).collect();
+            for i in 0..kb {
+                for part in 0..2 {
+                    out[1].extend(x.buf.download_rows(&ex.compute, i, part, &rows)?);
+                }
+                bad += (metas[i] != x.meta) as usize;
+            }
+            let d = if out[0].len() != out[1].len() { out[0].len() } else { out[0].iter().zip(&out[1]).filter(|(a, b)| a != b).count() };
+            words += out[0].len();
+            bad += d;
+            println!("[bts-all] {name} K={kb} with a correction factor each: {:.2} ms/ct; {d} of {} words differ", median(ms) / kb as f64, out[0].len());
+        }
+        // the refresh from the split on (a matrix product's outputs): the K singles one by one, and one batch in place
+        if name == "stcf" && kb > 1 && std::env::var("PC_BENCH_HALF").is_ok_and(|v| v == "1") {
+            use pc_gpu::bts::staged::{BtsCall, CallOpts, Phase, StagedRef};
+            let mut ms = [vec![], vec![]];
+            let mut out: [Vec<W>; 2] = [vec![], vec![]];
+            for rep in 0..o.reps + 2 {
+                for way in 0..2 {
+                    for i in 0..kb {
+                        restore(&ex, &mut sep[i], &src[i])?;
+                    }
+                    let mut cx = BtsCx { ctx: &ctx, ex: &mut ex, sh: &sh, ks: &kplans, ops: &mut ops, work: &mut *work };
+                    let mut call = BtsCall::begin(StagedRef::StcFirst(&sfr), &cx, &sep[..kb], &c.route, CallOpts::default())?;
+                    call.stc_first_input(&mut cx, &mut sep[..kb])?;
+                    cx.ex.join_aux()?;
+                    ev0.record(&cx.ex.compute)?;
+                    if way == 0 {
+                        call.run_to(&mut cx, &mut sep[..kb], Phase::Done)?;
+                    } else {
+                        // SAFETY: the members are used only through the view until it is dropped
+                        let mut v = unsafe { pc_gpu::ct::run_view(lay, &sep[..kb].iter().collect::<Vec<_>>()) }.ok_or("the inputs do not lie back to back")?;
+                        call.run_to(&mut cx, std::slice::from_mut(&mut v), Phase::Done)?;
+                        let m = v.meta;
+                        sep[..kb].iter_mut().for_each(|x| x.meta = m);
+                    }
+                    cx.ex.join_aux()?;
+                    ev1.record(&cx.ex.compute)?;
+                    ev1.sync()?;
+                    if rep >= 2 {
+                        ms[way].push(ev0.elapsed_ms(&ev1)? as f64);
+                    }
+                    if rep == 0 {
+                        for x in &sep[..kb] {
+                            let rows: Vec<usize> = (0..=x.top(ctx.shape)?).collect();
+                            for part in 0..2 {
+                                out[way].extend(x.buf.download_rows(&ex.compute, 0, part, &rows)?);
+                            }
+                        }
+                    }
+                }
+            }
+            let d = if out[0].len() != out[1].len() { out[0].len() } else { out[0].iter().zip(&out[1]).filter(|(a, b)| a != b).count() };
+            words += out[0].len();
+            bad += d;
+            let [one, all] = ms.map(|v| median(v) / kb as f64);
+            println!("[bts-all] from the split, K={kb}: one by one {one:.3}, one batch {all:.3} ms/ct; {d} of {} words differ", out[0].len());
+        }
+        // the StC-first input stages alone on the K singles: one call each against one call for all (PC_STC_BATCH: batches)
+        if name == "stcf" && kb > 1 {
+            use pc_gpu::bts::staged::{BtsCall, CallOpts, StagedRef};
+            let mut ms = [vec![], vec![]];
+            let mut out: [Vec<W>; 2] = [vec![], vec![]];
+            let n0 = pc_gpu::bts::stc_first::stc_batched();
+            for rep in 0..o.reps + 2 {
+                for (way, step) in [(0, 1), (1, kb)] {
+                    for i in 0..kb {
+                        restore(&ex, &mut sep[i], &src[i])?;
+                    }
+                    ev0.record(&ex.compute)?;
+                    for x in sep[..kb].chunks_mut(step) {
+                        let mut cx = BtsCx { ctx: &ctx, ex: &mut ex, sh: &sh, ks: &kplans, ops: &mut ops, work: &mut *work };
+                        BtsCall::begin(StagedRef::StcFirst(&sfr), &cx, x, &c.route, CallOpts::default())?.stc_first_input(&mut cx, x)?;
+                    }
+                    ev1.record(&ex.compute)?;
+                    ev1.sync()?;
+                    if rep >= 2 {
+                        ms[way].push(ev0.elapsed_ms(&ev1)? as f64);
+                    }
+                    if rep == 0 {
+                        for x in &sep[..kb] {
+                            let rows: Vec<usize> = (0..=x.top(ctx.shape)?).collect();
+                            for part in 0..2 {
+                                out[way].extend(x.buf.download_rows(&ex.compute, 0, part, &rows)?);
+                            }
+                        }
+                    }
+                }
+            }
+            let d = if out[0].len() != out[1].len() { out[0].len() } else { out[0].iter().zip(&out[1]).filter(|(a, b)| a != b).count() };
+            words += out[0].len();
+            bad += d;
+            let [one, all] = ms.map(|v| median(v) / kb as f64);
+            println!("[bts-all] StC input stages, K={kb}: one by one {one:.3}, one call {all:.3} ms/ct; {} stage inputs ran in batches; {d} of {} words differ", pc_gpu::bts::stc_first::stc_batched() - n0, out[0].len());
+        }
         let cap_ms = graphs.stats.capture_ms - caps0.capture_ms;
         let row = Row { route: name.clone(), k: kb, eager: median(em) / kb as f64, batched: median(bm) / kb as f64, graph: median(gm) / kb as f64, gs: median(gsm), cap_ms, bad, words };
         println!(
@@ -783,6 +1071,7 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
     }
     {
         let mut cx = BtsCx { ctx: &ctx, ex: &mut ex, sh: &sh, ks: &kplans, ops: &mut ops, work: &mut sf_work };
+        println!("[bts-all] K={kb}: {} key dots rode beside a conversion", pc_gpu::ks::ridden());
         println!("[bts-all] K={kb}: {} graphs, {} constant slots leased; stats {:?}", graphs.len(), cx.ops.ring.leased(), graphs.stats);
         graphs.clear(&mut cx)?;
     }
@@ -905,4 +1194,37 @@ fn summary(out: &str, old: &serde_json::Value) -> Res<()> {
     std::fs::write(out, serde_json::to_string_pretty(&doc)?)?;
     println!("[bts-prec-all] wrote {out}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The level keys' tables of the served decode's EvalMod programs (n32a4, K = 1), against the carved bytes of a run
+    /// (pc-bench bts --all, PC_BENCH_LEVEL_KEYS=1).
+    #[test]
+    fn level_table_bytes_as_carved() {
+        let chain = Chain::generate(&pc_core::params::ChainSpec::preset("n32a4").expect("preset")).expect("chain");
+        let st = pc_core::scale::ScaleTables::precompute(&chain).expect("scales");
+        let levels: Vec<_> = (16..=46).step_by(2).filter_map(|t| pc_gpu::keys::level_relin_spec(&chain, t, 14)).collect();
+        let mut setup = BtsSetup::n32_shipped();
+        setup.k_max = 1;
+        setup.real = true;
+        setup.stc_ps = 6;
+        setup.merge_s2d = true;
+        setup.evalmod_coeffs = pc_shadow::evalmod::sine_base(16.0, 2, 47);
+        setup.boot_k = 16.0;
+        setup.evalmod_da_its = 2;
+        let plan = StcFirstPlan::new(&chain, &setup, &StcFirstSetup::n32_shipped()).expect("plan");
+        let mut c = SparseBCfg::n32(256, 1);
+        c.k_max = 1;
+        c.evalmod_k = 16.0;
+        c.merge_s2d = true;
+        c.em_coeffs = pc_core::bts_setup::SPARSE_B_K16_W14.to_vec();
+        let on = pc_gpu::ks::em_fuse_cached() && setup.em_relin == KskSource::Cached;
+        let want = if on { (65024, 32512) } else { (60416, 30208) };
+        // the carved totals less `table_bytes` (which counts the switch's own CachedDot tables itself)
+        let got = (stcf_level_bytes(&plan, &setup, &st, &levels).expect("stcf"), SparseBPrecomp::<W>::level_table_bytes(&chain, &st, &c, &levels).expect("256"));
+        assert_eq!(got, want);
+    }
 }

@@ -42,6 +42,37 @@ impl<S: Lane> Stream<S> {
         check(unsafe { ffi::cudaStreamCreateWithPriority(&mut raw, ffi::STREAM_NON_BLOCKING, greatest) }, "cudaStreamCreateWithPriority")?;
         Ok(Stream { raw, host: false, _s: PhantomData })
     }
+    /// A stream `steps` priorities above the default ones, at most the device's highest (0: a default stream). A hint
+    /// about which pending kernel goes first: running work is not preempted.
+    pub fn above_default(dev: &Device, steps: i32) -> Result<Self> {
+        if dev.is_host() || steps <= 0 {
+            return Self::new(dev);
+        }
+        let (mut least, mut greatest) = (0, 0);
+        // SAFETY: out-pointers to locals
+        check(unsafe { ffi::cudaDeviceGetStreamPriorityRange(&mut least, &mut greatest) }, "cudaDeviceGetStreamPriorityRange")?;
+        let mut raw = std::ptr::null_mut();
+        // SAFETY: out-pointer to a local; lower numbers are higher priorities, the default is 0
+        check(unsafe { ffi::cudaStreamCreateWithPriority(&mut raw, ffi::STREAM_NON_BLOCKING, greatest.max(-steps)) }, "cudaStreamCreateWithPriority")?;
+        Ok(Stream { raw, host: false, _s: PhantomData })
+    }
+    /// Tag this stream's launches with memory sync domain `id` modulo the device's count (4 from sm_90, 1 before): the
+    /// flush at a kernel's end then does not wait for the writes of streams in other domains. Returns the domain. Between
+    /// domains a kernel's writes reach a later kernel only through an order the driver flushes to system scope: a stream's
+    /// end-of-kernel release and an event wait, never a programmatic dependent launch.
+    pub fn sync_domain(&self, dev: &Device, id: u32) -> Result<u32> {
+        if self.host {
+            return Ok(0);
+        }
+        let mut n = 0;
+        // SAFETY: out-pointer to a local
+        check(unsafe { ffi::cudaDeviceGetAttribute(&mut n, ffi::DEV_SYNC_DOMAINS, dev.ordinal() as i32) }, "cudaDeviceGetAttribute(sync domains)")?;
+        let d = (id % n.max(1) as u32) as u8;
+        let v = ffi::StreamAttrValue { domains: [d, d], pad: [0; 62] };
+        // SAFETY: owned stream; `v` has the union's size and lives through the call
+        check(unsafe { ffi::cudaStreamSetAttribute(self.raw, ffi::ATTR_SYNC_DOMAIN_MAP, &v) }, "cudaStreamSetAttribute(sync domain)")?;
+        Ok(d as u32)
+    }
     /// The `cudaStream_t` for a kernel launcher.
     pub fn raw(&self) -> RawStream {
         self.raw
@@ -53,6 +84,7 @@ impl<S: Lane> Stream<S> {
     /// Block the host until everything issued on this stream finished (host reads of this lane's buffers).
     pub fn sync(&self) -> Result<()> {
         if self.host {
+            pc_hostrt::drain();
             return Ok(());
         }
         // SAFETY: valid stream handle owned by self
@@ -60,6 +92,7 @@ impl<S: Lane> Stream<S> {
     }
     /// Make this stream wait for `e` (recorded on any stream).
     pub fn wait(&self, e: &Event) -> Result<()> {
+        after(self.raw);
         if self.host {
             // SAFETY: both handles are live (borrowed)
             unsafe { pc_hostrt::wait(self.raw, e.raw) };
@@ -194,6 +227,7 @@ impl Event {
     /// Block the host until the recorded work completed.
     pub fn sync(&self) -> Result<()> {
         if self.host {
+            pc_hostrt::drain();
             return Ok(());
         }
         // SAFETY: live handle
@@ -347,5 +381,13 @@ impl<'e, S: Lane, T: OnLane<Lane = S>> Ready<'e, S, T> {
         to.wait(&self.ev)?;
         // SAFETY: `to` now waits for the event recorded after the last access on S
         Ok(unsafe { self.value.relane::<U>() })
+    }
+}
+
+/// Told of every item but a kernel launch that goes onto a stream (event waits, copies, fills); unset: nothing.
+pub static ON_OTHER: std::sync::OnceLock<fn(RawStream)> = std::sync::OnceLock::new();
+pub(crate) fn after(s: RawStream) {
+    if let Some(f) = ON_OTHER.get() {
+        f(s);
     }
 }

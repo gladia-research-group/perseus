@@ -49,7 +49,8 @@ def z0_of(lo: float, hi: float) -> float:
 
 
 def resid(lo: float, hi: float, k: int) -> float:
-    return 1.0 / cheb_T(2 ** k, z0_of(lo, hi))
+    z = z0_of(lo, hi)
+    return 1.0 / cheb_T(2 ** k, z) if 2 ** k * math.acosh(z) < 700 else 0.0      # past the range of cosh
 
 
 def k_for(lo: float, hi: float, tgt: float) -> int:
@@ -95,17 +96,25 @@ def step_consts(z0: float, k: int):
 def rounds(cfg, kc: int):
     """Per reciprocal round: (alpha, beta, iters, scale, (kappas, mu)) for poly.goldschmidt_recip, alpha and beta
     already scaled by kappa_0 (the seed mask value 0.5 beta scale^2 follows)."""
-    if not cfg.recip_iters_cheb or len(cfg.recip_iters_cheb) != 1 + cfg.log2delta2:
+    half = int(getattr(cfg, "half_first", 0) or 0)
+    if not cfg.recip_iters_cheb or len(cfg.recip_iters_cheb) != 1 + cfg.log2delta2 + bool(half):
         raise ValueError("SM_CHEB_GS=1 needs the softmax config keys recip_iters_cheb / recip_targets "
                          "(scripts/utils/sm_cheb_design.py)")
     out = []
     lo, hi = band_from_seed(cfg.init_alpha, cfg.init_beta)
     a, b, scale = cfg.init_alpha, cfg.init_beta, 1.0
     for j, k in enumerate(cfg.recip_iters_cheb):
-        if j:
+        if j and half:      # S r^2 with r = (1 +- e) / (sqrt(2) S_h): the first round's input carries 2 sqrt(1/2)
+            e = float(cfg.recip_targets[0])
+            lo, hi = 0.5 * (1.0 - e) ** 2 / cfg.ref_window, 0.5 * (1.0 + e) ** 2 * TOP
+            if half == 2:       # im_cleanse(((1 +- e) half_gain p_h)^2): 4 half_gain^2 times that
+                g = 4.0 * float(getattr(cfg, "half_gain", 1.0)) ** 2
+                lo, hi = g * lo, g * hi
+            a, b = cheb_seed(lo, hi)
+        elif j:
             lo, hi = refine_band(kc, float(cfg.recip_targets[j - 1]))
             a, b = cheb_seed(lo, hi)
             scale = 0.5 * math.sqrt(kc) * 0.25
         kap, k0, mu = step_consts(z0_of(lo, hi), int(k))
-        out.append((a * k0, b * k0, int(k), scale, (kap, mu)))
+        out.append((a * k0, b * k0, int(k), scale, (kap, mu * float(getattr(cfg, "half_mu" if half and not j else "recip_mu", 1.0) or 1.0))))
     return out
