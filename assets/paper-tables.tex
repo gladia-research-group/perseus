@@ -136,21 +136,21 @@
 \begin{tbl}
 % no padding around the rules, so the Perseus column's fill runs unbroken from rule to rule
 \renewcommand{\arraystretch}{1.3}\setlength{\aboverulesep}{0pt}\setlength{\belowrulesep}{0pt}\setlength{\extrarowheight}{2pt}
-\begin{tabularx}{\linewidth}{lL{1}rrPrr}
+\begin{tabularx}{\linewidth}{lL{1}rPrrP}
 \toprule
 \textbf{Model} & \textbf{Task} & \textbf{Peak memory} & \textbf{1 GPU} & \textbf{2 GPUs} & \textbf{Speedup} & \textbf{1 B200} \\
 \midrule
-Llama-3-8B & prefill, 128-token prompt & \llamapfmem\ GiB & \tgllamaone\ s & \textbf{\tgllamatwo\ s} & \tgllamax$\times$ & 31.1\ s \\
-Llama-3-8B & decode, one token & \llamadecmem\ GiB\nt{\dagger} & \llamadec\ s & \textbf{\llamadectwo\ s} & \llamadecx$\times$ & \llamadecbtwo\ s \\
-Gemma-2-2B & prefill, 128-token prompt & \gemmapfmem\ GiB & \tggemmaone\ s & \textbf{\tggemmatwo\ s} & \tggemmax$\times$ & -- \\
-Gemma-2-2B & decode, one token & \gemmadecmem\ GiB\nt{\dagger} & \gemmadec\ s & \textbf{\tggemmadectwo\ s} & \tggemmadecx$\times$ & -- \\
-GPT-2 small & prefill, 128-token prompt & \gptpfmem\ GiB & \tggptone\ s & \textbf{\tggpttwo\ s} & \tggptx$\times$ & 3.86\ s \\
-GPT-2 small & decode, one token & \gptdecmem\ GiB\nt{\dagger} & \gptdec\ s & -- & -- & 1.00\ s \\
-ViT-B/16 & one $224\times224$ image & \vitmem\ GiB & \tgvitone\ s & \textbf{\tgvittwo\ s} & \tgvitx$\times$ & 11.5\ s \\
-BERT-base & 128-token input & \bertmem\ GiB & \tgbertone\ s & \textbf{\tgberttwo\ s} & \tgbertx$\times$ & 4.71\ s \\
-Whisper base.en & encoder, one 10-s audio window & \whisperencmem\ GiB & \tgwhisperone\ s & \textbf{\tgwhispertwo\ s} & \tgwhisperx$\times$ & 12.7\ s \\
-Whisper base.en & decode, one token & \whisperdecmem\ GiB & \whisperdec\ s & -- & -- & 0.98\ s \\
-SANA-Sprint 0.6B & one $768\times768$ image & \sanamem\ GiB & \tgsanaone\ s & \textbf{\tgsanatwo\ s} & \tgsanax$\times$ & -- \\
+Llama-3-8B & prefill, 128-token prompt & \llamapfmem\ GiB & \textbf{\tgllamaone\ s} & \tgllamatwo\ s & \tgllamax$\times$ & \textbf{31.1\ s} \\
+Llama-3-8B & decode, one token & \llamadecmem\ GiB\nt{\dagger} & \textbf{\llamadec\ s} & \llamadectwo\ s & \llamadecx$\times$ & \textbf{\llamadecbtwo\ s} \\
+Gemma-2-2B & prefill, 128-token prompt & \gemmapfmem\ GiB & \textbf{\tggemmaone\ s} & \tggemmatwo\ s & \tggemmax$\times$ & -- \\
+Gemma-2-2B & decode, one token & \gemmadecmem\ GiB\nt{\dagger} & \textbf{\gemmadec\ s} & \tggemmadectwo\ s & \tggemmadecx$\times$ & -- \\
+GPT-2 small & prefill, 128-token prompt & \gptpfmem\ GiB & \textbf{\tggptone\ s} & \tggpttwo\ s & \tggptx$\times$ & \textbf{3.86\ s} \\
+GPT-2 small & decode, one token & \gptdecmem\ GiB\nt{\dagger} & \textbf{\gptdec\ s} & -- & -- & \textbf{1.00\ s} \\
+ViT-B/16 & one $224\times224$ image & \vitmem\ GiB & \textbf{\tgvitone\ s} & \tgvittwo\ s & \tgvitx$\times$ & \textbf{11.5\ s} \\
+BERT-base & 128-token input & \bertmem\ GiB & \textbf{\tgbertone\ s} & \tgberttwo\ s & \tgbertx$\times$ & \textbf{4.71\ s} \\
+Whisper base.en & encoder, one 10-s audio window & \whisperencmem\ GiB & \textbf{\tgwhisperone\ s} & \tgwhispertwo\ s & \tgwhisperx$\times$ & \textbf{12.7\ s} \\
+Whisper base.en & decode, one token & \whisperdecmem\ GiB & \textbf{\whisperdec\ s} & -- & -- & \textbf{0.98\ s} \\
+SANA-Sprint 0.6B & one $768\times768$ image & \sanamem\ GiB & \textbf{\tgsanaone\ s} & \tgsanatwo\ s & \tgsanax$\times$ & -- \\
 \bottomrule
 \end{tabularx}
 \tcap{Transformers on one and two NVIDIA RTX PRO 6000 (PCIe) and one NVIDIA B200, 128-bit security. Llama, Gemma and GPT-2 decode
@@ -160,13 +160,13 @@ decoding 16 tokens.}
 
 \begin{tbl}
 \renewcommand{\arraystretch}{1.3}\setlength{\aboverulesep}{0pt}\setlength{\belowrulesep}{0pt}\setlength{\extrarowheight}{2pt}
-\begin{tabularx}{\linewidth}{lL{1}rPr}
+\begin{tabularx}{\linewidth}{lL{1}rPP}
 \toprule
 \textbf{Model} & \textbf{Task} & \textbf{Peak memory} & \textbf{1 GPU} & \textbf{1 B200} \\
 \midrule
-ResNet-18 & one $224\times224$ ImageNet image & \resnetbigmem\ GiB & \textbf{\resnetbigimg\ s} & 0.68\ s \\
-ResNet-20 & one $32\times32$ CIFAR-10 image & \resnetmem\ GiB & \textbf{\tgresnetone\ s} & 0.110\ s \\
-ResNet-20 & per image, 16 images in one run & \resnetbatchmem\ GiB & \textbf{\resnetbatchimg\ s} & 0.024\ s \\
+ResNet-18 & one $224\times224$ ImageNet image & \resnetbigmem\ GiB & \textbf{\resnetbigimg\ s} & \textbf{0.68\ s} \\
+ResNet-20 & one $32\times32$ CIFAR-10 image & \resnetmem\ GiB & \textbf{\tgresnetone\ s} & \textbf{0.110\ s} \\
+ResNet-20 & per image, 16 images in one run & \resnetbatchmem\ GiB & \textbf{\resnetbatchimg\ s} & \textbf{0.024\ s} \\
 \bottomrule
 \end{tabularx}
 \tcap{CNNs on one NVIDIA RTX PRO 6000 and one NVIDIA B200, 128-bit security. Peak memory is on the RTX PRO 6000.}
