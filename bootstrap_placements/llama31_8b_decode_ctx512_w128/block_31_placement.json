@@ -220,7 +220,7 @@
     "sc_blk31_softmax_48": 256
   },
   "correction_factor": {
-    "sc_blk31_2": 11,
+    "sc_blk31_2": 13,
     "sc_blk31_gateup_2125": 5,
     "sc_blk31_ln2_2": 12,
     "sc_blk31_softmax_48": 9,

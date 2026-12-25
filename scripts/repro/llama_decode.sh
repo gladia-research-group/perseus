@@ -1,6 +1,6 @@
 #!/bin/bash
 # Llama-3.1-8B, encrypted decode up to a 512-token context (weights streamed from pinned host memory), teacher-forced on
-# the first 512-token OpenWebText window: 511 positions after the BOS prefix, one default plan per 128-position window
+# the first 512-token OpenWebText window: 511 positions after the BOS prefix, the default plan (one GPU) or window plans
 # (python/perseus/examples/defaults.py); the number is the e2e of the positions near 512. TOKENS=16: the short-context
 # decode. PP=<n>: positions 0..n-1 computed in plaintext (the exact fp32 model, --plain-prefix), the encrypted decode
 # from n.
