@@ -31,8 +31,8 @@ def test_config_fields_and_presets():
     # plan.keep_placements_exact, plan.mag_safety_steps, plan.resume; chain.preset
     # + bts.merge_s2d, bts.stc_ps, bts.em_level_keys, model.pcmm_raise_out, model.kv_push_raise, bts.sb_em_table,
     # model.prefill.attn_wrot, bts.pair_window, bts.pair_loose, bts.pair_cf_max, exec.mult_sum, bts.em_table;
-    # plan.seed_level; exec.coeff_ntt_gb, exec.pull_rr
-    assert len(_pc.Config.fields()) == 275 and len(_pc.PlanConfig.fields()) == 105
+    # plan.seed_level; exec.coeff_ntt_gb, exec.pull_rr, model.sm_num_raise, bts.em_low
+    assert len(_pc.Config.fields()) == 277 and len(_pc.PlanConfig.fields()) == 105
     assert all(f["env"] == "" or f"`{f['env']}`" in f["doc"] for f in _pc.Config.fields())
     assert set(config.PRESETS) == {"n32_gpt2_decode", "n32_gpt2_prefill", "n32_llama_decode", "n32_llama_prefill"}
     c = config.preset("n32_gpt2_decode")

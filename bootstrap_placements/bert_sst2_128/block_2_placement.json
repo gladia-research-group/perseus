@@ -1106,7 +1106,7 @@
     "sc_blk2_attn_softmax~1_206": 15,
     "sc_blk2_attn_softmax~1_31": 7,
     "sc_blk2_attn_softmax~1_66": 7,
-    "sc_blk2_attn_softmax~1_96": 2,
+    "sc_blk2_attn_softmax~1_96": 7,
     "sc_blk2_attn_softmax~1_99": 6,
     "sc_blk2_attn_softmax~2_100": 7,
     "sc_blk2_attn_softmax~2_103": 6,

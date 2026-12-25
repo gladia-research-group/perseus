@@ -179,6 +179,9 @@ def main(argv=None):
         return 2
     if a.fake:
         os.environ["CUDA_VISIBLE_DEVICES"] = ""          # the twin alone; planned, the device stays visible
+    from perseus.examples.defaults import apply_card, apply_env
+    apply_env("sana")
+    apply_card("sana", a)                                # the card's kernels; before the runtime starts
     from . import levers
     levers.plan_inputs(a)                                # the plan's configs and PCMM calibration unless given
     levers.runtime(a.plan, a.set)                        # the PF_* levers before impl.poly / impl.pcmm import

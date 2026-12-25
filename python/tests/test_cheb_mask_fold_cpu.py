@@ -20,7 +20,7 @@ from perseus.impl.rt import Rt  # noqa: E402
 
 APPROX = PKG / "configs/model/approximation"
 # every shipped row's series: the GELUs of GPT-2 (decode, prefill), BERT and ViT, the exps of all six rows
-CONFIGS = ("gpt2_base_n32_ctx512s", "gpt2_base_n32_pf_cms", "bert_base_n32_t128", "vit_base_224",
+CONFIGS = ("gpt2_base_n32_ctx512s", "gpt2_base_n32_pf_cms", "bert_base_n32_t128", "vit_base_224", "vit_base_224_n",
            "llama31_8b_n32_ctx512_silus", "llama31_8b_n32_cheb1e-5_kc256s")
 CFG = APPROX / "gpt2_base_n32_ctx512s/configs.json"
 

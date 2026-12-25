@@ -25,7 +25,9 @@ default plan (`python/perseus/examples/defaults.py`); `scripts/repro/` has one s
 | `vit_b16_224` | ViT-B/16, one 224 x 224 image |
 | `llama31_8b_decode` | Llama-3.1-8B, decode up to a 512-token context in one plan (below) |
 | `llama31_8b_decode_ctx512_w16`, `_w128` ... `_w512` | Llama-3.1-8B, decode up to a 512-token context: a plan for the first 16 positions, then one per 128-position window (below) |
+| `llama31_8b_decode_ctx512_w512_kdiag_norm14`, `_argmax` | Llama-3.1-8B, decode up to a 512-token context on one GPU: one plan for every position, `_argmax` with the encrypted argmax (below) |
 | `llama31_8b_prefill128` | Llama-3.1-8B, 128-token prefill: one planner run (python/perseus/examples/llama/make_plan.sh, `prefill` stage) on the fake recording made under its runtime= line |
+| `llama31_8b_prefill128_wide_half` | the same prefill on `llama31_8b_n32_cheb1e-5_kc256w_half` (wider norm and SiLU ranges, the half-temperature softmax in 19 blocks), the default on one GPU (run_handoff.py keeps `llama31_8b_prefill128`): the same recipe, the raise-drop table with blocks 10, 12, 23 and 30 on their own series; factor 3, not the planner's 2, at the first division's refresh after its first step (`attn_softmax_8`) in blocks 1-4, 6, 7, 10, 13, 17, 18, 21-23, 27 and 30, so that no text can carry it past the sine's peak |
 | `gemma2_2b_decode_ctx512_w16`, `_w128` ... `_w512` | Gemma-2-2B, decode up to a 512-token context: Llama's window plans recut for Gemma-2 (python/perseus/examples/llama/window_plans.py, `graphs/GEMMA2.txt`) |
 | `gemma2_2b_prefill128` | Gemma-2-2B, 128-token prefill: as `llama31_8b_prefill128`, then the raise-drop pass (its rd= line) |
 
@@ -161,3 +163,7 @@ runtime), -2.4 to -3.9 % per token over the windows, KL unchanged. Llama's windo
 w128 5.69 -> 5.09 s, w512 6.66 -> 6.10 s); the median KL of w16 / w128 rises about 10x (to 2e-5 / 4e-6), w512's not. Each block's exit refresh then lands as high as the next block leaves room for (`PLAN_EXIT_RAISE=1`, with the hint veto on `.ln_1`): 213 refreshes per token, -4.8 % per token on one GPU (5.42 -> 5.16 s at 500-508 keys) and -4.5 % on two (4.25 -> 4.06 s, the same allocation), the median KL unchanged (2e-6). The P.V rule (`FORBID_STEPS` `.kred`) is main's own, not ported from the speedrun: it buys
 precision for +4.4 % per GPT-2 token and +1.3 % per Llama token. `PP=500` runs either
 repro script from a plaintext prefix: positions 0-499 on the CPU (`--plain-prefix`), 500-511 encrypted.
+
+`llama31_8b_decode_ctx512_w512_kdiag_norm14_argmax` is Llama's default on one GPU: one plan for every position, on
+`llama31_8b_n32_ctx512_norm14` (the softmax's scores shifted to their row's top, one division), the K cache by diagonals
+(`SM_KDIAG=64`), 209 refreshes per token with the encrypted argmax. Two GPUs and the prefill's hand-off run the windows.

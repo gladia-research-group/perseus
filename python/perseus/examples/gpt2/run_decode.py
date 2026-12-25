@@ -206,10 +206,10 @@ def main(argv=None, results=None):
     ap.add_argument("--profile", action="store_true", help="per-primitive wall-time split")
     ap.add_argument("--check", action="store_true", help="exit 1 unless the dist gate passes (the default now)")
     ap.add_argument("--no-graphs", action="store_true", help="planned: replay every block eagerly (exec.use_graphs=0)")
-    ap.add_argument("--key-layout", choices=("dense", "packed"), default="packed",
-                    help="planned: rotation keys resident (dense) or 28-bit b + seed regenerated per use (packed)")
+    ap.add_argument("--key-layout", choices=("dense", "packed"), default=None,
+                    help="planned: rotation keys resident (dense) or 28-bit b + seed regenerated per use (packed); default by card")
     ap.add_argument("--pt-rows", type=int, default=28, help="planned: rows per plaintext slot (0 = every prime)")
-    ap.add_argument("--stc-cache", type=int, default=8, help="planned: StC-first last-stage cache entries")
+    ap.add_argument("--stc-cache", type=int, default=None, help="planned: StC-first last-stage cache entries (default by model and card: defaults.apply_card)")
     ap.add_argument("--schedule", choices=("siblings", "program", "lockstep"), default="siblings",
                     help="planned: op order before K-batching (siblings, as the prefills: refresh pairs (PC_BTS_PAIR) "
                          "and independent rotate-sum / relinearization siblings in one K-batch)")
@@ -221,7 +221,9 @@ def main(argv=None, results=None):
     if a.cpu:
         os.environ["PERSEUS_DEVICE"] = "cpu"
     from perseus._paths import resolve
-    from perseus.examples.defaults import default_plan, default_windows
+    from perseus.examples.defaults import apply_card, apply_env, default_plan, default_windows
+    apply_env("gpt2_decode")
+    apply_card("gpt2_decode", a)
     a.windows = None
     if a.plan_windows:
         from perseus.impl.driver import parse_plan_windows

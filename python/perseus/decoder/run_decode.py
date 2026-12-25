@@ -32,7 +32,9 @@ def plan_config(plan):
     rt, _pl, rest = _pc.Config.split_legacy_env(dict(kv.split("=", 1) for kv in shlex.split(line)))
     if rest:
         print(f"[llama] runtime switches without a Config field (not applied): {' '.join(sorted(rest))}", flush=True)
-    return cfg.overlay(rt)
+    # PC_BTS_EM_LOW binds no plan (landings, levels and keys stay): the process environment sets it over the plan's
+    low = os.environ.get("PC_BTS_EM_LOW")
+    return cfg.overlay(rt) if low is None else cfg.overlay(rt).overlay(_pc.Config.split_legacy_env({"PC_BTS_EM_LOW": low})[0])
 
 
 def logits_of(fhe, tiles, dims, vocab):
@@ -246,8 +248,8 @@ def main(argv=None):
     ap.add_argument("--no-coeff-rows", action="store_true",
                     help="encode the weight plaintexts from their slot vectors (not the pinned coefficient rows)")
     ap.add_argument("--graphs", action="store_true", help="planned: CUDA graphs per block (default eager replay)")
-    ap.add_argument("--key-layout", default="packed", choices=("dense", "packed"))
-    ap.add_argument("--stc-cache", type=int, default=8)
+    ap.add_argument("--key-layout", default=None, choices=("dense", "packed"), help="default by card: defaults.apply_card")
+    ap.add_argument("--stc-cache", type=int, default=None, help="default by model and card: defaults.apply_card")
     ap.add_argument("--schedule", choices=("siblings", "program", "lockstep"), default="siblings",
                     help="planned: op order before K-batching (siblings, as the prefills: refresh pairs (PC_BTS_PAIR) "
                          "and independent rotate-sum / relinearization siblings in one K-batch)")
@@ -269,15 +271,16 @@ def main(argv=None):
     hf.select(a.model)
     entry = model_entry(hf.NAME)
     from perseus._paths import resolve
-    from perseus.examples.defaults import apply_env, default_windows
+    from perseus.examples.defaults import apply_card, apply_env, default_windows, on_few_gpus
     apply_env(entry.windows if entry else "llama_decode")
+    apply_card(entry.windows if entry else "llama_decode", a)
     a.windows = None
     if a.plan_windows:
         from perseus.impl.driver import parse_plan_windows
         a.windows = [(b, resolve(d)) for b, d in parse_plan_windows(a.plan_windows)]
     elif a.plan is None and not (a.fake or a.capture):
-        # up to a 512-token context: a plan per 128-position window
-        a.windows = [(b, resolve(d)) for b, d in (default_windows(entry.windows) if entry else None) or []] or None
+        # up to a 512-token context: a plan per 128-position window, or the model's one plan on one GPU and on two
+        a.windows = [(b, resolve(d)) for b, d in (default_windows(entry.windows, few_gpus=on_few_gpus()) if entry else None) or []] or None
     if a.windows and a.plan is None:
         a.plan = a.windows[0][1]
     if not a.configs:
@@ -302,6 +305,14 @@ def main(argv=None):
     from . import env
     from . import weights as W
     from .config import load_configs
+
+    if a.argmax and a.plan and not a.fake:
+        stage = f"block_{int(W.SafetensorsStore(hf.NAME).config['num_hidden_layers']) + 1}_placement.json"
+        lack = [d for d in dict.fromkeys([a.plan] + [d for _, d in a.windows or []])
+                if not os.path.exists(os.path.join(resolve(d), stage))]
+        if lack:
+            print(f"--argmax: no argmax stage ({stage}) in {', '.join(map(str, lack))}", file=sys.stderr)
+            return 2
 
     if a.window.endswith(".npy"):
         toks = np.load(a.window)
@@ -366,6 +377,10 @@ def main(argv=None):
               f"medianKL={kls[len(kls) // 2] if kls else float('nan'):.4g} maxKL={kls[-1] if kls else float('nan'):.4g} "
               f"median_token_s={tok_s[len(tok_s) // 2]:.3f} steady_median_s={steady[len(steady) // 2]:.3f} "
               f"pcie_gb_per_token={sorted(r['pcie_gb'] for r in res)[len(res) // 2]:.2f} wall={sum(r['token_s'] for r in res):.0f}s")
+        if a.argmax:
+            med = float(np.median([r["token_s"] for r in res[1:] or res]))
+            print(f"[llama] ARGMAX same as the decrypted top-1 {sum(r['cutmax'] == r['top1'] for r in res)}/{len(res)} "
+                  f"min z_mass={min(r['z_mass'] for r in res):.4f} steady median token={med:.3f}")
         return 0
     if a.fake:
         from perseus.impl import fakecap

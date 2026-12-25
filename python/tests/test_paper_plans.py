@@ -60,6 +60,7 @@ GATE: dict[str, tuple | None] = {
     # make_plan.sh blocks stage
     "bert_sst2_128": (None, "", GPT2_TOOL, ("blocks",)),
     "vit_b16_224": (None, "", GPT2_TOOL, ("blocks",)),
+    "vit_b16_224_n": (None, "", GPT2_TOOL, ("blocks",)),
     "gpt2_prefill128": (None, "", GPT2_TOOL, ("blocks",)),
     "llama31_8b_decode": None,
     **dict.fromkeys(LLAMA_WINDOWS),
@@ -70,7 +71,7 @@ GATE: dict[str, tuple | None] = {
 RETIRED: dict[str, str] = {}
 # the result plans: `python python/tests/test_paper_plans.py table` replans these
 TABLE = ("llama31_8b_prefill128", *LLAMA_WINDOWS, "gpt2_prefill128", *GPT2_WINDOWS, "gpt2_decode_ctx1024",
-         "gpt2_decode", "bert_sst2_128", "vit_b16_224")
+         "gpt2_decode", "bert_sst2_128", "vit_b16_224_n")
 # PLAN_KEEP_PLACEMENTS dirs that are not shipped: name -> the recipe changes that make them from the plan's own recipe
 # (KV_ENTRY_LEVEL, PLAN_KEEP_PLACEMENTS and PLAN_SITE_CF dropped; PLAN_CMD.txt `sites=`), replanned first
 KEEP_SITES: dict[str, str] = {}

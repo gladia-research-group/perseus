@@ -4,7 +4,7 @@ the decrypted CLS row), gated against the float64 model (top-1 / top-5 agreement
     .venv/bin/python -m perseus.examples.vit.run_prefill --fake --images logs/vit/img [--layers 12]
         [--capture graphs/X --structure-only] [--plan bootstrap_placements/X] [--check]
     GPU_JOB_TIMEOUT=7200 tools/gpu.sh <log> .venv/bin/python -m perseus.examples.vit.run_prefill \
-        --images <dir of .npy / images> --n 4 [--plan bootstrap_placements/vit_b16_224] [--check]
+        --images <dir of .npy / images> --n 4 [--plan bootstrap_placements/vit_b16_224_n] [--check]
 
 The device path runs planned only (examples.vit.planned.VitPlannedPrefill): the op stream recorded once on the CPU
 twin (any image: the stream depends on the token count only), every block a compiled Program run in Rust, the PCMM
@@ -129,8 +129,8 @@ def main(argv=None, results=None):
     ap.add_argument("--check", action="store_true", help="compare every block with the float64 model")
     ap.add_argument("--fake", action="store_true", help="the numpy fake (perseus.impl.fakecap): no GPU")
     ap.add_argument("--cpu", action="store_true", help="the encrypted run on the host device (PERSEUS_DEVICE=cpu): the GPU kernels' results, on the CPU")
-    ap.add_argument("--key-layout", choices=("dense", "packed"), default="packed",
-                    help="planned: rotation keys resident (dense) or 28-bit b + seed regenerated per use (packed)")
+    ap.add_argument("--key-layout", choices=("dense", "packed"), default=None,
+                    help="planned: rotation keys resident (dense) or 28-bit b + seed regenerated per use (packed); default by card")
     ap.add_argument("--pt-rows", type=int, default=28, help="planned: rows per plaintext slot (0 = every prime)")
     ap.add_argument("--stc-cache", type=int, default=16, help="planned: StC-first last-stage cache entries")
     ap.add_argument("--check-meta", action="store_true", help="planned: compare every step's metadata with the compile")
@@ -141,8 +141,9 @@ def main(argv=None, results=None):
     a = ap.parse_args(argv)
     if a.cpu:
         os.environ["PERSEUS_DEVICE"] = "cpu"
-    from perseus.examples.defaults import apply_env, default_plan
+    from perseus.examples.defaults import apply_card, apply_env, default_plan
     apply_env("vit")
+    apply_card("vit", a)
     if a.plan is None and not (a.fake or a.capture):
         a.plan = default_plan("vit")
     planned = not a.fake

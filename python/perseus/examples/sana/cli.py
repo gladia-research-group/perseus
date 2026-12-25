@@ -450,6 +450,10 @@ def main(argv=None):
             vis = switch("CUDA_VISIBLE_DEVICES", "")
             a.device = int(vis.split(",")[0]) if vis.strip() else 0
         os.environ.setdefault("CUDA_VISIBLE_DEVICES", str(a.device))
+        from types import SimpleNamespace
+        from perseus.examples.defaults import apply_card, apply_env
+        apply_env("sana")
+        apply_card("sana", SimpleNamespace(device=a.device, key_layout="packed"))
     import warnings
     warnings.filterwarnings("ignore")
 

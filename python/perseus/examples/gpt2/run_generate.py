@@ -193,7 +193,7 @@ def main(argv=None):
     ap.add_argument("--packing", choices=("cachemir", "cachemir_complex"), default="cachemir_complex")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                     help="override one of the port's session env values (env.ENV), repeatable")
-    ap.add_argument("--key-layout", choices=("dense", "packed"), default="packed")
+    ap.add_argument("--key-layout", choices=("dense", "packed"), default=None, help="default by card: defaults.apply_card")
     ap.add_argument("--pt-rows", type=int, default=28, help="rows per plaintext slot (0 = every prime)")
     ap.add_argument("--stc-cache", type=int, default=8, help="StC-first last-stage cache entries")
     ap.add_argument("--no-graphs", action="store_true", help="replay every block eagerly (exec.use_graphs=0)")
@@ -202,7 +202,8 @@ def main(argv=None):
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--tfhe-chunk", type=int, default=4096, help="GPT2_SAMPLER: values per TFHE switch pass")
     a = ap.parse_args(argv)
-    from perseus.examples.defaults import default_plan
+    from perseus.examples.defaults import apply_card, default_plan
+    apply_card("gpt2_decode", a)
     a.plan = a.plan or default_plan("gpt2_decode")
     if not a.compile_only:
         busy = gpu_busy(a.device)

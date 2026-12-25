@@ -149,8 +149,8 @@ def main(argv=None, results=None):
     ap.add_argument("--random-ids", type=int, default=None, metavar="SEED",
                     help="a random prompt (wte[ids] + wpe), gated against the float64 model instead of the oracle "
                          "(any T up to the 1024 positions)")
-    ap.add_argument("--key-layout", choices=("dense", "packed"), default="packed",
-                    help="planned: rotation keys resident (dense) or 28-bit b + seed regenerated per use (packed)")
+    ap.add_argument("--key-layout", choices=("dense", "packed"), default=None,
+                    help="planned: rotation keys resident (dense) or 28-bit b + seed regenerated per use (packed); default by card")
     ap.add_argument("--pt-rows", type=int, default=28, help="planned: rows per plaintext slot (0 = every prime)")
     ap.add_argument("--stc-cache", type=int, default=16, help="planned: StC-first last-stage cache entries")
     ap.add_argument("--graphs", action="store_true", help="planned: capture each block as CUDA graphs (exec.use_graphs; "
@@ -167,8 +167,9 @@ def main(argv=None, results=None):
     a = ap.parse_args(argv)
     if a.cpu:
         os.environ["PERSEUS_DEVICE"] = "cpu"
-    from perseus.examples.defaults import apply_env, default_plan
+    from perseus.examples.defaults import apply_card, apply_env, default_plan
     apply_env("gpt2_prefill")
+    apply_card("gpt2_prefill", a)
     if a.plan is None and not (a.fake or a.capture):
         a.plan = default_plan("gpt2_prefill", a.tokens)
 

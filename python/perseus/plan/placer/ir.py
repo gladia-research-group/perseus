@@ -144,6 +144,11 @@ class Graph:
                 float(ilv[i]) if i < len(ilv) and isinstance(ilv[i], (int, float))
                 and ilv[i] >= 0 else None
                 for i in range(len(inputs)))
+            # a level drop the capture ran as a no-op (its input already below the target: the twin's bottomless chain)
+            # drops to its target in the plan, as the compile reads it
+            target = (n.get("args") or {}).get("target") if n.get("op_type") == "level_reduce" else None
+            if target is not None and isinstance(n.get("output_level"), (int, float)) and n["output_level"] > target:
+                n = {**n, "output_level": target}
             drafts.append(dict(
                 op=str(n.get("op_type", "")),
                 inputs=inputs,

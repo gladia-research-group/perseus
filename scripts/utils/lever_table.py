@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 FINALS = [
     {"name": "BERT", "kind": "prefill", "plans": ["bootstrap_placements/bert_sst2_128"], "flags": "--text 128 --graphs"},
-    {"name": "ViT", "kind": "prefill", "plans": ["bootstrap_placements/vit_b16_224"], "flags": "--stc-cache 32 --graphs"},
+    {"name": "ViT", "kind": "prefill", "plans": ["bootstrap_placements/vit_b16_224_n"], "flags": "--stc-cache 32 --graphs"},
     {"name": "GPT-2 prefill", "kind": "prefill", "plans": ["bootstrap_placements/gpt2_prefill128"],
      "flags": "--tokens 128 --tail --graphs"},
     {"name": "Llama prefill", "kind": "prefill", "plans": ["bootstrap_placements/llama31_8b_prefill128"],

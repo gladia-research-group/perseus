@@ -119,7 +119,7 @@ class PlannerShadow:
         entry, fallback = self.shadow.stc_first
         self.stc_first_entry = entry
         self.has_shipped = fallback is not None
-        self._nodes: dict[int, tuple[Node, _pc.SimNode]] = {}
+        self._nodes: dict[int, tuple[Node, _pc.SimNode, dict]] = {}
         self._probe = _pc.CtMeta(self.bootstrap_level, 1)
         # PLAN_STC_FIRST_KV_LANDING: StC-first runs push K/V in the shipped order (IMPL_STC_FIRST_KV=0), so that
         # deliberate refresh lands where the shipped order lands before its realize (one level up, degree 2)
@@ -171,14 +171,21 @@ class PlannerShadow:
             sn = _pc.SimNode(n.idx, n.op, list(n.inputs), list(n.input_levels), n.output, n.output_level,
                              n.output_deg, n.step, list(n.cipher_inputs), n.hint_level, n.lvl_cap, n.cost,
                              n.cost_forced)
-            got = self._nodes[id(n)] = (n, sn)
+            got = self._nodes[id(n)] = (n, sn, {})
         return got[1]
 
     def rule(self, n: Node, ins: tuple[str, ...], lc: dict[str, float], dg: dict[str, int]) -> tuple[float, int]:
-        """`Shadow.step` on node `n` whose cipher inputs `ins` are at (lc, dg): its output (consumed, deg)."""
-        metas = [self.meta(lc.get(v, 0.0), dg.get(v, 1)) for v in ins]
-        out = self.shadow.step(self.node(n), metas).out
-        return self.consumed(out.level), out.deg
+        """`Shadow.step` on node `n` whose cipher inputs `ins` are at (lc, dg): its output (consumed, deg).
+        The rule reads the node and its inputs' levels alone, so each case is asked once: the raise search and the
+        prune simulate a block hundreds of times with one refresh moved."""
+        sn = self.node(n)
+        memo = self._nodes[id(n)][2]
+        key = tuple([(lc.get(v, 0.0), dg.get(v, 1)) for v in ins])
+        got = memo.get(key)
+        if got is None:
+            out = self.shadow.step(sn, [self.meta(c, d) for c, d in key]).out
+            got = memo[key] = (self.consumed(out.level), out.deg)
+        return got
 
 
 def is_kv_push(step: str) -> bool:

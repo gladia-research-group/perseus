@@ -460,13 +460,14 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.cpu:
         os.environ["PERSEUS_DEVICE"] = "cpu"
-    from perseus.examples.defaults import default_plan, default_windows
+    from perseus.examples.defaults import PLANS_HANDOFF, default_plan, default_windows
     from . import hf
     from .arch import model_entry
     entry = model_entry(hf.NAME)
     if a.prefill_plan is None and a.decode_plan is None and not (a.fake or a.old_path):
-        # BOS + tokens = the prefill's T
-        a.prefill_plan = default_plan(entry.prefill if entry else "llama_prefill", a.tokens + 1)
+        # BOS + tokens = the prefill's T; the plan the hand-off was run with
+        name = entry.prefill if entry else "llama_prefill"
+        a.prefill_plan = PLANS_HANDOFF.get(name, {}).get(a.tokens + 1) or default_plan(name, a.tokens + 1)
     a.windows = None
     if a.plan_windows:
         from perseus._paths import resolve

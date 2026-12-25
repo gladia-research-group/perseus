@@ -175,6 +175,7 @@ dependencies = [
  "pc-core",
  "pc-cuda",
  "pc-host",
+ "pc-hostrt",
  "pc-kernels",
  "pc-shadow",
  "pc-tfhe",

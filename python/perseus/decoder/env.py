@@ -24,6 +24,7 @@ ENV = {**gpt2_env.ENV,
        "LLAMA_MLP_MERGE": "0",
        "SM_QKT_SHARE": "0",
        "SM_HEAD_PACK": "0",
+       "SM_KDIAG": "0",
        # plans that stay bound at any context length: step-scoped ciphertext names, and the softmax
        # periodic at every length (SM_PERIODIC=2: Gp x tH-periodic scores, the Gp-dependent ops in `gp`
        # sub-steps, the Gp x tH-slot route built as the cache grows)

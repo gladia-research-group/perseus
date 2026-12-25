@@ -227,7 +227,10 @@ def export_caches(plan, files, level=None, device=None, sets=(), log=print, work
     from perseus import _pc
     from . import weights as W
     a = argparse.Namespace(plan=plan, set=list(sets), configs=None, device=device, fake=False, capture=None,
-                           structure_only=False, layers=None, profile=False)
+                           structure_only=False, layers=None, profile=False, key_layout="packed")
+    from perseus.examples.defaults import apply_card, apply_env
+    apply_env("whisper_encoder")
+    apply_card("whisper_encoder", a)
     model, _inf, _sess = setup(a)
     # after setup: the prefill modules read the plan's runtime switches (PF_*) when they are imported
     from perseus.runner.planned import plan_config
@@ -330,7 +333,7 @@ def main(argv=None):
     ap.add_argument("--fake", action="store_true", help="the numpy fake (perseus.impl.fakecap): no GPU")
     ap.add_argument("--save", default=None, help="fake: write each clip's cross caches, decrypted (<clip>.xkv.npy), here")
     ap.add_argument("--graphs", action="store_true", help="planned: replay each stage as CUDA graphs")
-    ap.add_argument("--key-layout", choices=("dense", "packed"), default="packed")
+    ap.add_argument("--key-layout", choices=("dense", "packed"), default=None, help="default: by the card")
     ap.add_argument("--pt-rows", type=int, default=28, help="planned: rows per plaintext slot (0 = every prime)")
     ap.add_argument("--stc-cache", type=int, default=16, help="planned: StC-first last-stage cache entries")
     ap.add_argument("--work-dir", default=None, help="planned: where the recorded stream is written")
@@ -347,6 +350,9 @@ def main(argv=None):
             print(f"GPU {a.device} has other processes: {busy}; refusing (use --force)", file=sys.stderr)
             return 2
     os.environ.setdefault("KV_ARENA_GB", "0")
+    from perseus.examples.defaults import apply_card, apply_env
+    apply_env("whisper_encoder")
+    apply_card("whisper_encoder", a)
     model, inf, sess = setup(a)
     rc = run_fake(a, model, inf) if a.fake else run_planned(a, model)
     model.close()

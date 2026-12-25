@@ -11,6 +11,7 @@
 # Optional, both landed on a copy of the graph before the pass (where the runtime then lands those refreshes):
 #   KV_PUSH_RAISE=b:d,...     the K/V push refresh of block b raised d levels below its captured landing (the runtime
 #                             switch of the same name; the plan's runtime= line gains it)
+#   SM_NUM_RAISE=b:i:d,...    block b's i-th softmax numerator refresh likewise (impl/attention.py)
 #   PF_PCMM_RAISE_OUT=...     the PCMM finishes' raise drop per linear output (impl/pcmm.py; the runtime= line gains it)
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -36,13 +37,16 @@ if [ "${RD_PASS_STAGES:-0}" = 1 ]; then
     exit 0
 fi
 cp "$GR/capture_env.json" "$TMP/"
-if [ -n "${KV_PUSH_RAISE:-}${PF_PCMM_RAISE_OUT:-}" ]; then
-    "$PYTHON" - "$TMP" "${KV_PUSH_RAISE:-}" <<'PY'
+if [ -n "${KV_PUSH_RAISE:-}${SM_NUM_RAISE:-}${PF_PCMM_RAISE_OUT:-}" ]; then
+    "$PYTHON" - "$TMP" "${KV_PUSH_RAISE:-}" "${SM_NUM_RAISE:-}" <<'PY'
 import json, os, shutil, sys, types
-d, kv = sys.argv[1:]
+d, kv, num = sys.argv[1:]
+sys.path.insert(0, "scripts/utils")
+from delib_drops import is_num
 from perseus.impl import pcmm
 kvr = dict(tuple(int(x) for x in e.split(":")) for e in kv.split(",") if e)
-n_kv = n_pc = 0
+numr = {tuple(int(x) for x in e.split(":")[:2]): int(e.split(":")[2]) for e in num.split(",") if e}
+n_kv = n_pc = n_nr = 0
 for name in sorted(os.listdir(d)):
     if not name.startswith("block_"):
         continue
@@ -50,6 +54,7 @@ for name in sorted(os.listdir(d)):
     f = os.path.join(d, name, "graph.json")
     g = json.load(open(f))
     hit = False
+    i_num = 0
     for n in g["nodes"]:
         if n["op_type"] != "deliberate_bootstrap":
             continue
@@ -61,6 +66,15 @@ for name in sorted(os.listdir(d)):
             n["args"]["route"]["raise_drop"] = k
             n_kv += 1
             hit = True
+        elif is_num(n):
+            k = numr.get((b, i_num), 0)
+            i_num += 1
+            if k:
+                n["output_level"] += 2 * k
+                n["shadow"]["level"] += 2 * k
+                n["args"]["route"]["raise_drop"] = k
+                n_nr += 1
+                hit = True
         elif ext.get("op") == "pcmm" and os.environ.get("PF_PCMM_RAISE_OUT"):
             k = pcmm._drop_of(types.SimpleNamespace(name=ext["linear"], n_out=ext["n_out"]), ext["out"])
             if k and k != ext.get("raise_drop", 0):
@@ -76,9 +90,11 @@ for name in sorted(os.listdir(d)):
         os.unlink(os.path.join(d, name))
         shutil.copytree(src, os.path.join(d, name))
         json.dump(g, open(f, "w"))
-print(f"rd_pass: landed {n_kv} K/V push refreshes, {n_pc} PCMM finishes")
+print(f"rd_pass: landed {n_kv} K/V push refreshes, {n_nr} softmax numerator refreshes, {n_pc} PCMM finishes")
 if kvr and n_kv != len(kvr):
     sys.exit(f"rd_pass: KV_PUSH_RAISE names {len(kvr)} blocks, {n_kv} K/V push refreshes found")
+if n_nr != len(numr):
+    sys.exit(f"rd_pass: SM_NUM_RAISE names {len(numr)} refreshes, {n_nr} found")
 PY
 fi
 KEEP="PLAN_KEEP_PLACEMENTS=bootstrap_placements/$PLAN PLAN_KEEP_PLACEMENTS_EXACT=1 PLAN_PLACER=min_cut"
@@ -106,7 +122,8 @@ for fb in sorted(glob.glob(os.path.join(b, "block_*_placement.json"))):
 print(f"rd_pass: {tot} refreshes lower")
 PY
 for f in "bootstrap_placements/$OUT"/block_*_placement.json; do cp "$f" "bootstrap_placements/$PLAN/"; done
-sed -i -e "/^rd=/d" -e "/^runtime=/s/ KV_PUSH_RAISE=[^ ]*//" -e "/^runtime=/s/ PF_PCMM_RAISE_OUT=[^ ]*//" "$CMD"
+sed -i -e "/^rd=/d" -e "/^runtime=/s/ KV_PUSH_RAISE=[^ ]*//" -e "/^runtime=/s/ SM_NUM_RAISE=[^ ]*//" -e "/^runtime=/s/ PF_PCMM_RAISE_OUT=[^ ]*//" "$CMD"
 [ -z "${KV_PUSH_RAISE:-}" ] || sed -i "/^runtime=/s|\$| KV_PUSH_RAISE=$KV_PUSH_RAISE|" "$CMD"
+[ -z "${SM_NUM_RAISE:-}" ] || sed -i "/^runtime=/s|\$| SM_NUM_RAISE=$SM_NUM_RAISE|" "$CMD"
 [ -z "${PF_PCMM_RAISE_OUT:-}" ] || sed -i "/^runtime=/s|\$| PF_PCMM_RAISE_OUT=$PF_PCMM_RAISE_OUT|" "$CMD"
-echo "rd=scripts/utils/rd_pass.sh${KV_PUSH_RAISE:+ KV_PUSH_RAISE=$KV_PUSH_RAISE}${PF_PCMM_RAISE_OUT:+ PF_PCMM_RAISE_OUT=$PF_PCMM_RAISE_OUT}" >> "$CMD"
+echo "rd=scripts/utils/rd_pass.sh${KV_PUSH_RAISE:+ KV_PUSH_RAISE=$KV_PUSH_RAISE}${SM_NUM_RAISE:+ SM_NUM_RAISE=$SM_NUM_RAISE}${PF_PCMM_RAISE_OUT:+ PF_PCMM_RAISE_OUT=$PF_PCMM_RAISE_OUT}" >> "$CMD"

@@ -140,7 +140,7 @@ def run_fake(a, log=lambda *x: print(*x, flush=True)):
     return 0 if all(res) else 1
 
 
-def planned_run(model, plan, rows, work, log=print, debug=False, secret=None):
+def planned_run(model, plan, rows, work, log=print, debug=False, secret=None, key_layout="packed", stc_cache=8):
     """The decoder's planned generation (gpt2.run_generate.GenerateRun) on the twin `model` whose cross caches are
     filled: recorded on `rows` (any rows: the twin records op streams, not tokens), compiled; the device session set
     up and every block's cross caches given before token 0 at the twin's metadata (`cross_cts`)."""
@@ -158,9 +158,9 @@ def planned_run(model, plan, rows, work, log=print, debug=False, secret=None):
             return self.fhe.encrypt(v, lv, dg)
 
     cfg = pcfg.plan_runtime(plan, "n32", base=pcfg.preset("n32_gpt2_decode"))
-    keys = _pc.KeySource.generate([], conj=True, layout="packed", secret=secret)
+    keys = _pc.KeySource.generate([], conj=True, layout=key_layout, secret=secret)
     n_fixed = sum(len(model.fixed_cache_keys(b)) for b in range(model.n_layers))
-    run = Run(GenRecorder(model, model.n_layers), plan, cfg, keys, work_dir=work, pt_rows=28, stc_cache=8,
+    run = Run(GenRecorder(model, model.n_layers), plan, cfg, keys, work_dir=work, pt_rows=28, stc_cache=stc_cache,
               pool=16 + n_fixed, log=log,        # the pool holds the cross caches' states, given once
               dyn_rot=[1] + [-i for i in range(model.rt.dims.t)])   # the push's lane moves over a t-token group
     run.debug = debug                    # every block's output and states decrypted against the twin's values
@@ -329,7 +329,8 @@ def run_planned(a, log=lambda *x: print(*x, flush=True)):
             t0 = time.time()
             handed, times = encoder_caches(resolve(a.enc_plan), chunk, a.device, os.path.join(work, "encoder"), secret)
             log(f"[asr] encoder: {len(handed)} clips' cross caches handed over in {time.time() - t0:.0f}s (incl. setup)")
-        run = planned_run(model, a.plan, rows, work, log, debug=a.debug, secret=secret)
+        run = planned_run(model, a.plan, rows, work, log, debug=a.debug, secret=secret,
+                          key_layout=a.key_layout, stc_cache=a.stc_cache)
         # the client's decrypt helpers on the device session, at the model's geometry (the session's default: GPT-2's)
         dmodel = WhisperDecoder(run.fhe, model.store, model.cfgs, core=_pc, kv_offload=False, dims=model.rt.dims)
         if handed is not None:
@@ -425,6 +426,8 @@ def main(argv=None, clips=None):
     ap.add_argument("--capture-pos", type=int, default=0)
     ap.add_argument("--structure-only", action="store_true", help="capture without magnitudes (capture_mags fills)")
     ap.add_argument("--device", type=int, default=None, help="planned: the GPU (correctness runs on 0)")
+    ap.add_argument("--key-layout", default=None, choices=("dense", "packed"), help="default by card: defaults.apply_card")
+    ap.add_argument("--stc-cache", type=int, default=None, help="default by model and card: defaults.apply_card")
     ap.add_argument("--work-dir", default=None)
     ap.add_argument("--debug", action="store_true", help="planned: each block decrypted against the twin (slow)")
     ap.add_argument("--force", action="store_true", help="planned: run on a busy GPU")
@@ -447,6 +450,9 @@ def main(argv=None, clips=None):
         print(f"GPU {a.device} has other processes: {busy}; refusing (use --force)", file=sys.stderr)
         return 2
     a.plan = resolve(a.plan)
+    from perseus.examples.defaults import apply_card, apply_env
+    apply_env("whisper_decode")          # the decoder's; the encoder's process starts from the launch env (_ENV0)
+    apply_card("whisper_decode", a)
     return run_planned(a)
 
 

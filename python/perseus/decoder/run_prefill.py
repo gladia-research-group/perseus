@@ -159,6 +159,15 @@ def _planned(a, model, toks, gt, ref, results=None):
     return 0
 
 
+def pcmm_batch(name, a):
+    """The PCMM finish group size of a run: --pcmm-batch, else PF_PCMM_BATCH's (the shell's or the plan's: None), else 2
+    for Llama's prefill where it takes the prefill kernels."""
+    from perseus.examples.defaults import prefill_kernels
+    if a.pcmm_batch is not None or switch("PF_PCMM_BATCH"):
+        return a.pcmm_batch
+    return 2 if name == "llama_prefill" and prefill_kernels(name, a) else None
+
+
 def main(argv=None, results=None):
     from perseus.runner.env import gpu_busy
     ap = argparse.ArgumentParser()
@@ -183,8 +192,8 @@ def main(argv=None, results=None):
     ap.add_argument("--cpu", action="store_true", help="the encrypted run on the host device (PERSEUS_DEVICE=cpu): the GPU kernels' results, on the CPU")
     ap.add_argument("--fake-kl", action="store_true",
                     help="with --fake: the logits' KL against the fp32 model computed on the CPU (the approximations' error)")
-    ap.add_argument("--key-layout", choices=("dense", "packed"), default="packed",
-                    help="planned: rotation keys resident (dense) or 28-bit b + seed regenerated per use (packed)")
+    ap.add_argument("--key-layout", choices=("dense", "packed"), default=None,
+                    help="planned: rotation keys resident (dense) or 28-bit b + seed regenerated per use (packed); default by card")
     ap.add_argument("--pt-rows", type=int, default=28, help="planned: rows per plaintext slot (0 = every prime)")
     ap.add_argument("--stc-cache", type=int, default=8, help="planned: StC-first last-stage cache entries")
     ap.add_argument("--graphs", action="store_true", help="planned: capture each block as CUDA graphs")
@@ -197,7 +206,8 @@ def main(argv=None, results=None):
                     help="planned: CtS level budget of the dropped raise variants (0 = the shipped CtS; default: the "
                          "plan's FIDESLIB_CTS_ALT_BUDGET)")
     ap.add_argument("--pcmm-batch", type=int, default=None,
-                    help="planned: PCMM finish group size (default: the plan's PF_PCMM_BATCH, else 4)")
+                    help="planned: PCMM finish group size (default: the plan's PF_PCMM_BATCH, else 2 for Llama's 128 "
+                         "tokens on one GPU, 4 elsewhere)")
     ap.add_argument("--warmup", type=int, default=None, choices=(0, 1),
                     help="planned: an untimed forward of another prompt first (default: the plan's PF_WARMUP)")
     ap.add_argument("--tap-block", type=int, default=None, help="planned: compare this block's intermediates with the twin")
@@ -207,13 +217,15 @@ def main(argv=None, results=None):
     a = ap.parse_args(argv)
     if a.cpu:
         os.environ["PERSEUS_DEVICE"] = "cpu"
-    from perseus.examples.defaults import apply_env, default_plan
+    from perseus.examples.defaults import apply_card, apply_env, default_plan, on_one_gpu
     from . import hf
     from .arch import model_entry
     entry = model_entry(hf.NAME)
-    apply_env(entry.prefill if entry else "llama_prefill")
+    name = entry.prefill if entry else "llama_prefill"
+    apply_env(name)
+    apply_card(name, a)
     if a.plan is None and not (a.fake or a.capture):
-        a.plan = default_plan(entry.prefill if entry else "llama_prefill", a.tokens)
+        a.plan = default_plan(name, a.tokens, one_gpu=on_one_gpu())
     planned = not a.fake
     if planned and (not a.plan or a.capture):
         # the new runtime has no eager device path: a forward is a planned run (its stream recorded on the CPU twin)
@@ -250,6 +262,7 @@ def main(argv=None, results=None):
     for k, v in over.items():          # a plan's PF_* switches (the arm it was made for); the shell's win
         if k.startswith("PF_"):
             os.environ.setdefault(k, str(v))
+    a.pcmm_batch = pcmm_batch(name, a)
     pcmm = switch("PF_LINEAR", "") == "pcmm"
     if pcmm and a.plan and not switch("PF_PCMM_CALIB_IN"):   # a PCMM plan carries its calibration
         from perseus._paths import resolve

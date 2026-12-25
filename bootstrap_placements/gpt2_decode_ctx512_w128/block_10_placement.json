@@ -101,7 +101,7 @@
     "sc_blk10_softmax_53": 6,
     "sc_blk10_ln1_9": 10,
     "sc_blk10_ln2_9": 10,
-    "sc_blk10_down_1": 9,
+    "sc_blk10_down_1": 11,
     "sc_blk10_softmax_92": 8
   },
   "raise_drop": {

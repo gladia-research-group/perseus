@@ -133,7 +133,7 @@
   "correction_factor": {
     "sc_blk11_ln2_2": 19,
     "sc_blk11_softmax_47": 6,
-    "sc_blk11_up_158": 4,
+    "sc_blk11_up_158": 6,
     "sc_blk11_ln1_120": 10,
     "sc_blk11_ln2_210": 11,
     "sc_blk11_softmax_66": 8,

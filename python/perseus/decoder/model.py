@@ -53,7 +53,7 @@ class LlamaModel(ImplModel):
         # a softmax centred on key 0 (ref_keys): its block's K cache holds every key minus key 0, unless an attention
         # soft-cap sits between the scores and the softmax (cap tanh(s / cap) is not shift-invariant): the cache stays
         # raw and the softmax centres after the cap (attention._centre_mapped)
-        self.kv = [ComplexKVCache(self.rt.dims.d_head, centre=self._centred(b)) if Cache is ComplexKVCache
+        self.kv = [ComplexKVCache(self.rt.dims.d_head, centre=self._centred(b), shift=self._shift(b)) if Cache is ComplexKVCache
                    else Cache(self.rt.dims.d_head) for b in range(self.n_layers)]
         # LLAMA_GQA=1: K / V caches hold each KV head once (attention.mha_gqa on self.sub)
         self.G = self.H // self.H_kv if switch_on("LLAMA_GQA") else 1
@@ -150,6 +150,16 @@ class LlamaModel(ImplModel):
         """Block b's K cache holds every key minus key 0 (a centred softmax without a score map)."""
         return bool(self.cfgs.block(b)[2].ref_keys) and not self.arch.attn_softcap
 
+    def _shift(self, b):
+        """(name, slot vector) of the public vector block b's keys are pushed minus (SoftmaxCfg.shift_vec), or None."""
+        cfg = self.cfgs.block(b)[2]
+        if not cfg.shift_vec:
+            return None
+        if self.arch.attn_softcap or self.packing != "cachemir_complex" or switch_on("LLAMA_GQA"):
+            raise ValueError("a shifted softmax needs the cachemir_complex decode, no attention soft-cap, no LLAMA_GQA")
+        from perseus.impl.attention import shift_slots
+        return f"b{b}", shift_slots(self.rt.dims, cfg)
+
     # ── the BOS prefix ──
     def prefix_caches(self):
         """The plain slot vectors of every block's cache after the BOS push (prefix.py)."""
@@ -165,13 +175,13 @@ class LlamaModel(ImplModel):
                 for b in range(self.n_layers):
                     kfs = [P.expanded_heads(k, Hc, self.H_kv, dh, dc.H) for k in Ks[b]]
                     vfs = [P.expanded_heads(v, Hc, self.H_kv, dh, dc.H) for v in Vs[b]]
-                    out.append(P.plain_cache_n(dc, kfs, vfs, self.packing, self.rope, centre=self._centred(b)))
+                    out.append(P.plain_cache_n(dc, kfs, vfs, self.packing, self.rope, centre=self._centred(b), shift=self._shift(b)))
                 self._prefix = out
                 return out
             for b, (k, v) in enumerate(self.w.bos_kv(self.n_layers)):
                 kf = P.expanded_heads(k, Hc, self.H_kv, dh, dc.H)
                 vf = P.expanded_heads(v, Hc, self.H_kv, dh, dc.H)
-                out.append(P.plain_cache(dc, kf, vf, self.packing, self.rope, centre=self._centred(b)))
+                out.append(P.plain_cache(dc, kf, vf, self.packing, self.rope, centre=self._centred(b), shift=self._shift(b)))
             self._prefix = out
         return self._prefix
 

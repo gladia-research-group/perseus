@@ -25,4 +25,8 @@ def test_window_lookup():
     assert [b for b, _d in default_windows("gpt2_decode", 512)] == [16, 128, 256, 384, 512]
     assert default_windows("gpt2_decode", 513) is None
     assert default_windows("llama_decode")[-1][1].endswith("bootstrap_placements/llama31_8b_decode_ctx512_w512")
+    # one plan for every position on one GPU; the other models' stay
+    assert [(b, d.rsplit("_", 2)[1]) for b, d in default_windows("llama_decode", 512, few_gpus=True)] == [(512, "norm14")]
+    assert default_windows("llama_decode", 513, few_gpus=True) is None
+    assert default_windows("gemma2_decode", few_gpus=True) == default_windows("gemma2_decode")
     assert default_windows("bert") is None

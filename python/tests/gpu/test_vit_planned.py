@@ -2,7 +2,7 @@
 block 0, two-page bidirectional CCMM attention, every block a compiled `Program` run in Rust; the 4 EuroSAT images of
 the old repro set vs the float64 model.
 
-Gates (the full gate is the paired `vit.run_prefill --n 4 --plan bootstrap_placements/vit_b16_224`):
+Gates (the full gate is the paired `vit.run_prefill --n 4 --plan bootstrap_placements/vit_b16_224_n`):
 top-1 and top-5 4/4, device free memory flat. Long: ~10 min (GPU_JOB_TIMEOUT 7200 under tools/gpu.sh).
 """
 from __future__ import annotations
@@ -15,7 +15,7 @@ pytestmark = pytest.mark.gpu
 
 _pc = pytest.importorskip("perseus._pc")
 
-PLAN = "bootstrap_placements/vit_b16_224"
+PLAN = "bootstrap_placements/vit_b16_224_n"
 IMAGES = "scripts/repro/data/vit_eurosat"
 
 
