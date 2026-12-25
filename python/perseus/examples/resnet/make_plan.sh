@@ -17,7 +17,8 @@ _venv="$REPO/.venv/bin/python"
 PYTHON="${PYTHON:-$_venv}"
 "$PYTHON" -m perseus.examples.resnet.calibrate --degs 7,7,27 --eps 0.0078125 --margin 1.5 --n 10000
 rm -rf "$GRAPH_DIR"
-"$PYTHON" -m perseus.examples.resnet.run --fake --n 1 --capture "$GRAPH_DIR"
+"$PYTHON" -m perseus.examples.resnet.run --fake --n 1 --configs configs/model/approximation/resnet20_cifar10/configs.json \
+    --capture "$GRAPH_DIR"
 PLAN_SPARSE_SLOTS= PYTHON="$PYTHON" bash "$PKG/examples/gpt2/make_plan.sh" "$GRAPH_DIR" "$OUT_NAME"
 cat > "bootstrap_placements/$OUT_NAME/PLAN_CMD.txt" <<EOF
 graph=$GRAPH_DIR

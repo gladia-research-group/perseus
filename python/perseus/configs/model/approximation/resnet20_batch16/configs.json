@@ -1,0 +1,6 @@
+{
+ "lp": "configs/model/approximation/resnet20/configs.json",
+ "conv": {
+  "layout": "batch16"
+ }
+}

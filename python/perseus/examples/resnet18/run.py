@@ -26,7 +26,8 @@ def _net(a, sd, act):
     from .model import ResNet18
     stream = () if a.stream in ("", "none") else "all" if a.stream == "all" else tuple(a.stream.split(","))
     return ResNet18(sd, act, scales=a.scales, one_stage=True, cplx=not a.real, stream=stream, conv_step=a.conv_step,
-                    lp=getattr(a, "lp", None), fold=a.fold, dead=getattr(a, "dead", ()))
+                    lp=getattr(a, "lp", None), fold=a.fold, dead=getattr(a, "dead", ()),
+                    pool_late=a.pool_late, head_copies=a.head_copies)
 
 
 def _mirror(a, sd, act, x, y, ref):
@@ -260,7 +261,7 @@ def main(argv=None, results=None):
     ap.add_argument("--start", type=int, default=0)
     ap.add_argument("--configs", default=None)
     ap.add_argument("--exact-relu", action="store_true")
-    ap.add_argument("--key-layout", choices=("dense", "packed"), default="packed")
+    ap.add_argument("--key-layout", choices=("dense", "packed"), default=None, help="default by card: defaults.apply_card")
     ap.add_argument("--low-band", type=int, default=6, help="band the model's rotation keys at this top limb (0: "
                     "full band; the convs run at limb 6: same speed, keys -4.6 GB)")
     ap.add_argument("--pool", type=int, default=64)
@@ -268,13 +269,16 @@ def main(argv=None, results=None):
     ap.add_argument("--real", action="store_true", help="real packing (no complex pairs)")
     ap.add_argument("--fold", action="store_true", help="convs with one real output ciphertext take its real part once (mconv.RealOutMap: half the products; a lone real input folded); the plan's capture sets it")
     ap.add_argument("--drop-dead", action="store_true", help="leave the stem channels whose ReLU output is 0 on every input (weights.dead_stem) out of the stem conv, the pool and the stem ReLU (exact); the plan's capture sets it")
+    ap.add_argument("--pool-late", action="store_true", help="the stem ReLU multiplies by the pool's scale ratio after its refresh (exact; no refresh on the last comparison's other operand); the plan's capture sets it")
+    ap.add_argument("--head-copies", action="store_true", help="the fc on the output's free copies (model._head_copies: 24 products for 576; exact); the plan's capture sets it")
     ap.add_argument("--conv-step", action="store_true", help="the convs in a step of their own (the plan's capture: "
                     "a plan forbidding refreshes there refreshes the split reals, as pairs)")
     ap.add_argument("--stream", default="all", help="convs whose plaintexts stream as coefficient rows: all, none "
                     "(every plaintext resident), or name prefixes (layer4,layer3.1)")
     a = ap.parse_args(argv)
     if not (a.sim or a.mirror or a.fake or a.plan):
-        a.plan = DEFAULT_PLAN
+        from perseus.examples.defaults import default_plan, on_one_gpu
+        a.plan = default_plan("resnet18", one_gpu=on_one_gpu())
     if a.plan:      # the model switches the plan's capture ran with (PLAN_CMD.txt capture=)
         from perseus._paths import resolve as _res
         from perseus.config import _plan_cmd
@@ -282,8 +286,17 @@ def main(argv=None, results=None):
         a.conv_step = a.conv_step or "--conv-step" in cap
         a.fold = a.fold or "--fold" in cap
         a.drop_dead = a.drop_dead or "--drop-dead" in cap
+        a.pool_late = a.pool_late or "--pool-late" in cap
+        a.head_copies = a.head_copies or "--head-copies" in cap
         if "--input-level" in cap:
             a.input_level = int(cap[cap.index("--input-level") + 1])
+        if os.path.realpath(_res(a.plan)) == os.path.realpath(_res(DEFAULT_PLAN)):      # its kernels (one GPU)
+            from perseus.examples.defaults import apply_card, apply_env, on_one_gpu
+            if on_one_gpu():
+                apply_env("resnet18")
+            a.device = None
+            apply_card("resnet18", a)
+    a.key_layout = a.key_layout or "packed"
     from perseus._paths import resolve
     from . import weights as R
     from .model import relu_exact

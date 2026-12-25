@@ -44,7 +44,8 @@ class ResnetImpl(ImplModel):
         return xs, None, self.token_end(0)
 
     def logits(self, xs):
-        return self.net.logits([np.real(self.rt.ops.decrypt_slots_complex(x)) for x in xs])
+        part = np.asarray if getattr(self.net, "batch", 1) > 1 else np.real    # a batch: images in both parts
+        return self.net.logits([part(self.rt.ops.decrypt_slots_complex(x)) for x in xs])
 
 
 class ResnetPlanned(EncoderPlannedPrefill):
@@ -67,7 +68,8 @@ class ResnetPlanned(EncoderPlannedPrefill):
         return self.model.net.encode(img)
 
     def logits(self, regs):
-        return self.model.net.logits([np.real(v) for v in self.decrypt(regs)])
+        part = np.asarray if getattr(self.model.net, "batch", 1) > 1 else np.real
+        return self.model.net.logits([part(v) for v in self.decrypt(regs)])
 
     def onehot(self, regs):
         return self.model.net.onehot([np.real(v) for v in self.decrypt(regs)])

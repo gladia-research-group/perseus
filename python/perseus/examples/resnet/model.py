@@ -26,8 +26,8 @@ def _step(ops, label):
     return inf.step(label) if hasattr(inf, "step") else contextlib.nullcontext()
 
 
-def relu_exact(ops, xs, site, gain=1.0, geom=None):
-    return [gain * np.maximum(x.real, 0.0) for x in xs]
+def relu_exact(ops, xs, site, gain=1.0, geom=None, mask=None):
+    return [gain * np.maximum(x.real, 0.0) * (1.0 if mask is None else mask) for x in xs]
 
 
 class ResNet20:

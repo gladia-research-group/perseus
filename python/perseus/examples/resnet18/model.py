@@ -144,7 +144,7 @@ def s2d4(img):
 
 class ResNet18:
     def __init__(self, sd, act=relu_exact, slots=1 << 15, scales=None, one_stage=True, n1=None, cplx=True,
-                 stream=(), conv_step=False, lp=None, fold=False, dead=()):
+                 stream=(), conv_step=False, lp=None, fold=False, dead=(), pool_late=False, head_copies=False):
         """`cplx`: the ciphertexts between the ReLUs complex-packed (two real ciphertexts per complex one,
         mconv.ComplexMap: half the plaintexts and products); a conv's output is split into its reals for the ReLU (one
         conjugation; the split doubles, so every conv carries 1 / (2 B)) and the ReLU outputs joined back (free).
@@ -153,7 +153,10 @@ class ResNet18:
         conv. `scales` {site: B} (a float or per channel); `lp` the configs.json "lp" section (lowdepth.py): the pool on B_stem itself (the stem ReLU reads its output
         undoubled), the comparisons' per-channel constants, the head's spare-slot constant. `dead`: stem channels whose
         ReLU output is 0 on every input (weights.dead_stem), left out of the stem conv, the pool and the stem ReLU (the
-        live channels first, whole real ciphertexts: layer1 reads the dead ones as the zero imaginary part); exact."""
+        live channels first, whole real ciphertexts: layer1 reads the dead ones as the zero imaginary part); exact.
+        `pool_late` (lp pool "own"): the pool stays on its own scale and the stem ReLU multiplies by B_mp / B_stem after
+        its refresh (else the last comparison's other operand takes that product, one level past the refresh entry).
+        `head_copies`: the head's fc on the output's free copies (`_head_copies`)."""
         stem, blks, (fw, fb) = R.blocks(sd)
         self.act, self.one_stage, self.slots, self.cplx = act, one_stage, slots, cplx
         self.conv_step = conv_step
@@ -205,6 +208,7 @@ class ResNet18:
         if own:
             pool_B = pst(lp["mp"]["B"])
             self.k_pool = _scalar(pool_B / B("stem"), "lp pool own: B_mp / B_stem")
+        self.k_late, self.k_pool = (self.k_pool, 1.0) if pool_late else (1.0, self.k_pool)
         Ws, bs = sc((np.asarray(stem[0])[:live], np.asarray(stem[1])[:live]), 1.0,
                     dbl * (np.asarray(pool_B)[:live] if np.ndim(pool_B) else pool_B))
         self.stem = conv_map(stem_s2d(Ws), np.tile(bs, 4), self.g_in, g_ph, 1, name="stem", n1=n1)
@@ -243,7 +247,8 @@ class ResNet18:
             from .lowdepth import spare_tail
             n_sp = (1 << max(g.H - 1, 0).bit_length()) ** 2 - g.H ** 2
             fb = fb - fw @ (n_sp * spare_tail(lp, blks, dead) / g.H ** 2)
-        self._head(fw, fb, s, g)
+        self.head_copies = head_copies
+        (self._head_copies if head_copies else self._head)(fw, fb, s, g)
         self._attach_stream(stream)
 
     def _attach_stream(self, stream):
@@ -288,11 +293,92 @@ class ResNet18:
         self.fc = triples_map(o, cols, W[o, cc], n, name="head.fc", bias=bias)
         self.n_cls = O
 
+    def _head_copies(self, fw, fb, s, g, R=32, B=16):
+        """The head in 24 products and 35 rotations (`_head`: 576 and 122), the same two levels. Only slots 0..O-1 of
+        the result are read, so the output has R free copies:
+        * `compact` as 8 masked rotations (row u of every block to slots 8 u + v), three rotate-and-adds by 4096 + 64 and
+          three by 512, 1024, 2048: every slot holds a channel, `kap`[slot], each run of 512 all of them, the runs of
+          each block shifted by 64 against the one before;
+        * z' = z + i rot(z, 256), and output copy r at slots r p + o: a copy reads other channels with the same B baby
+          rotations, so the B products cover all of them; log2(R) rotate-and-adds by p 2^j bring the copies onto copy 0,
+          one conjugation takes the real part. The other slots end up with partial sums of the logits."""
+        n, C, O = self.slots, g.C, fw.shape[0]
+        assert (n, C, g.nb, g.sub, g.S, GRID, g.n_ct) == (1 << 15, 512, 8, 64, 4096, 64, 1), g
+        assert g.H == 7
+        self.pool_steps = [g.g * k * m for k in (1, 2, 4) for m in (1, GRID)]
+        blk, r8 = np.arange(8)[:, None] * 4096, np.arange(8)[None, :]
+        self.hc_masks = []
+        for u in range(8):
+            v = np.zeros(n)
+            v[(blk + 8 * u + r8).reshape(-1)] = 1.0
+            self.hc_masks.append((56 * u, v))
+        self.rep_steps = [4160, 2 * 4160, 4 * 4160, -512, -1024, -2048]
+        kap = np.full(n, -1)
+        for b in range(8):
+            for j in range(8):
+                for q in range(8):
+                    kap[(b * 4096 - 64 * j + 512 * q + np.arange(64)) % n] = ((b + j) % 8) * 64 + np.arange(64)
+        assert (kap >= 0).all()
+        o = np.arange(O)
+        for p in range(O, n // R + 1):                          # the copies' spacing whose shifts cover every channel
+            base = np.arange(R)[:, None] * p + o
+            if base.max() >= n:
+                continue
+            for e in (1, 2, 4, 8, 16):
+                d = np.arange(B) * e
+                c = np.stack([kap[(base[None] + d[:, None, None] + h) % n] for h in (0, 256)])     # (2, B, R, O)
+                if all(len(np.unique(c[..., k])) == C for k in range(0, O, 37)) and \
+                        all(len(np.unique(c[..., k])) == C for k in o):
+                    break
+            else:
+                continue
+            break
+        else:
+            raise ValueError("head_copies: no spacing covers the channels")
+        W = fw * (s / g.H ** 2)
+        vecs = np.zeros((B, n), dtype=np.complex128)
+        for k in o:                                             # each channel once, at its first (part, baby, copy)
+            ch, at = np.unique(c[..., k], return_index=True)
+            h, b, r = np.unravel_index(at, c.shape[:3])
+            np.add.at(vecs, (b, r * p + k), 0.5 * W[k, ch] * np.where(h == 0, 1.0, -1j))
+        self.hc_fc = [(int(d[b]), vecs[b]) for b in range(B)]
+        self.hc_sum = [p << j for j in range(R.bit_length() - 1)]
+        self.hc_bias = np.zeros(n)
+        self.hc_bias[:O] = fb
+        self.hc_plan = {"p": p, "babies": d.tolist(), "copies": R}
+        self.compact = self.fc = None
+        self.n_cls = O
+
+    def _head_copies_stage(self, ops, x):
+        def msum(x, terms, name):
+            rot = iter(ops.rotate_many(x, [k for k, _v in terms if k]))
+            acc = None
+            for k, v in terms:
+                t = ops.mult_pt(x if k == 0 else next(rot), v, key=f"{name}.{k}")
+                if acc is None:
+                    acc = t
+                else:
+                    ops.inplace_add(acc, t)
+            return acc
+        z = msum(x, self.hc_masks, "head.compact")
+        for st in self.rep_steps:
+            z = ops.add(z, ops.rotate(z, st))
+        z = ops.add(z, ops.mult_i(ops.rotate(z, 256)))
+        y = msum(z, self.hc_fc, "head.fc")
+        for st in self.hc_sum:
+            y = ops.add(y, ops.rotate(y, st))
+        y = ops.add(y, ops.conjugate(y))
+        return [ops.add_pt(y, self.hc_bias, key="head.fc.0.bias")]
+
     def head_stage(self, ops, xs):
         with _step(ops, "head"):
             x = xs[0]
+            if self.head_copies:        # at the convs' level: the last refresh then raises short like the others
+                x = ops.level_drop(x, 48)
             for st in self.pool_steps:
                 x = ops.add(x, ops.rotate(x, st))
+            if self.head_copies:
+                return self._head_copies_stage(ops, x)
             z = self.compact.apply(ops, [x])[0]
             for st in self.rep_steps:
                 z = ops.add(z, ops.rotate(z, st))
@@ -337,15 +423,19 @@ class ResNet18:
         out = [self.stem]
         for _n, m1, m2, msh, _g in self.blocks:
             out += [m1, m2] + ([msh] if msh is not None else [])
-        return out + [self.compact, self.fc]
+        return out + ([] if self.head_copies else [self.compact, self.fc])
 
     def rotation_groups(self):
         """The step lists rotated together (each map's hoisted baby steps of one input), mod slots."""
-        return [{int(b) % self.slots for b in bs} - {0} for m in self.maps() for bs in m.babies.values()]
+        hc = [[k for k, _v in t] for t in (self.hc_masks, self.hc_fc)] if self.head_copies else []
+        return [{int(b) % self.slots for b in bs} - {0} for bs in
+                [bs for m in self.maps() for bs in m.babies.values()] + hc]
 
     def rotations(self):
         steps = {s for m in self.maps() for s in m.rotations()}
         steps |= {s % self.slots for s in self.pool_steps + self.rep_steps + [-1, -GRID]}
+        if self.head_copies:
+            steps |= {s % self.slots for s in [k for k, _v in self.hc_masks + self.hc_fc] + self.hc_sum + [256]}
         return sorted(steps - {0})
 
     # ── stages ──
@@ -385,6 +475,8 @@ class ResNet18:
         m = self._max(ops, self._max(ops, c0, c1, "mp.4"), shr(c1), "mp.5", self.k_pool)
         m2 = [ops.add(x, x) for x in m] if self.stem_double else m
         with _step(ops, "relu"):
+            if self.k_late != 1.0:
+                m2 = [ops.mult(x, self.k_late) for x in m2]
             out = self._rshift(ops, self.act(ops, m2, "stem", self.gain["stem"], geom=self.g_ph), "stem")
         return self._out_join(ops, out)
 
@@ -429,5 +521,8 @@ class ResNet18:
             out[name + ".c1"], out[name + ".c2"] = m1.stats(), m2.stats()
             if msh is not None:
                 out[name + ".sc"] = msh.stats()
-        out["head.compact"], out["head.fc"] = self.compact.stats(), self.fc.stats()
+        if self.head_copies:
+            out["head"] = {"pts": len(self.hc_masks) + len(self.hc_fc), **self.hc_plan}
+        else:
+            out["head.compact"], out["head.fc"] = self.compact.stats(), self.fc.stats()
         return out

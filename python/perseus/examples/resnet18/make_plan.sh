@@ -14,7 +14,8 @@
 # NTT_GB (default 34, runtime PC_COEFF_NTT_GB): device GB of stored NTT rows of the streamed convs (packed, the float
 # rows they free reused), sized for a 96 GB card: the run stops when it leaves under 5 GB free after the capture; a
 # smaller GPU takes a smaller value (0: none).
-# CAPTURE_ARGS: run.py switches of the capture (default --fold --drop-dead: the plan carries them, the run reads them).
+# CAPTURE_ARGS: run.py switches of the capture (default --fold --drop-dead --pool-late --head-copies: the
+# plan carries them, the run reads them).
 # RAISE_DROPS: the drops the runtime builds variants for (a site's drop rounds down to one of them; default 1,2,3,4);
 # RAISE_DROP_MAX the largest the search may assign (default 4: landing 36, the deepest the StC-first routes allow;
 # the composite-ladder configs (resnet18_imagenet_fp) were planned with RAISE_DROPS=1 RAISE_DROP_MAX=3).
@@ -31,7 +32,7 @@ _venv="$REPO/.venv/bin/python"
 [ -x "$_venv" ] || _venv=python3
 PYTHON="${PYTHON:-$_venv}"
 RAISE_DROPS="${RAISE_DROPS:-1,2,3,4}"
-CAPTURE_ARGS="${CAPTURE_ARGS---fold --drop-dead}"     # the exact rewrites (run.py --fold, --drop-dead); "" for none
+CAPTURE_ARGS="${CAPTURE_ARGS---fold --drop-dead --pool-late --head-copies}"     # the exact rewrites (run.py); "" for none
 RAISE_DROP_MAX="${RAISE_DROP_MAX:-4}"
 NTT_GB="${NTT_GB:-34}"
 RUNTIME="FIDESLIB_BTS_STC_FIRST=2 FIDESLIB_BTS_STC_FIRST_ROUTES=dense FIDESLIB_BTS_STC_FIRST_CF=13 FIDESLIB_BTS_STC_FIRST_STAGED_ONLY=0 CHAIN_PRESET=n32sph FAKECAP_STC_ENTRY=50 FIDESLIB_BTS_RAISE_DROPS=$RAISE_DROPS"
