@@ -1,6 +1,6 @@
 # Encrypted speech to text
 
-Whisper base.en turns a spoken clip of up to 8 s into text fully encrypted, in 19.2 s for the audio and then 1.39 s
+Whisper base.en turns a spoken clip of up to 8 s into text fully encrypted, in 18.4 s for the audio and then 1.37 s
 per token of the transcript on one GPU. The transcripts below were produced this way from LibriSpeech test-clean
 clips.
 

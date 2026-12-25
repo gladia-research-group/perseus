@@ -1,7 +1,7 @@
 % The paper's comparison tables for README.md (paper-org/main.tex, 10-19), one page per table, every table the full
 % line width. Render: bash assets/render.sh paper-tables, which writes paper-tables-<page>-{light,dark}.png in the order
 % of the pages line below. \darkmode switches the palette.
-% pages: overview llama gemma gpt2 vit bert resnet whisper sana scaling core
+% pages: overview cnn llama gemma gpt2 vit bert resnet whisper sana scaling core
 % border: 14pt left and right, 4pt top and bottom (stacked in the README, the tables sit close together)
 \documentclass[border={14pt 4pt 14pt 4pt},varwidth=17.2cm,multi=tbl]{standalone}
 \usepackage{newtxtext,newtxmath}
@@ -24,22 +24,22 @@
 % Llama-3.1-8B decode on the degree-47 EvalMod windows (llama31_8b_decode_ctx512_w*, 2026-11-23, GPU 3 alone,
 % scripts/repro/llama_decode.sh PP=500, 2 rounds: medians 6.117 / 6.110 s, 12/12 top-1; its 16-token memory run
 % PC_PT_CACHE=0 peaks at 54497 MiB used, both rounds)
-\newcommand{\llamapf}{53.6}\newcommand{\llamadec}{4.91}\newcommand{\gptpf}{6.04}\newcommand{\gptdec}{1.41}
-\newcommand{\vitimg}{17.7}\newcommand{\bertin}{7.36}
+\newcommand{\llamapf}{45.2}\newcommand{\llamadec}{3.33}\newcommand{\gptpf}{5.62}\newcommand{\gptdec}{1.34}
+\newcommand{\vitimg}{15.1}\newcommand{\bertin}{6.86}
 % Llama-3-8B decode with the encrypted argmax (llama_decode.sh --argmax, PP=500, 2026-12-22): 4.907 s, 9/9 top-1.
 % ResNet-18 on ImageNet (resnet18.sh, 2026-12-22): 0.997 s median of 64 images, encryption and decryption included;
 % 714/1000 top-1 encrypted, the float64 model's 722 (98.9 %); peak used 90839 MiB.
-\newcommand{\resnetbigimg}{0.997}\newcommand{\resnetbigmem}{88.7}
+\newcommand{\resnetbigimg}{0.88}\newcommand{\resnetbigmem}{80.1}
 % ResNet-20 on CIFAR-10, the default plan resnet20_folded (scripts/repro/resnet20.sh, 2026-11-18, GPU 3 alone: 2 runs of
 % 64 test images, CUDA graphs, medians 0.320 and 0.322 s, 64/64 argmax agreement with the float64 model; peak used 35.5
 % GiB by nvidia-smi, free 59.58 GB after setup; top-1 on the first 1,000 test images 925, the float64 model's 925)
-\newcommand{\resnetimg}{0.321}\newcommand{\resnetmem}{35.5}\newcommand{\resnettop}{92.5}
+\newcommand{\resnetimg}{0.163}\newcommand{\resnetmem}{27.6}\newcommand{\resnettop}{92.8}
 % Gemma-2-2B on the decoder port (2026-11-19, GPU 4 alone, 2 rounds): prefill 29.70 / 29.71 s (lowest free 14.49 GiB),
 % decode 5.494 / 5.485 s per token at positions 500-511 (plans gemma2_2b_decode_ctx512_w*)
-\newcommand{\gemmapf}{29.7}\newcommand{\gemmadec}{5.23}\newcommand{\gemmapfmem}{80.5}\newcommand{\gemmadecmem}{57.1}
+\newcommand{\gemmapf}{29.5}\newcommand{\gemmadec}{5.23}\newcommand{\gemmapfmem}{80.5}\newcommand{\gemmadecmem}{57.1}
 % SANA-Sprint text to image (2026-11-19, the text encoder on the Gemma-2 decoder port, GPU 4 alone: forwards 2 and 3,
 % 266.59 and 266.58 s, after a 318 s first forward; lowest free 18.30 GiB)
-\newcommand{\sanaimg}{267}\newcommand{\sanamem}{76.7}
+\newcommand{\sanaimg}{259}\newcommand{\sanamem}{76.8}
 % Whisper base.en speech to text (2026-11-21, GPU 4 alone, scripts/repro/whisper_asr.sh, 2 rounds): encoder s/clip the
 % median of the clip walls over one 10-s window (CUDA graphs, the pruned plan with its raise-drop re-pass, 1526 refreshes;
 % 19.16 / 19.16 s), decode s/token the median of the server's token times (forward + argmax drained, the client's
@@ -48,14 +48,14 @@
 % normalizer), the float64 greedy's beside it (2026-11-21 gate on these plans: 63/64 transcripts identical, the miss a
 % 0.035-logit near tie); memory per session: the encoder's lowest free 24.96 GiB (graphs), the decoder's 38.1 GiB
 % (PC_PT_CACHE=0 the same, 38.4 GiB on its first clip)
-\newcommand{\whisperenc}{19.2}\newcommand{\whisperdec}{1.37}\newcommand{\whisperencmem}{70.0}\newcommand{\whisperdecmem}{56.9}
+\newcommand{\whisperenc}{18.4}\newcommand{\whisperdec}{1.37}\newcommand{\whisperencmem}{69.9}\newcommand{\whisperdecmem}{56.9}
 \newcommand{\whisperwer}{4.87}\newcommand{\whisperfloatwer}{4.74}\newcommand{\whisperclips}{64}
 % peak GPU memory, GiB: total (94.97) minus the lowest free of the run (the prefills replay CUDA graphs, captured in
 % the first forward after setup); the decode rows at a short context (the repro scripts' 16 tokens), without the
 % optional position cache (PC_PT_CACHE=0), Llama's and Gemma's the GPU's peak used memory over the run (their runner reports no free
 % memory)
-\newcommand{\llamapfmem}{85.1}\newcommand{\llamadecmem}{48.9}\newcommand{\gptpfmem}{59.3}\newcommand{\gptdecmem}{60.8}
-\newcommand{\vitmem}{68.1}\newcommand{\bertmem}{57.9}
+\newcommand{\llamapfmem}{82.6}\newcommand{\llamadecmem}{48.9}\newcommand{\gptpfmem}{59.5}\newcommand{\gptdecmem}{71.0}
+\newcommand{\vitmem}{59.9}\newcommand{\bertmem}{58.1}
 % Two GPUs (PC_REMOTE_DEVICE; GPUs 4+5 alone, PCIe Gen5 on one switch, no NVLink): scripts/repro/* with and without
 % REMOTE=5, Gemma by PERSEUS_DECODER=gemma2_2b llama run_prefill, the Whisper encoder by whisper.run_encoder (4 clips,
 % graphs; the median of clips 2-4), SANA by the CLI with two prompts in one process (the warm second image); 1, 2, 2, 1
@@ -65,14 +65,14 @@
 % 13.57, SANA 266 / 185, ResNet 0.3215 / 0.3225. Outputs: GPT-2 --check and Llama / Gemma top-1, BERT agree, ViT 4/4,
 % ResNet 64/64 with the float64 model, SANA's two-GPU images 44-52 dB from the one-GPU image (encryption noise alone
 % gives 41-52 dB between runs).
-\newcommand{\tgllamaone}{52.3}\newcommand{\tgllamatwo}{29.0}\newcommand{\tgllamax}{1.80}
+\newcommand{\tgllamaone}{45.2}\newcommand{\tgllamatwo}{26.7}\newcommand{\tgllamax}{1.69}
 \newcommand{\tggemmaone}{29.5}\newcommand{\tggemmatwo}{18.1}\newcommand{\tggemmax}{1.63}
-\newcommand{\tggptone}{5.89}\newcommand{\tggpttwo}{3.86}\newcommand{\tggptx}{1.53}
-\newcommand{\tgvitone}{17.4}\newcommand{\tgvittwo}{10.9}\newcommand{\tgvitx}{1.60}
-\newcommand{\tgbertone}{7.22}\newcommand{\tgberttwo}{4.58}\newcommand{\tgbertx}{1.58}
-\newcommand{\tgwhisperone}{19.2}\newcommand{\tgwhispertwo}{13.6}\newcommand{\tgwhisperx}{1.41}
-\newcommand{\tgsanaone}{266}\newcommand{\tgsanatwo}{185}\newcommand{\tgsanax}{1.44}
-\newcommand{\tgresnetone}{0.322}\newcommand{\tgresnettwo}{0.323}\newcommand{\tgresnetx}{1.00}
+\newcommand{\tggptone}{5.62}\newcommand{\tggpttwo}{3.58}\newcommand{\tggptx}{1.57}
+\newcommand{\tgvitone}{15.1}\newcommand{\tgvittwo}{9.59}\newcommand{\tgvitx}{1.58}
+\newcommand{\tgbertone}{6.86}\newcommand{\tgberttwo}{4.14}\newcommand{\tgbertx}{1.66}
+\newcommand{\tgwhisperone}{18.4}\newcommand{\tgwhispertwo}{13.4}\newcommand{\tgwhisperx}{1.38}
+\newcommand{\tgsanaone}{259}\newcommand{\tgsanatwo}{185}\newcommand{\tgsanax}{1.40}
+\newcommand{\tgresnetone}{0.163}\newcommand{\resnetbatchimg}{0.038}\newcommand{\resnetbatchmem}{47.8}\newcommand{\resnetbatchtop}{92.9}
 % The decodes retimed on the release's runtime (linear maps on the fewest limbs their refreshes accept, the V cache at its
 % reader's level, unchanged K/V states not written back, a pinned staging ring; 2026-12-19, Slurm job 6339, one GPU,
 % the one next to the job's CPUs, alone): scripts/repro/llama_decode.sh PP=500 TOKENS=508 (Gemma MODEL=gemma2_2b),
@@ -95,9 +95,31 @@
 % stay; the Llama 16-token memory run PC_PT_CACHE=0 peaks at 50047 MiB used (nvidia-smi every 0.5 s), 15/16 top-1.
 % With the encrypted argmax (llama_decode.sh --argmax, 2026-12-24, Slurm job 7255): two GPUs 4.120 s (1.19x over 4.907),
 % 9/9 top-1. ResNet-18 on two GPUs (job 6958): 0.865 s, 64/64 argmax agreement with the one-GPU reference.
-\newcommand{\tgllamadectwo}{4.12}\newcommand{\tgllamadecx}{1.19}
-\newcommand{\tgresnetbigtwo}{0.865}\newcommand{\tgresnetbigx}{1.15}
+% GPT-2 decode's 16-token memory run on this release (2026-12-24, Slurm job 7531, PC_PT_CACHE=0, nvidia-smi every 0.5 s): peak
+% 72711 MiB used, 16/16 top-1, 1.374 s a token.
 \newcommand{\tggemmadectwo}{4.42}\newcommand{\tggemmadecx}{1.18}
+% Llama-3-8B decode on one NVIDIA B200 (rented, 24 December 2026, the same plan and kernels, positions 501-503): 2.284 s
+% and 0.119 s for the argmax, 4/4 words and encrypted choices.
+\newcommand{\llamadecbtwo}{2.40}
+% The other B200 times (the same card type, rented, 24 December 2026, stored keys, the card's default kernels, one public command
+% each; outputs compared with the reference in the same run, except the Whisper encoder's): Llama-3-8B prefill 31.09 s, top-1, KL 7.7e-5; GPT-2 prefill 3.86 s,
+% decode 0.921 + 0.082 s, 12/12; ViT 11.45 s, 4/4; BERT 4.71 s, KL 1.2e-10; ResNet-18 0.677 s with encryption and
+% decryption, 32/32 as the reference; ResNet-20 0.1099 s, 64/64, a batch 0.392 s, 128/128; Whisper encoder 12.73 / 12.75 s, decode
+% 0.98 s a token, 2/2 transcripts. Gemma-2 and SANA-Sprint were not run there.
+\newcommand{\llamapfbtwo}{31.1}
+% One GPU with the kernels of 24 December 2026 (RTX PRO 6000, one Slurm job each, the default commands; their words checked
+% against the runs without the kernels): Llama prefill 45.21 / 45.19 s, lowest free 12.34 GiB (job 7487); Llama decode
+% 3.18 s and 0.15 s for the argmax (7415), 16 tokens with PC_PT_CACHE=0 peak at 50087 MiB used, 16/16 top-1 (7503); GPT-2 prefill 5.62 / 5.62 s, 35.48 GiB free (7475); ViT 16.52 s, 27.03 GiB free
+% (7501); GPT-2 decode 1.340 s, 12/12 top-1 (7502); Whisper decode as above; BERT 6.86 s, 36.88 GiB free (7501); Whisper encoder 18.43 s, 69.9 GiB used; SANA 259 s, 18.2 GiB free (7403); ResNet-18 0.88 s, 715 of 1,000 against
+% the float64 model's 722, 80.1 GiB (7419, 7393); ResNet-20 0.163 s, 928 of 1,000 against 925, 27.6 GiB, and a batch of 16
+% in 0.615 s, 936 of 1,008 against 933, 47.8 GiB (7452). These replace the one-GPU values above. Two GPUs on the
+% same day and commit (7480): Llama prefill 29.24 s, GPT-2 3.74, ViT 10.39, BERT 4.24; Gemma, the Whisper encoder and SANA
+% as above.
+% 25 December 2026, two RTX PRO 6000 on one PCIe switch, the one-GPU plans and kernels (Slurm jobs 7646, 7675, 7680, and by the default commands 7681): Llama
+% prefill 26.69 s (a second forward 26.13), KL 8.7e-5; decode with the encrypted argmax 3.07 s, 5/5 choices; GPT-2 prefill
+% 3.60 / 3.57 s, KL 1.1e-5; BERT 4.16 / 4.11 s, KL 2.4e-10; ViT 9.59 / 9.59 s, 4/4, largest KL 3.5e-5. ViT's new plan (vit_b16_224_n) on one GPU: 15.13 / 15.14 s,
+% 9/9 and 4/4, largest KL 1.6e-5, 35.04 GiB free (7654). Whisper encoder 13.36 s over 8 clips, 13.63 with the older kernels (7689). These replace the two-GPU values above and ViT's.
+\newcommand{\llamadectwo}{3.07}\newcommand{\llamadecx}{1.08}
 \newcommand{\oursrow}{\rowcolor{ours}}
 \newcommand{\oc}{\cellcolor{ours}}
 \newcommand{\yes}{\textcolor{yescol}{\ding{51}}}
@@ -114,32 +136,46 @@
 \begin{tbl}
 % no padding around the rules, so the Perseus column's fill runs unbroken from rule to rule
 \renewcommand{\arraystretch}{1.3}\setlength{\aboverulesep}{0pt}\setlength{\belowrulesep}{0pt}\setlength{\extrarowheight}{2pt}
-\begin{tabularx}{\linewidth}{lL{1}rrPr}
+\begin{tabularx}{\linewidth}{lL{1}rrPrr}
 \toprule
-\textbf{Model} & \textbf{Task} & \textbf{Peak memory} & \textbf{1 GPU} & \textbf{2 GPUs} & \textbf{Speedup} \\
+\textbf{Model} & \textbf{Task} & \textbf{Peak memory} & \textbf{1 GPU} & \textbf{2 GPUs} & \textbf{Speedup} & \textbf{1 B200} \\
 \midrule
-Llama-3-8B & prefill, 128-token prompt & \llamapfmem\ GiB & \tgllamaone\ s & \textbf{\tgllamatwo\ s} & \tgllamax$\times$ \\
-Llama-3-8B & decode, one token (512-token context) & \llamadecmem\ GiB\nt{\dagger} & \llamadec\ s & \textbf{\tgllamadectwo\ s} & \tgllamadecx$\times$ \\
-Gemma-2-2B & prefill, 128-token prompt & \gemmapfmem\ GiB & \tggemmaone\ s & \textbf{\tggemmatwo\ s} & \tggemmax$\times$ \\
-Gemma-2-2B & decode, one token (512-token context) & \gemmadecmem\ GiB\nt{\dagger} & \gemmadec\ s & \textbf{\tggemmadectwo\ s} & \tggemmadecx$\times$ \\
-GPT-2 small & prefill, 128-token prompt & \gptpfmem\ GiB & \tggptone\ s & \textbf{\tggpttwo\ s} & \tggptx$\times$ \\
-GPT-2 small & decode, one token (512-token context) & \gptdecmem\ GiB\nt{\dagger} & \gptdec\ s & -- & -- \\
-ViT-B/16 & one $224\times224$ image & \vitmem\ GiB & \tgvitone\ s & \textbf{\tgvittwo\ s} & \tgvitx$\times$ \\
-BERT-base & 128-token input & \bertmem\ GiB & \tgbertone\ s & \textbf{\tgberttwo\ s} & \tgbertx$\times$ \\
-ResNet-18 & one $224\times224$ ImageNet image & \resnetbigmem\ GiB & \resnetbigimg\ s & \textbf{\tgresnetbigtwo\ s} & \tgresnetbigx$\times$ \\
-ResNet-20 & one $32\times32$ CIFAR-10 image & \resnetmem\ GiB & \tgresnetone\ s & \tgresnettwo\ s & \tgresnetx$\times$ \\
-Whisper base.en & encoder, one 10-s audio window & \whisperencmem\ GiB & \tgwhisperone\ s & \textbf{\tgwhispertwo\ s} & \tgwhisperx$\times$ \\
-Whisper base.en & decode, one token of the transcript & \whisperdecmem\ GiB & \whisperdec\ s & -- & -- \\
-SANA-Sprint 0.6B & one $768\times768$ image from a text prompt & \sanamem\ GiB & \tgsanaone\ s & \textbf{\tgsanatwo\ s} & \tgsanax$\times$ \\
+Llama-3-8B & prefill, 128-token prompt & \llamapfmem\ GiB & \tgllamaone\ s & \textbf{\tgllamatwo\ s} & \tgllamax$\times$ & 31.1\ s \\
+Llama-3-8B & decode, one token & \llamadecmem\ GiB\nt{\dagger} & \llamadec\ s & \textbf{\llamadectwo\ s} & \llamadecx$\times$ & \llamadecbtwo\ s \\
+Gemma-2-2B & prefill, 128-token prompt & \gemmapfmem\ GiB & \tggemmaone\ s & \textbf{\tggemmatwo\ s} & \tggemmax$\times$ & -- \\
+Gemma-2-2B & decode, one token & \gemmadecmem\ GiB\nt{\dagger} & \gemmadec\ s & \textbf{\tggemmadectwo\ s} & \tggemmadecx$\times$ & -- \\
+GPT-2 small & prefill, 128-token prompt & \gptpfmem\ GiB & \tggptone\ s & \textbf{\tggpttwo\ s} & \tggptx$\times$ & 3.86\ s \\
+GPT-2 small & decode, one token & \gptdecmem\ GiB\nt{\dagger} & \gptdec\ s & -- & -- & 1.00\ s \\
+ViT-B/16 & one $224\times224$ image & \vitmem\ GiB & \tgvitone\ s & \textbf{\tgvittwo\ s} & \tgvitx$\times$ & 11.5\ s \\
+BERT-base & 128-token input & \bertmem\ GiB & \tgbertone\ s & \textbf{\tgberttwo\ s} & \tgbertx$\times$ & 4.71\ s \\
+Whisper base.en & encoder, one 10-s audio window & \whisperencmem\ GiB & \tgwhisperone\ s & \textbf{\tgwhispertwo\ s} & \tgwhisperx$\times$ & 12.7\ s \\
+Whisper base.en & decode, one token & \whisperdecmem\ GiB & \whisperdec\ s & -- & -- & 0.98\ s \\
+SANA-Sprint 0.6B & one $768\times768$ image & \sanamem\ GiB & \tgsanaone\ s & \textbf{\tgsanatwo\ s} & \tgsanax$\times$ & -- \\
 \bottomrule
 \end{tabularx}
-\tcap{End to end on one and on two NVIDIA RTX PRO 6000 (96 GB, PCIe Gen5, no NVLink), 128-bit security. GPT-2 small
-and Whisper decode on one GPU. Decode times include the encrypted argmax, except Gemma-2-2B's. Peak memory is for one GPU, $^\dagger$when decoding 16 tokens, the optional position cache off.
-Llama-3-8B and Gemma-2-2B stream their weights from host memory one block at a time, while GPT-2 small keeps its weights
-on the GPU. SANA-Sprint runs two steps with its Gemma-2-2B text encoder, both encrypted. ResNet-18 keeps
-98.9\% of its float model's top-1 on 1,000 images.}
+\tcap{Transformers on one and two NVIDIA RTX PRO 6000 (PCIe) and one NVIDIA B200, 128-bit security. Llama, Gemma and GPT-2 decode
+at a 512-token context. Decode includes the encrypted argmax, except for Gemma. Peak memory is on one RTX PRO 6000, $^\dagger$when
+decoding 16 tokens.}
 \end{tbl}
 
+\begin{tbl}
+\renewcommand{\arraystretch}{1.3}\setlength{\aboverulesep}{0pt}\setlength{\belowrulesep}{0pt}\setlength{\extrarowheight}{2pt}
+\begin{tabularx}{\linewidth}{lL{1}rPr}
+\toprule
+\textbf{Model} & \textbf{Task} & \textbf{Peak memory} & \textbf{1 GPU} & \textbf{1 B200} \\
+\midrule
+ResNet-18 & one $224\times224$ ImageNet image & \resnetbigmem\ GiB & \textbf{\resnetbigimg\ s} & 0.68\ s \\
+ResNet-20 & one $32\times32$ CIFAR-10 image & \resnetmem\ GiB & \textbf{\tgresnetone\ s} & 0.110\ s \\
+ResNet-20 & per image, 16 images in one run & \resnetbatchmem\ GiB & \textbf{\resnetbatchimg\ s} & 0.024\ s \\
+\bottomrule
+\end{tabularx}
+\tcap{CNNs on one NVIDIA RTX PRO 6000 and one NVIDIA B200, 128-bit security. Peak memory is on the RTX PRO 6000.}
+\end{tbl}
+
+% Belfort (read 24 December 2026): bel.belfortlabs.com/about/results: eight B200, first token 4.8 s on 128 tokens, 590 ms a token, at
+% most 513 tokens a request, token choice on the server; one B200, Figure 9's measured one-user point, 1,497 tokens per dollar at
+% $1.73 an hour = 1.39 s a token (its chart data: 1/1.39). ResNet-20: about/fhe 29.5 ms an image, GPU not named; 92.5 % in the blog
+% post of 16 July 2026.
 % Unlike the paper (two Llama tables, prefill and decode), the README shows one, in the GPT-2 table's layout.
 \begin{tbl}
 \begin{tabularx}{\linewidth}{lXrrlc}
@@ -154,18 +190,19 @@ prefill (s) & MOAI (Zhang et al., 2026) & $8\!\to\!128$ & 3592.0\nt{\dagger *} &
  & Cerium (Jayashankar et al., 2025) & 128 & 347.5\nt{\S} & RTX PRO 6000 & \yes \\
  & Sylph (Park et al., 2026) & 128 & 116.0\nt{\dagger} & RTX PRO 6000 & \no \\
  & \oc\textbf{Perseus (ours)} & \oc 128 & \oc\textbf{\llamapf} & \oc RTX PRO 6000 & \oc\yes \\
+ & \oc\textbf{Perseus (ours)} & \oc 128 & \oc\textbf{\llamapfbtwo} & \oc B200 & \oc\yes \\
 \cdashline{1-6}
 decode (s / token) & AR-HE (Kanpak and Unat, 2026) & 32 & 1569.0\nt{\dagger} & H100 & \no \\
  & ROSETTA (Yu et al., 2026) & 512 & 311.0\nt{\dagger} & A100 & \no \\
  & Cachemir (Yu et al., 2026) & 512 & 97.0\nt{\dagger} & A100 & \semi \\
  & Sylph (Park et al., 2026) & 128 & 31.0\nt{\dagger} & RTX PRO 6000 & \no \\
+ & Bel-0 (Belfort, 2026) & 513 & 1.39\nt{\ddagger} & B200 & \no \\
  & \oc\textbf{Perseus (ours)} & \oc 512 & \oc\textbf{\llamadec} & \oc RTX PRO 6000 & \oc\yes \\
+ & \oc\textbf{Perseus (ours)} & \oc 512 & \oc\textbf{\llamadecbtwo} & \oc B200 & \oc\yes \\
 \bottomrule
 \end{tabularx}
-\tcap{Encrypted Llama-3-8B: prefill of a prompt and decode of one token; \emph{tokens} is the prompt length (prefill) or
-the context (decode). $^\dagger$Composed from per-block or per-operator timings, not run end to end; $^*$amortized over a
-batch; $^\S$replicated from the released code on our GPU. Perseus runs Llama-3.1-8B (the same architecture) end to end on
-one GPU. \legend}
+\tcap{Tokens: the prompt (prefill) or the context (decode). $^\dagger$Composed from partial timings, not run end to end.
+$^*$Amortized over a batch. $^\S$Replicated on our GPU. $^\ddagger$From the company's website. \semi\ Partly released.}
 \end{tbl}
 
 \begin{tbl}
@@ -178,8 +215,7 @@ prefill (s) & \oc\textbf{Perseus (ours)} & \oc 128 & \oc\textbf{\gemmapf} & \oc 
 decode (s / token) & \oc\textbf{Perseus (ours)} & \oc 512 & \oc\textbf{\gemmadec} & \oc RTX PRO 6000 & \oc\yes \\
 \bottomrule
 \end{tabularx}
-\tcap{Encrypted Gemma-2-2B: prefill of a prompt and decode of one token; \emph{tokens} is the prompt length (prefill) or
-the context (decode). \legend}
+\tcap{Tokens: the prompt (prefill) or the context (decode).}
 \end{tbl}
 
 \begin{tbl}
@@ -196,9 +232,7 @@ decode (s / token) & AR-HE (Kanpak and Unat, 2026) & 33 & 544.0 & H100 & \no \\
  & \oc\textbf{Perseus (ours)} & \oc 512 & \oc\textbf{\gptdec} & \oc RTX PRO 6000 & \oc\yes \\
 \bottomrule
 \end{tabularx}
-\tcap{Encrypted GPT-2 small: prefill of a prompt and decode of one token; \emph{tokens} is the prompt length (prefill) or
-the context (decode). $^\dagger$Composed from per-block timings. Perseus' decode includes the encrypted argmax that picks
-the next token on the server. \legend}
+\tcap{Tokens: the prompt (prefill) or the context (decode). $^\dagger$Composed from partial timings. \semi\ Partly released.}
 \end{tbl}
 
 \begin{tbl}
@@ -211,8 +245,7 @@ ATLAS (Xie et al., 2026) & ViT-B/16 & 2259.0 & RTX 4090 48GB & \yes \\
 \oursrow\textbf{Perseus (ours)} & ViT-B/16 & \textbf{\vitimg} & RTX PRO 6000 & \yes \\
 \bottomrule
 \end{tabularx}
-\tcap{Encrypted ViT inference of one $224\times224$ image. $^*$Amortized over a batch of 32, on a model retrained with
-polynomial layers. \legend}
+\tcap{One $224\times224$ image. $^*$Amortized over a batch of 32, retrained model.}
 \end{tbl}
 
 \begin{tbl}
@@ -226,8 +259,7 @@ Cerium (Jayashankar et al., 2025) & BERT-base & 128 & 43.6\nt{\S} & RTX PRO 6000
 \oursrow\textbf{Perseus (ours)} & BERT-base & 128 & \textbf{\bertin} & RTX PRO 6000 & \yes \\
 \bottomrule
 \end{tabularx}
-\tcap{Encrypted BERT inference of one sentence (SST-2 classification for Perseus). $^\S$Replicated from the released code on
-our GPU. \legend}
+\tcap{One sentence. $^\S$Replicated on our GPU. \semi\ Partly released.}
 \end{tbl}
 
 \begin{tbl}
@@ -237,13 +269,16 @@ our GPU. \legend}
 \midrule
 Orion (Ebel et al., 2025) & -- & 618.2 & CPU, 1 thread & \yes \\
 Cheddar (Kim et al., 2024) & 91.95\% & 0.72 & RTX 5090 & \semi \\
-Cerium (Jayashankar et al., 2025) & 91.4\% & 0.456\nt{\S} & B200 & \yes \\
-\oursrow\textbf{Perseus (ours)} & \resnettop\% & \textbf{\resnetimg} & RTX PRO 6000 & \yes \\
+Cerium (Jayashankar et al., 2025) & 91.4\% & 0.456 & B200 & \yes \\
+Belfort (2026), single or batch not stated & 92.5\% & 0.0295\nt{\ddagger} & GPU, not stated & \no \\
+\oursrow\textbf{Perseus (ours)}, one image & \resnettop\% & \textbf{\resnetimg} & RTX PRO 6000 & \yes \\
+\oursrow\textbf{Perseus (ours)}, batch of 16 & \resnetbatchtop\% & \textbf{\resnetbatchimg} & RTX PRO 6000 & \yes \\
+\oursrow\textbf{Perseus (ours)}, one image & \resnettop\% & \textbf{0.110} & B200 & \yes \\
+\oursrow\textbf{Perseus (ours)}, batch of 16 & \resnetbatchtop\% & \textbf{0.024} & B200 & \yes \\
 \bottomrule
 \end{tabularx}
-\tcap{Encrypted ResNet-20 inference of one $32\times32$ CIFAR-10 image; top-1 on the CIFAR-10 test set (Perseus: the
-first 1,000 images, the same as its float64 model). Cheddar's library is released, its ResNet-20 is not. $^\S$From the
-paper (0.620 s on H100). \legend}
+\tcap{One $32\times32$ CIFAR-10 image. Perseus' top-1 is on the first 1,000 test images (1,008 for the batch), run on the RTX
+PRO 6000. $^\ddagger$From the company's website. \semi\ Partly released.}
 \end{tbl}
 
 \begin{tbl}
@@ -254,9 +289,7 @@ paper (0.620 s on H100). \legend}
 \oursrow\textbf{Perseus (ours)} & 10 s & \whisperwer\% & \textbf{\whisperenc} & \textbf{\whisperdec} & RTX PRO 6000 & \yes \\
 \bottomrule
 \end{tabularx}
-\tcap{Encrypted speech to text: the Whisper base.en encoder over one 10-s audio window (clips up to 8 s), then greedy
-decoding with every token's argmax on the server. WER on \whisperclips\ LibriSpeech test-clean clips up to 8 s (Whisper's
-English normalizer); the float64 model's is \whisperfloatwer\%, and 63 of the 64 transcripts are the same as its own. \legend}
+\tcap{Encoder: one 10-s audio window. WER on \whisperclips\ LibriSpeech clips; the float64 model's is \whisperfloatwer\%.}
 \end{tbl}
 
 \begin{tbl}
@@ -267,9 +300,7 @@ English normalizer); the float64 model's is \whisperfloatwer\%, and 63 of the 64
 \oursrow\textbf{Perseus (ours)} & SANA-Sprint 0.6B & $768\times768$ & 2 & \textbf{\sanaimg} & RTX PRO 6000 & \yes \\
 \bottomrule
 \end{tabularx}
-\tcap{Encrypted generation of one image from a text prompt. Perseus encrypts the prompt's tokens end to end, through the
-Gemma-2-2B text encoder and both SANA-Sprint steps, and the client decodes the image from the decrypted latent.
-\legend}
+\tcap{One image from a text prompt. The text encoder and both steps are encrypted; the client decodes the image.}
 \end{tbl}
 
 % Two-GPU scaling on the same models and inputs: Cerium arXiv 2512.11269v2 Table 1 (DGX A100 / H100 / B200, SXM), Sylph
@@ -295,10 +326,7 @@ BERT-base & Cerium & A100 & 66.1 & 44.3 & 24.6 & 19.6 & 1.49$\times$ \\
  & \oc\textbf{Perseus (ours)} & \oc RTX PRO 6000 & \oc\tgbertone & \oc\textbf{\tgberttwo} & \oc -- & \oc -- & \oc\textbf{\tgbertx$\times$} \\
 \bottomrule
 \end{tabularx}
-\tcap{Scaling of encrypted prefill and BERT inference with the number of GPUs, as each paper reports it: Cerium on DGX
-A100, H100 and B200 systems, Sylph on RTX PRO 6000 over PCIe Gen5 and on B200 over NVLink. Perseus runs on two RTX PRO
-6000 over PCIe Gen5, the same GPUs and link as Sylph's server, and is not yet run on four or eight. $^\dagger$Composed
-from per-block or per-operator timings, not run end to end. Perseus runs Llama-3.1-8B (the same architecture).}
+\tcap{As each paper reports it; Perseus runs over PCIe. $^\dagger$Composed from partial timings.}
 \end{tbl}
 
 % perseus-core primitives (2026-11-02, GPU 4 alone, PC_BENCH_CHAIN=n32a4; pc-bench built with --features pc-kernels/mont,
@@ -325,11 +353,8 @@ bootstrap, sparse (256 slots) & 10.0 & 11.4 \\
 bootstrap, one slot & 5.8 & 6.9 \\
 \bottomrule
 \end{tabularx}
-\tcap{\thickmuskip=5mu\medmuskip=4mu CKKS primitives on one NVIDIA RTX PRO 6000, device time per call (CUDA events), the
-median of 20 calls after 2 warm-ups and of 3 runs. Ring $N = 2^{16}$ with $51 + 13$ primes in 32-bit words
-($\log QP = 1734$), hybrid key switching with $d_{\mathrm{num}} = 4$, 128-bit security. Leaf operations run at the top
-of the chain, and every key switch regenerates half of its key from a seed. One ciphertext stays in the GPU's 128 MB L2
-cache between calls, a batch of 8 does not.}
+\tcap{\thickmuskip=5mu\medmuskip=4mu Median device time per call on one RTX PRO 6000. Ring $N = 2^{16}$, $51 + 13$ primes,
+$\log QP = 1734$, $d_{\mathrm{num}} = 4$, 128-bit security.}
 \end{tbl}
 
 \end{document}

@@ -63,12 +63,12 @@ Estimate it from the closest model here (one token, 512-token context, one RTX P
 
 | Model | Blocks | Bootstraps in a block | In all | Seconds |
 |---|---|---|---|---|
-| GPT-2 small | 12 | 6 to 9 | 107 | 1.41 |
-| Llama-3-8B | 32 | 6 to 8 | 214 | 5.16 |
+| GPT-2 small | 12 | 6 to 9 | 104 | 1.34 |
+| Llama-3-8B | 32 | about 6 | 193 | 3.18 |
 | Gemma-2-2B (two more norms, capped scores) | 26 | 10 to 14 | 315 | 5.23 |
 
 - Bootstraps: start from the closest block and add what is new. A norm more in a block costs about 2.
-- Seconds: bootstraps x 0.011, then x 1.2 for a small model and up to x 2.2 for 8B parameters, whose weights stream to the GPU.
+- Seconds: bootstraps x 0.011, then x 1.2 for a small model and x 1.5 for 2B to 8B parameters, whose weights stream to the GPU.
   Few parameters do not make a block cheap: as long as its vectors fit one ciphertext, a block costs about 0.1 s at any width, so
   what counts is the number of blocks and the bootstraps in each.
 - Write the estimate down first: the closest model, bootstraps in a block, seconds, and why.
