@@ -50,7 +50,7 @@ class Gpt2Handler:
         self.a, self._pc = a, _pc
         plan = resolve(a.plan)
         over = {**env.plan_runtime(plan, a.chain), "GPT2_PACKING": a.packing}
-        env.export_env(3, chain=a.chain, CKKS_COMPLEX="1", **over)
+        env.export_env(None, chain=a.chain, CKKS_COMPLEX="1", **over)
         configs = env.plan_configs(plan, a.chain, "configs/model/approximation/gpt2_base_n32/configs.json")
         fakecap.session_env(env.ENV, {"CKKS_COMPLEX": "1", **over}, a.chain, True)
         d = Dims.gpt2()
