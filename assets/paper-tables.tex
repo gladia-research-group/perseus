@@ -103,7 +103,7 @@
 \newcommand{\llamadecbtwo}{2.40}
 % The other B200 times (the same card type, rented, 24 December 2026, stored keys, the card's default kernels, one public command
 % each; outputs compared with the reference in the same run, except the Whisper encoder's): Llama-3-8B prefill 31.09 s, top-1, KL 7.7e-5; GPT-2 prefill 3.86 s,
-% decode 0.921 + 0.082 s, 12/12; ViT 11.45 s, 4/4; BERT 4.71 s, KL 1.2e-10; ResNet-18 0.677 s with encryption and
+% decode 0.921 + 0.082 s, 12/12; ViT 10.41 s, 8/8 (26 Dec 2026, the new plan); BERT 4.71 s, KL 1.2e-10; ResNet-18 0.677 s with encryption and
 % decryption, 32/32 as the reference; ResNet-20 0.1099 s, 64/64, a batch 0.392 s, 128/128; Whisper encoder 12.73 / 12.75 s, decode
 % 0.98 s a token, 2/2 transcripts. Gemma-2 and SANA-Sprint were not run there.
 \newcommand{\llamapfbtwo}{31.1}
@@ -146,7 +146,7 @@ Gemma-2-2B & prefill, 128-token prompt & \gemmapfmem\ GiB & \textbf{\tggemmaone\
 Gemma-2-2B & decode, one token & \gemmadecmem\ GiB\nt{\dagger} & \textbf{\gemmadec\ s} & \tggemmadectwo\ s & \tggemmadecx$\times$ & -- \\
 GPT-2 small & prefill, 128-token prompt & \gptpfmem\ GiB & \textbf{\tggptone\ s} & \tggpttwo\ s & \tggptx$\times$ & \textbf{3.86\ s} \\
 GPT-2 small & decode, one token & \gptdecmem\ GiB\nt{\dagger} & \textbf{\gptdec\ s} & -- & -- & \textbf{1.00\ s} \\
-ViT-B/16 & one $224\times224$ image & \vitmem\ GiB & \textbf{\tgvitone\ s} & \tgvittwo\ s & \tgvitx$\times$ & \textbf{11.5\ s} \\
+ViT-B/16 & one $224\times224$ image & \vitmem\ GiB & \textbf{\tgvitone\ s} & \tgvittwo\ s & \tgvitx$\times$ & \textbf{10.4\ s} \\
 BERT-base & 128-token input & \bertmem\ GiB & \textbf{\tgbertone\ s} & \tgberttwo\ s & \tgbertx$\times$ & \textbf{4.71\ s} \\
 Whisper base.en & encoder, one 10-s audio window & \whisperencmem\ GiB & \textbf{\tgwhisperone\ s} & \tgwhispertwo\ s & \tgwhisperx$\times$ & \textbf{12.7\ s} \\
 Whisper base.en & decode, one token & \whisperdecmem\ GiB & \textbf{\whisperdec\ s} & -- & -- & \textbf{0.98\ s} \\
