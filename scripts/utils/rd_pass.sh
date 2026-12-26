@@ -11,7 +11,7 @@
 # Optional, both landed on a copy of the graph before the pass (where the runtime then lands those refreshes):
 #   KV_PUSH_RAISE=b:d,...     the K/V push refresh of block b raised d levels below its captured landing (the runtime
 #                             switch of the same name; the plan's runtime= line gains it)
-#   SM_NUM_RAISE=b:i:d,...    block b's i-th softmax numerator refresh likewise (impl/attention.py)
+#   SM_NUM_RAISE=b:i:d,...    block b's i-th softmax numerator refresh likewise (impl/attention/raises.py)
 #   PF_PCMM_RAISE_OUT=...     the PCMM finishes' raise drop per linear output (impl/pcmm.py; the runtime= line gains it)
 set -euo pipefail
 cd "$(dirname "$0")/../.."

@@ -1,7 +1,6 @@
-"""Whisper's encoder on ViT's blocked prefill (examples/vit/prefill.py: channel-blocked layout, PCMM linears,
-bidirectional attention): the client encrypts the rows of five mel frames (weights.mel_rows), stage 0 opens with the
-convolutional front-end as two PCMMs with their GELUs, then the six pre-LN blocks. The 1500 positions are padded to
-whole 128-token pages (VitPrefill.prefill), the padding's keys masked. The last stage hands the decoder its
+"""Whisper's encoder: transformer.encoder.Encoder behind its convolutional front-end. The client encrypts the rows of
+five mel frames (weights.mel_rows); stage 0 opens with the front-end as two PCMMs with their GELUs, then the six blocks.
+The positions are padded to whole 128-token pages, the padding's keys masked. The last stage hands the decoder its
 cross-attention caches: ln_post, then every decoder layer's K and V projections as one PCMM whose output channels are in
 the decode's head order, so each chunk pair's output block is a cache pair, and each layer's cache filled from them
 (impl.cross_attention.fill_cache): the decoder adopts the stage's output as it is."""
@@ -9,16 +8,15 @@ from __future__ import annotations
 
 import numpy as np
 
-from perseus.impl import blocked as BL
 from perseus.impl.activation import gelu
 from perseus.impl.cross_attention import cache_cts, cache_from, fill_cache
-from perseus.impl.pcmm import PcmmLinear, band_shift, run as pcmm_run
 from perseus.impl.poly import im_cleanse
 from perseus.impl.prefill import Chunks, join, name_inputs, split
 
-from perseus.examples.gpt2 import weights as GW
-from perseus.examples.gpt2.prefill import _bias_blocks
-from perseus.examples.vit.prefill import VitPrefill, add_rows, unscale_blocked
+from perseus.transformer import weights as TW
+from perseus.transformer.blocks import add_rows, linear, norm_shift
+from perseus.transformer.encoder import Encoder
+from perseus.transformer.linears import pcmm
 
 from . import weights as W
 
@@ -27,7 +25,7 @@ XKV = "xkv"
 
 
 def stem_gelu(rt, H, ge, ch: Chunks, B, g, pad=None, out_scale=1.0):
-    """_gelu_blocks on one chunk pair's blocks H[k] with the lane mask carrying `out_scale` (rides the series'
+    """blocks.gelu_blocks on one chunk pair's blocks H[k] with the lane mask carrying `out_scale` (rides the series'
     coefficients when constant) and, `pad` = (row, block), zero at that row's lanes of that block (conv2's padding
     frame: one mask product on that ciphertext alone)."""
     ops, N, t = rt.ops, B.d.N, B.t
@@ -51,9 +49,7 @@ def stem_gelu(rt, H, ge, ch: Chunks, B, g, pad=None, out_scale=1.0):
     return out
 
 
-class WhisperEncoder(VitPrefill):
-    """VitPrefill with Whisper's front-end as stage 0's stem; the blocks are GPT-2's grammar (WhisperStore)."""
-
+class SpeechEncoder(Encoder):
     def stem_weights(self):
         """(conv1, conv2) PCMMs. conv1 reads the encrypted rows (scale 1) and returns 0.5 h1 / X1 (the GELU's folded
         input, as an MLP's up-projection returns it); conv2 reads the GELU's output as a down-projection does and
@@ -64,9 +60,7 @@ class WhisperEncoder(VitPrefill):
             u1, u2 = (self._gelu_in_scale(n) for n in (CONV1, CONV2))
             A_pad = np.zeros((d.hid * (-(-A.shape[0] // d.hid)), A.shape[1]))
             A_pad[:A.shape[0]] = A
-            self._stem = (
-                PcmmLinear.encode(A_pad * u1, B.t, 0.5, a * u1, shift=band_shift("conv1"), name="conv1"),
-                PcmmLinear.encode(C * u2, B.t, 0.25, 2.0 * c * u2, shift=band_shift("conv2"), name="conv2"))
+            self._stem = (pcmm("conv1", A_pad * u1, B, 0.5, a * u1), pcmm("conv2", C * u2, B, 0.25, 2.0 * c * u2))
             self._pos = W.positions(self.store)
         return self._stem
 
@@ -81,11 +75,11 @@ class WhisperEncoder(VitPrefill):
         if not hasattr(self, "_xkv"):
             d, B = self.rt.dims, self.blocks
             Wm, b = W.cross_kv_matrices(W.WhisperStore("decoder", self.store.path), d.H)
-            g, g_pad = (v * self.cfgs.ln_f.descale for v in GW.load_vector(self.store, "transformer.ln_f.weight",
-                                                                           d.dim, d.hid))
-            beta = GW.load_vector(self.store, "transformer.ln_f.bias", d.dim, d.hid)[0]
-            self._xkv = (PcmmLinear.encode(Wm * g_pad[:, None], B.t, 0.5, 2.0 * b, shift=band_shift(XKV), name=XKV),
-                         GW.ln_input_shift(g, beta, d.dim))
+            g, g_pad = (v * self.cfgs.ln_f.descale
+                        for v in TW.load_vector(self.store, "transformer.ln_f.weight", d.dim, d.hid))
+            beta = TW.load_vector(self.store, "transformer.ln_f.bias", d.dim, d.hid)[0]
+            self._xkv = (pcmm(XKV, Wm * g_pad[:, None], B, 0.5, 2.0 * b),
+                         TW.ln_input_shift(g, beta, d.dim))
         return self._xkv
 
     def extra_linears(self):
@@ -106,13 +100,10 @@ class WhisperEncoder(VitPrefill):
             cap = self.enter_stage(b, 0)
             name_inputs(self.inf, Xs)
             with rt.step(XKV):
-                Xg = [Xs[g * B.K:(g + 1) * B.K] for g in range(len(Xs) // B.K)]
                 with rt.step("ln_f"):
-                    Nf = BL.norm_blocked(rt, unscale_blocked(rt, Xg, B), self.cfgs.ln_f, ch, B)
-                    Y = [[BL.shift_blocked(rt, n, shift, ch, g, k, B, 2.0) for k, n in enumerate(row)]
-                         for g, row in enumerate(Nf)]
+                    Y = norm_shift(rt, self.groups(Xs), self.cfgs.ln_f, shift, ch, B)
                 with rt.step("proj"):
-                    out = [_bias_blocks(rt, pcmm_run(rt, y, lin), lin, ch, g, B) for g, y in enumerate(Y)]
+                    out = [linear(rt, y, lin, ch, g, B) for g, y in enumerate(Y)]
                 caches = []
                 for l in range(lin.n_out // 2):              # output block 2l: layer l's K pair, 2l + 1 its V pair
                     with rt.step(f"l{l}"):
@@ -136,11 +127,16 @@ class WhisperEncoder(VitPrefill):
         out = []
         for g, x in enumerate(Xg):
             with rt.step("conv1"):
-                H = _bias_blocks(rt, pcmm_run(rt, x, conv1), conv1, ch, g, B)
+                H = linear(rt, x, conv1, ch, g, B)
             with rt.step("gelu1"):
                 G = stem_gelu(rt, H, ge1, ch, B, g, pad=W.STEM_PAD)
             with rt.step("conv2"):
-                H = _bias_blocks(rt, pcmm_run(rt, G, conv2), conv2, ch, g, B)
+                H = linear(rt, G, conv2, ch, g, B)
             with rt.step("gelu2"):
                 out.append(stem_gelu(rt, H, ge2, ch, B, g, out_scale=0.5))
         return add_rows(rt, out, self._pos, ch, B, "whisper.pos")
+
+
+from perseus.compat import moved  # noqa: E402  (earlier names)
+
+__getattr__ = moved(__name__)

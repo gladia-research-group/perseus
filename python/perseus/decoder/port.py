@@ -231,7 +231,7 @@ def _checked(m) -> dict | None:
 
 def _planned(m, b: int, layers: int) -> bool:
     """Window b's plan is whole: every block, the LM head and the encrypted argmax (a port's: marked finished too)."""
-    from perseus.examples.defaults import default_windows
+    from perseus.defaults import default_windows
     d = dict(default_windows(m.windows) or []).get(b) or f"bootstrap_placements/{slug(m.name)}_decode_ctx512_w{b}"
     d = resolve(d)
     return (all(os.path.exists(f"{d}/block_{i}_placement.json") for i in range(layers + 2))
@@ -281,7 +281,7 @@ def refreshes(name: str, tokens: int) -> list[int]:
     """The bootstraps of each block, in the dearest window plan of these positions."""
     m, plans = port_entry(name), []
     layers = int(headers(m.name)[0]["num_hidden_layers"])
-    from perseus.examples.defaults import default_windows
+    from perseus.defaults import default_windows
     need = windows(tokens)
     for d in (resolve(d) for b, d in default_windows(m.windows) if b in need):
         plans.append([json.load(open(f"{d}/block_{i}_placement.json"))["summary"]["total_bootstraps"] for i in range(layers)])

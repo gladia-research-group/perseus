@@ -60,13 +60,13 @@ def main():
     p.add_argument("--inbox", required=True)
     p.add_argument("--outbox", required=True)
     p.add_argument("--device", type=int, default=0)
-    p.add_argument("--plan", help="Decode-8's plan (default: perseus.examples.defaults')")
+    p.add_argument("--plan", help="Decode-8's plan (default: perseus.defaults')")
     a = p.parse_args()
     return decode(a) if a.track == "decode" else prefill(a)
 
 
 def decode(a):
-    from perseus.examples.defaults import default_plan
+    from perseus.defaults import default_plan
     from perseus.client import contract_hash
     from perseus.serve import gpt2_decode as served
     args = types.SimpleNamespace(plan=a.plan or default_plan("gpt2_decode"), chain="n32", layers=None, packing="cachemir_complex",
@@ -92,7 +92,8 @@ def decode(a):
 
 def prefill(a):
     import numpy as np
-    from perseus.examples.gpt2 import env, weights
+    from perseus.runner import env
+    from perseus.transformer import weights
     plan = PREFILL_PLAN
     os.environ.setdefault("KV_ARENA_GB", "0")
     fast = {"FIDESLIB_ENCODE_NOSYNC": "1", "FIDESLIB_CCMM_ASYNC": "1", "FIDESLIB_PCMM_NOSYNC": "1",

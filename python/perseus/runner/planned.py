@@ -41,7 +41,7 @@ def _flat(xs):
 
 
 class EncoderPlannedPrefill(PlannedPrefill):
-    """`PlannedPrefill` for a bidirectional encoder with CCMM attention (PF_ATTN=ccmm). Subclasses give `_forward(rows)`
+    """`PlannedPrefill` for a bidirectional encoder with CCMM attention (PF_ATTN=ccmm). A subclass may give `_forward(rows)`
     (the twin's forward: (Xs, ch, rec)) and `_stages_attr` (the model method that lists the stages)."""
     _stages_attr = "prefill_stages"
 

@@ -147,7 +147,7 @@ def linear_attention(W: SanaWeights, b, h, ap: Approx):
     z = fk.sum(0)                                                     # (H, dk)
     num = (fq.unsqueeze(-1) * S).sum(-2)                              # (T, H, dv)
     den = (fq * z).sum(-1, keepdim=True)                              # (T, H, 1)
-    # SANA_LA_QNORM's constants (kernels._la_qnorm_map): the head's sum of relu(q), and den over it (a weighted mean
+    # SANA_LA_QNORM's constants (linear_attention._qnorm_recips): the head's sum of relu(q), and den over it (a weighted mean
     # of z) on the rows where it is not ~0; ranges only (no samples: the other sites' draws stay as without them)
     hq = fq.sum(-1)
     ap.see_range(f"b{b}.la.hq", hq)
@@ -175,7 +175,7 @@ def cross_attention(W: SanaWeights, b, x, txt, valid, enc, ap: Approx):
     vh = v.reshape(n, H_X, DH_X).transpose(0, 1)
     s = qh @ kh.transpose(1, 2) / math.sqrt(DH_X)                     # (H, T, n)
     sv = s[..., valid]
-    ap.see_range(f"b{b}.xa.sm.c", sv - sv.mean(-1, keepdim=True))     # each row centred (kernels.center_keys)
+    ap.see_range(f"b{b}.xa.sm.c", sv - sv.mean(-1, keepdim=True))     # each row centred (cross_attention.center_keys)
     P = ap.softmax(s, valid, f"b{b}.xa.sm")
     o = (P @ vh).transpose(0, 1).reshape(T, D)
     return o @ W[p + "to_out.0.weight"].T + W[p + "to_out.0.bias"]

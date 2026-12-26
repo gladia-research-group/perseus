@@ -24,68 +24,15 @@ import numpy as np
 
 from . import hf
 from . import layout as L
-
-
-def rot_steps(text=False):
-    """Every rotation the kernels take (layout.LANES lanes, NCH channels; with the text side, Gemma's layout's)."""
-    t = L.LANES
-    from . import kernels as KN
-    s = {k for k in range(-33, 34)} | KN.dw_rotations()             # lanes: depthwise rows, lane sums
-    s |= {m * t for m in range(-127, 128)}                            # channels: in-head, packs, windows
-    s |= {t << j for j in range(15)} | {-(t << j) for j in range(15)}
-    s |= {1, (1 << 15) - 1}                                           # the PCMM's
-    from . import fold as FD
-    if FD.FOLD:
-        s |= FD.rotations()                                           # the hidden fold's sub-blocks
-    if text:
-        from perseus.decoder.encoder import encoder_rot_steps
-        from . import text as TX
-        from .impl_text import text_store
-        from perseus.decoder import weights as LW
-        s |= {m * t for m in range(-255, 256)} | TX.rot_steps() | encoder_rot_steps(LW.llama_dims(text_store().config))
-    return {x for x in s if x % L.N}
-
-
-def twin(a, W, nl, z, txt):
-    """The CPU twin's session and model (SanaImpl, or SanaTextImpl with --text) on the dumps' prompt; with --capture,
-    the run's levers and inputs written beside the graphs (make_plan.sh's plan carries them)."""
-    from perseus.runner import env
-    from perseus.impl import fakecap
-    from . import levers
-    over = levers.runtime(a.plan, [f"AUTO_BTS_LEVEL={a.twin_limit}", *a.set])
-    if a.capture:
-        os.makedirs(a.capture, exist_ok=True)
-        os.environ["PF_PCMM_STAMPS_OUT"] = os.path.join(a.capture, "pcmm_stamps.json")
-        with open(os.path.join(a.capture, "sana_runtime.json"), "w") as f:
-            json.dump({k: v for k, v in over.items() if k != "AUTO_BTS_LEVEL"}, f, indent=1, sort_keys=True)
-        levers.save_capture_inputs(a.capture, a.configs, a.pcmm_calib_in)
-    env.export_env(None, chain="n32", CKKS_COMPLEX="1", **over)
-    fakecap.session_env(env.ENV, {"CKKS_COMPLEX": "1", **over})
-    _, inf = fakecap.make_session(L.geometry()[0], rot_steps(a.text), limit=a.twin_limit, bts_out=a.twin_bts_out)
-    x_in = z["noise"].astype(np.float64) * hf.scm_constants()["c_in"]
-    if a.text:
-        from .impl_text import SanaTextImpl
-        n_pub, n_tok = int(z["n_pub"]), int(z["n_tok"])
-        ids = z["ids"][:n_pub + n_tok]
-        model = SanaTextImpl(inf, W, nl, None, n_pub=n_pub, prefix_ids=ids[:n_pub], core=fakecap.core,
-                             n_layers=a.layers, text_layers=a.text_layers)
-        model.set_prompt_ids(x_in, ids[n_pub:], txt[0], z.get("z2"))
-    else:
-        from .impl import SanaImpl
-        model = SanaImpl(inf, W, nl, core=fakecap.core, n_layers=a.layers)
-        model.set_prompt(x_in, txt[1:1 + int(z["n_tok"])], txt[0], z.get("z2"))
-    if a.capture:
-        model.set_capture(a.capture)
-        from perseus.impl.magtape import save_rot_steps
-        save_rot_steps(a.capture, inf.fhe.loaded_rot_steps)
-    return model, inf
+from .twin import load_prompt, twin
 
 
 def stage_check(a, model, z, txt):
     """check(i, slot vectors) -> a line: stage i's outputs against the float model (the caption rows after the text
     stages; per step the patch embedding after embed, the residual after a block, the next model input or the latent
     after the head), "" elsewhere."""
-    from . import text as GF
+    from perseus.dit.hidden import FOLD, Folded, unfold_vals
+    from perseus.dit.text_rows import decode_image_lanes
     W = model.W
     n_tok = int(z["n_tok"])
     labels = [lab for lab, _ in model.stages()]
@@ -97,15 +44,14 @@ def stage_check(a, model, z, txt):
                 f"(|got| {np.abs(got).max():.3g}, |want| {np.abs(want).max():.3g})")
 
     def rows(vals, n, d):
-        from . import fold as FD
-        if FD.FOLD and n == 3:                                        # the hidden width: folded
-            return L.tokens(L.decode(FD.unfold_vals(vals[:FD.FH.n_cts()]), d))
+        if FOLD and n == 3:                                              # the hidden width: folded
+            return L.tokens(L.decode(unfold_vals(vals[:Folded.n_cts(L.G)], L.G), d))
         return L.tokens(L.decode([[np.asarray(c) for c in vals[g * n:(g + 1) * n]] for g in range(L.G)], d))
 
     def check(i, vals):
         lab = labels[i]
         if lab == "caption":
-            return "T rows " + err(GF.decode_sana(vals[2 * L.G:], n_tok, L.D), txt[1:1 + n_tok])
+            return "T rows " + err(decode_image_lanes(vals[2 * L.G:], n_tok, L.D), txt[1:1 + n_tok])
         s = lab[:lab.index(".") + 1] if "." in lab else ""
         base = lab[len(s):]
         if base == "embed" and x_ins.get(s) is not None:
@@ -122,24 +68,16 @@ def stage_check(a, model, z, txt):
 
 def finish(a, model, z, out, tag):
     """The client's side: the latent decrypted, against the float one (and the image's PSNR)."""
-    import torch
     lat = model.decrypt_latent(out)
     ref = z["latent"].astype(np.float64)
     line = f"latent rel L2 err {np.linalg.norm(lat - ref) / np.linalg.norm(ref):.3e}"
     np.save(hf.scratch("out", f"{tag}_p{a.prompt}_{'gpu' if a.plan else 'twin'}_latent.npy"), lat)
     if a.image:
-        from diffusers import AutoencoderDC
-        from PIL import Image
-        vae = AutoencoderDC.from_pretrained(hf.snapshot(), subfolder="vae").eval()
-
-        def image(lt):
-            im = vae.decode(torch.as_tensor(lt[None], dtype=torch.float32) / vae.config.scaling_factor,
-                            return_dict=False)[0]
-            return ((im[0].clamp(-1, 1) + 1) * 127.5).permute(1, 2, 0).numpy()
-        im, ref_im = image(lat), image(ref)
-        psnr = 10 * np.log10(255.0 ** 2 / max(float(((im - ref_im) ** 2).mean()), 1e-12))
-        Image.fromarray(im.round().astype(np.uint8)).save(hf.scratch("out", f"{tag}_p{a.prompt}.png"))
-        line += f" image PSNR {psnr:.1f} dB"
+        from .image import Decoder, psnr, to_png
+        dec = Decoder()
+        im, ref_im = dec(lat), dec(ref)
+        to_png(im, hf.scratch("out", f"{tag}_p{a.prompt}.png"))
+        line += f" image PSNR {psnr(im, ref_im):.1f} dB"
     print(f"[{tag}] {line}", flush=True)
     return line
 
@@ -179,7 +117,7 @@ def main(argv=None):
         return 2
     if a.fake:
         os.environ["CUDA_VISIBLE_DEVICES"] = ""          # the twin alone; planned, the device stays visible
-    from perseus.examples.defaults import apply_card, apply_env
+    from perseus.defaults import apply_card, apply_env
     apply_env("sana")
     apply_card("sana", a)                                # the card's kernels; before the runtime starts
     from . import levers
@@ -197,21 +135,17 @@ def main(argv=None):
         if busy and not (a.force or a.wait_free):
             print(f"GPU {a.device} has other processes: {busy}; refusing (use --force)", file=sys.stderr)
             return 2
+    from perseus.dit.nonlinear import PolyNL
     from . import ref as R
-    from .nl import PolyNL
     tag = "t2i" if a.text else "sana"
     W = R.SanaWeights()
     nl = PolyNL(json.load(open(hf.data(a.configs))))
-    z = np.load(hf.scratch(a.dumps, f"p{a.prompt}.npz"))
-    sel = np.array([0] + list(range(len(z["ids"]) - hf.MAX_SEQ + 1, len(z["ids"]))))
-    enc = torch.as_tensor(z["mask"][sel]).bool().clone()
-    enc[0] = False
-    txt = R.text_states(W, torch.as_tensor(z["gemma_out_sel"]).double(), enc, R.Approx()).numpy()
+    z, txt = load_prompt(W, a.dumps, a.prompt)
     model, inf = twin(a, W, nl, z, txt)
     check = stage_check(a, model, z, txt)
     full = model.n_layers == W.n_layers
     if a.plan:
-        from .planned import device_run, summary
+        from perseus.runner.device_run import device_run, summary
         res = device_run(a, model, check, tag)
         if res is None:
             return 0
@@ -237,6 +171,11 @@ def main(argv=None):
     if full:
         finish(a, model, z, xs, tag)
     return 0
+
+
+from perseus.compat import moved  # noqa: E402  (earlier names)
+
+__getattr__ = moved(__name__)
 
 
 if __name__ == "__main__":

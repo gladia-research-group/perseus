@@ -1,20 +1,22 @@
-"""ResNet-20 with one ciphertext at every resolution (examples/resnet/mux.py) on the plaintext mirror: the copies that
+"""ResNet-20 with one ciphertext at every resolution (convnet/layouts/mux.py) on the plaintext mirror: the copies that
 share a conv's products give the network's own logits, with the exact ReLU and with the fitted one."""
 import numpy as np
 import pytest
 
+from perseus.convnet import activation, layouts, weights
+from perseus.convnet.maps.copies import FoldedMap, copy_map, spread, table_map
+from perseus.convnet.maps.geometry import MGeom, SkewGeom
+from perseus.convnet.maps.multiplexed import conv_map
+from perseus.convnet.network import Network
 from perseus.examples.resnet import weights as R
-from perseus.examples.resnet.even_relu import load_lp, lp_act, lp_reference, lp_scales
-from perseus.examples.resnet.mux import ResNet20Mux
 from perseus.examples.resnet.run import CONFIGS
-from perseus.impl.mconv import FoldedMap, MGeom, SkewGeom, conv_map, copy_map, spread, table_map
 from perseus.impl.ops import NumpyOps
 
 
 @pytest.fixture(scope="module")
-def sd():
+def net():
     try:
-        return R.state_dict()
+        return R.network()
     except Exception as e:      # offline, no cached checkpoint
         pytest.skip(f"ResNet-20 checkpoint: {e}")
 
@@ -48,15 +50,15 @@ def test_shared_convs_match_the_plain_one():
         assert FoldedMap(m).n_pts < m.n_pts < plain.n_pts, m.name
 
 
-def test_mirror_matches_reference(sd):
+def test_mirror_matches_reference(net):
     x = np.random.default_rng(0).standard_normal((2, 3, 32, 32))
-    m = ResNet20Mux(sd)
-    np.testing.assert_allclose(_run(m, x), R.reference(sd, x), atol=1e-8)
+    m = Network(net, activation.Exact(), layouts.layout(net.arch, {"layout": "mux"}))
+    np.testing.assert_allclose(_run(m, x), weights.reference(net, x), atol=1e-8)
     assert len(m.rotations()) < 200
 
 
-def test_shipped_relu_matches_its_reference(sd):
-    lp = load_lp(CONFIGS)
-    m = ResNet20Mux(sd, lp_act(lp), scales=lp_scales(lp), lp=lp)
+def test_shipped_relu_matches_its_reference(net):
+    act = activation.from_configs({"lp": CONFIGS})
+    m = Network(net, act, layouts.layout(net.arch, {"layout": "mux"}))
     x = np.random.default_rng(2).standard_normal((2, 3, 32, 32)) * 0.5
-    np.testing.assert_allclose(_run(m, x), R.reference(sd, x, lp_reference(lp)), atol=1e-4)
+    np.testing.assert_allclose(_run(m, x), weights.reference(net, x, act.float), atol=1e-4)

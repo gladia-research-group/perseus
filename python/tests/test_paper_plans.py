@@ -21,7 +21,7 @@ from pathlib import Path
 import pytest
 
 from perseus._paths import ASSETS, PKG
-from perseus.examples.defaults import WINDOWS
+from perseus.defaults import WINDOWS
 from perseus.plan import contract as _contract
 from perseus.plan import equiv as _equiv
 
@@ -47,7 +47,7 @@ STAMPS = ("capture_env", "config")
 PLAN_FIELDS = ("placements", "rescale_after", "sparse_slots", "correction_factor", "real_route", "raise_drop",
                "hint_fire", "summary.final_named_levels", "summary.final_named_degs")
 
-# the window plans of the 512-token decodes (perseus.examples.defaults.WINDOWS)
+# the window plans of the 512-token decodes (perseus.defaults.WINDOWS)
 GPT2_WINDOWS = tuple(Path(d).name for _b, d in WINDOWS["gpt2_decode"])
 LLAMA_WINDOWS = tuple(Path(d).name for _b, d in WINDOWS["llama_decode"])
 

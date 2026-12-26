@@ -1,4 +1,4 @@
-"""ViT-B/16 planned on the new runtime (`examples.vit.planned.VitPlannedPrefill`): patch embedding as a PCMM in
+"""ViT-B/16 planned on the new runtime (`transformer.planned.EncoderPlanned`): patch embedding as a PCMM in
 block 0, two-page bidirectional CCMM attention, every block a compiled `Program` run in Rust; the 4 EuroSAT images of
 the old repro set vs the float64 model.
 

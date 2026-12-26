@@ -77,7 +77,7 @@ def test_token_bcast():
 
 def test_qkv_pack_columns():
     """PF_QKV_PACK: V's last channel block, carried on K's padding heads, comes back by a rotation of half a group."""
-    pf = pytest.importorskip("perseus.examples.gpt2.prefill")
+    from perseus.transformer import linears as pf
     d = layout.Dims.gpt2()
     B = BL.Blocks(d, 512)
     ch = prefill.Chunks(T, B.t)

@@ -13,6 +13,7 @@ import os
 import sys
 import time
 
+from perseus.runner import token_decode as R
 from perseus.settings import switch, switch_on
 
 
@@ -27,14 +28,12 @@ class _Closer:
 def _planned(a, rmodel, cfgs, store, inputs, gt_logits, on_token):
     """PLANNED on the new runtime: compile + bind every block (impl.driver.PlannedRun), then the decode loop.
     Returns (results, the run, the device-side model that decodes the logits)."""
-    from perseus import _pc, config as pcfg
+    from perseus import _pc
     from perseus._paths import resolve
     from perseus.impl.driver import PlannedRun, Recorder
     from .model import Gpt2Model
     n = rmodel.n_layers
-    cfg = pcfg.plan_runtime(a.plan, a.chain, base=pcfg.preset("n32_gpt2_decode"))
-    if a.no_graphs:
-        cfg["exec.use_graphs"] = False
+    cfg = R.run_config(a.plan, a.chain, graphs=not a.no_graphs)
     keys = _pc.KeySource.generate([], conj=True, layout=a.key_layout)
     work = a.work_dir or os.path.join(switch("PC_WORK_DIR", "/tmp"), f"m7c_ref_{os.getpid()}")
     labels = [f"block_{b}" for b in range(n + 2)]
@@ -50,20 +49,69 @@ def _planned(a, rmodel, cfgs, store, inputs, gt_logits, on_token):
     return res, run, dmodel
 
 
+def _plain_prefix(a, rmodel):
+    """The plain prefix: positions 0 .. N-1 run on the numpy twin of the algorithm (float64, CPU; cached on disk), their
+    K / V pushes replayed into the recording twin's caches from payloads encrypted as public values. Returns block ->
+    the caches' values: the device's caches start from those states (each encrypted at the twin's entry metadata), and
+    only positions >= N are recorded and decoded encrypted."""
+    import hashlib
+
+    import numpy as np
+
+    from perseus._paths import resolve
+
+    from .capture_mags import fake_model
+    first, n = a.plain_prefix, rmodel.n_layers
+    t0 = time.time()
+    with open(resolve(a.configs), "rb") as f, open(os.path.join(resolve(a.plan), "PLAN_CMD.txt")) as g:
+        made_of = (a.configs, f.read(), g.read(), a.packing, first, np.asarray(a.all_inputs[:first]).tobytes())
+    key = hashlib.sha256(repr(made_of).encode()).hexdigest()[:16]
+    cpath = os.path.join(switch("PC_PREFIX_CACHE", os.path.expanduser("~/.cache/perseus_plain_prefix")),
+                         f"gpt2_{key}.npz")
+    if os.path.exists(cpath):
+        z = np.load(cpath)
+        logs = [[z[f"b{b}_{p}"] for p in range(first)] for b in range(n)]
+        src = f"cached {cpath}"
+    else:
+        print(f"[impl] plain prefix: computing positions 0..{first - 1} into {cpath}", flush=True)
+        fmodel, _ffhe, _finf = fake_model(a.weights, a.configs, a.packing)
+        for kv in fmodel.kv:
+            kv.payload_log = []
+        fmodel.run_decode(a.all_inputs[:first])
+        logs = [kv.payload_log for kv in fmodel.kv]
+        del fmodel
+        os.makedirs(os.path.dirname(cpath), exist_ok=True)
+        np.savez(cpath + ".tmp.npz", **{f"b{b}_{p}": logs[b][p] for b in range(n) for p in range(first)})
+        os.replace(cpath + ".tmp.npz", cpath)
+        src = f"computed, cached at {cpath}"
+    if switch_on("PC_PREFIX_ONLY"):
+        print(f"[impl] plain prefix {src}; PC_PREFIX_ONLY: exit", flush=True)
+        sys.exit(0)
+    rmodel.start()
+    rmodel.replay_kv_pushes(logs, a.prefix_level)
+    snap = []
+    for b in range(n):
+        cts, ks = rmodel.kv[b].cts("")
+        snap.append({k: np.array(getattr(c, "vec", c)) for k, c in zip(ks, cts)})
+    print(f"[impl] plain prefix: positions 0..{first - 1} computed in plaintext on the CPU (numpy twin, float64; "
+          f"{src}), K / V pushes encrypted as public values at level {a.prefix_level}; encrypted decode from "
+          f"position {first} ({time.time() - t0:.0f}s)", flush=True)
+    return snap.__getitem__
+
+
 def _planned_classed(a, rmodel, cfgs, store, inputs, gt_logits, on_token):
     """PLANNED for a plan that binds at every cache length (SM_PERIODIC=2, the 512-context plan): the stream changes
     structure as the cache grows (the score period Gp, a new K bucket), so every token is recorded at setup and
     grouped into program classes (impl.driver.StreamedPlannedRun without streamed weights: the weights are resident
     plaintexts, the K/V states live in pinned host units, each class holds the sparse routes its period needs)."""
-    from perseus import _pc, config as pcfg
+    from perseus import _pc
     from perseus._paths import resolve
     from perseus.impl.driver import Recorder, StreamedPlannedRun
     from .model import Gpt2Model
     n = rmodel.n_layers
-    cfg = pcfg.plan_runtime(a.plan, a.chain, base=pcfg.preset("n32_gpt2_decode"))
     # eager replay: a token's plaintexts are retargeted to the slots holding their values, which a captured graph
     # cannot follow
-    cfg["exec.use_graphs"] = False
+    cfg = R.run_config(a.plan, a.chain, graphs=False)
     keys = _pc.KeySource.generate([], conj=True, layout=a.key_layout)
     work = a.work_dir or os.path.join(switch("PC_WORK_DIR", "/tmp"), f"ctx_ref_{os.getpid()}")
     labels = [f"block_{b}" for b in range(n + 2)]
@@ -72,50 +120,8 @@ def _planned_classed(a, rmodel, cfgs, store, inputs, gt_logits, on_token):
     def routes_for(pos):
         r = rmodel.routes_for(pos)
         return set() if r is None else set(r[1])
-    first, prefix = 0, None
-    if a.plain_prefix:
-        # the plain prefix: positions 0 .. N-1 run on the numpy twin of the algorithm (float64, CPU), their K / V
-        # pushes replayed into the recording twin's caches from payloads encrypted as public values; the device's
-        # caches start from those states (each encrypted at the twin's entry metadata); only positions >= N are
-        # recorded and decoded encrypted
-        import numpy as np
-        first = a.plain_prefix
-        from .capture_mags import fake_model
-        t0 = time.time()
-        import hashlib
-        key = hashlib.sha256(repr((a.configs, open(resolve(a.configs), "rb").read(), open(os.path.join(resolve(a.plan), "PLAN_CMD.txt")).read(), a.packing, first,
-                                   np.asarray(a.all_inputs[:first]).tobytes())).encode()).hexdigest()[:16]
-        cpath = os.path.join(switch("PC_PREFIX_CACHE", os.path.expanduser("~/.cache/perseus_plain_prefix")),
-                             f"gpt2_{key}.npz")
-        if os.path.exists(cpath):
-            z = np.load(cpath)
-            logs = [[z[f"b{b}_{p}"] for p in range(first)] for b in range(n)]
-            src = f"cached {cpath}"
-        else:
-            print(f"[impl] plain prefix: computing positions 0..{first - 1} into {cpath}", flush=True)
-            fmodel, _ffhe, _finf = fake_model(a.weights, a.configs, a.packing)
-            for kv in fmodel.kv:
-                kv.payload_log = []
-            fmodel.run_decode(a.all_inputs[:first])
-            logs = [kv.payload_log for kv in fmodel.kv]
-            del fmodel
-            os.makedirs(os.path.dirname(cpath), exist_ok=True)
-            np.savez(cpath + ".tmp.npz", **{f"b{b}_{p}": logs[b][p] for b in range(n) for p in range(first)})
-            os.replace(cpath + ".tmp.npz", cpath)
-            src = f"computed, cached at {cpath}"
-        if switch_on("PC_PREFIX_ONLY"):
-            print(f"[impl] plain prefix {src}; PC_PREFIX_ONLY: exit", flush=True)
-            sys.exit(0)
-        rmodel.start()
-        rmodel.replay_kv_pushes(logs, a.prefix_level)
-        snap = []
-        for b in range(n):
-            cts, ks = rmodel.kv[b].cts("")
-            snap.append({k: np.array(getattr(c, "vec", c)) for k, c in zip(ks, cts)})
-        prefix = lambda b: snap[b]
-        print(f"[impl] plain prefix: positions 0..{first - 1} computed in plaintext on the CPU (numpy twin, float64; "
-              f"{src}), K / V pushes encrypted as public values at level {a.prefix_level}; encrypted decode from "
-              f"position {first} ({time.time() - t0:.0f}s)", flush=True)
+    first = a.plain_prefix
+    prefix = _plain_prefix(a, rmodel) if first else None
     run = StreamedPlannedRun(Recorder(rmodel, n), resolve(a.plan), cfg, labels, keys, work_dir=work, streams={},
                              stream_rows=None, routes_for=routes_for, base_routes=base, stc_cache=a.stc_cache,
                              argmax=a.argmax, slim=True, log=lambda m: print(m, flush=True), schedule=a.schedule,
@@ -134,6 +140,37 @@ def _planned_classed(a, rmodel, cfgs, store, inputs, gt_logits, on_token):
     run.progs = {lab: run.classes[run.class_of[len(inputs) - 1]]["progs"][b] for b, lab in enumerate(labels)
                  if b in run.classes[run.class_of[len(inputs) - 1]]["progs"]}
     return res, run, dmodel
+
+
+def token_line(r):
+    """One token's record as printed."""
+    line = f"[impl] tok{r['pos']} top1={r['top1']} decode={r['decode_s']:.1f}s"
+    if "kl" in r:
+        line += f" ref={r['ref']} ref_rank={r['ref_rank']} KL={r['kl']:.4g} {'OK' if r['hit'] else 'MISS'}"
+    if "free_gb" in r:
+        line += f" free={r['free_gb']}GB"
+    if "pool_gb" in r:
+        line += " pool={}/{}GB(trim {}, recycler {})".format(*r["pool_gb"])
+    if "rss_gb" in r:
+        line += f" rss={r['rss_gb']}GB"
+    if "cpu_s" in r:
+        line += (f" cpu={r['cpu_s']}s thread={r['thread_s']}s ctx={r['ctx_vol']}/{r['ctx_invol']}"
+                 f" flt={r['minflt']}/{r['majflt']}")
+    if r.get("masks"):
+        m = r["masks"]
+        line += f" masks={m.get('adopted', 0)}/{m.get('evicted', 0)}/{m.get('misses', 0)} wait={r.get('mask_wait_s', 0):.2f}s"
+    if "enc_cache" in r:
+        line += f" enc={r['enc_cache']['size']} miss={r['enc_cache']['misses']} hit={r['enc_cache']['hits']}"
+    if "ring_gap_s" in r:
+        line += f" ring_gap={r['ring_gap_s']}s gaps={r['ring_gaps']}"
+    if "cutmax" in r:
+        line += f" cutmax={r['cutmax']} {'OK' if r['cutmax'] == r['top1'] else 'MISS'} z_mass={r['z_mass']:.4f} argmax={r['argmax_s']:.1f}s bts={r.get('argmax_bts', '?')}"
+    if "arena_gb" in r:
+        line += " arena={}/{}GB".format(*r["arena_gb"])
+    if "served" in r:
+        line += (f" token={r['token_s']:.2f}s host(record {r['record_s']}s patch {r['patch_s']}s issue "
+                 f"{r['issue_s']}s staged {r['staged']}) served={r['served']}")
+    return line
 
 
 def steady_report(res):
@@ -156,7 +193,7 @@ def steady_report(res):
     return statistics.median(e)
 
 
-def main(argv=None, results=None):
+def options():
     ap = argparse.ArgumentParser()
     ap.add_argument("--tokens", type=int, default=int(switch("MULTI_T", "16")))
     ap.add_argument("--layers", type=int, default=None)
@@ -217,11 +254,15 @@ def main(argv=None, results=None):
     ap.add_argument("--pt-cache", type=int, default=int(switch("PC_PT_CACHE", "1") or 0),
                     help="planned: every position's plaintexts staged at setup, none encoded in a token (default 1; 0 = off)")
     ap.add_argument("--debug-blocks", action="store_true", help="planned: decrypt every block output / K/V state vs the CPU twin (synchronous)")
-    a = ap.parse_args(argv)
+    return ap
+
+
+def main(argv=None, results=None):
+    a = options().parse_args(argv)
     if a.cpu:
         os.environ["PERSEUS_DEVICE"] = "cpu"
     from perseus._paths import resolve
-    from perseus.examples.defaults import apply_card, apply_env, default_plan, default_windows
+    from perseus.defaults import apply_card, apply_env, default_plan, default_windows
     apply_env("gpt2_decode")
     apply_card("gpt2_decode", a)
     a.windows = None
@@ -251,52 +292,31 @@ def main(argv=None, results=None):
         return 2
 
     from perseus.runner import env
-    # GPT2_PACKING is only read back by the plan contract: a plan cut under one packing
-    # must not load under the other
-    # the plan's landing-bound bootstrap levers (post-raise scaling, SPRU); --set wins
-    over = {**env.plan_runtime(a.plan, a.chain), "GPT2_PACKING": a.packing,
-            **dict(kv.split("=", 1) for kv in a.set)}
-    env.export_env(a.device, chain=a.chain,
-                   CKKS_COMPLEX="1" if a.payload == "complex" else "0", **over)
+    complex_payload = a.payload == "complex"
+    over = R.arm(a.plan, a.packing, a.set, a.device, a.chain, complex_payload)
     if not a.configs:
         _cfg = "gpt2_base_n32" if a.chain == "n32" else "gpt2_base"
         a.configs = env.plan_configs(a.plan, a.chain, f"configs/model/approximation/{_cfg}/configs.json")
     if a.capture:
         os.environ["FHE_GRAPH_DIR"] = a.capture
-    from perseus.impl import config
-    from . import oracle_io
-    from . import weights
-    from .model import Gpt2Model, dist_gate
+    from perseus.impl import config, fakecap
+    from perseus.impl.layout import Dims
+    from perseus.transformer import weights
+    from perseus.transformer.report import dist_gate
 
-    # `over` has to reach open_session as well: it calls export_env a second time, and a
-    # second call re-applies env.ENV over anything set here.
+    from . import oracle_io
+    from .model import Gpt2Model
     from .tfhe_head import sampler_env
-    smp = sampler_env()                 # GPT2_SAMPLER: the selection stage samples by TFHE
     if a.fake:
-        from perseus.impl import fake, fakecap
-        from perseus.impl.layout import Dims
-        env.export_env(a.device, chain=a.chain, CKKS_COMPLEX="1" if a.payload == "complex" else "0", **over)
         os.environ["CUDA_VISIBLE_DEVICES"] = ""
-        fakecap.session_env(env.ENV, {"CKKS_COMPLEX": "1" if a.payload == "complex" else "0", **over}, a.chain,
-                            a.payload == "complex")
-        d = Dims.gpt2()
-        band, _ = fake.make_fake(N=d.N, hid=d.hid, dim=d.dim, H=d.H, H_real=d.H_real, E=d.E, E_real=d.E_real)
-        _, inf = fakecap.make_session(d, set(band.loaded_rot_steps) | fakecap.GPT2_BAND | set(smp.rotations() if smp else ()))
-        sess, core = fakecap.FakeSession(inf), fakecap.core
-    else:
-        # the new runtime runs planned only: every block is a compiled Program (impl.driver.PlannedRun), its
+    elif not a.plan or a.capture:
+        # the device path runs planned only: every block is a compiled Program (impl.driver.PlannedRun), its
         # per-position stream recorded on the CPU twin below
-        if not a.plan or a.capture:
-            print("the device path runs planned (--plan); capture with --fake", file=sys.stderr)
-            return 2
-        from perseus.impl import fake, fakecap
-        from perseus.impl.layout import Dims
-        fakecap.session_env(env.ENV, {"CKKS_COMPLEX": "1" if a.payload == "complex" else "0", **over}, a.chain,
-                            a.payload == "complex")
-        d = Dims.gpt2()
-        band, _ = fake.make_fake(N=d.N, hid=d.hid, dim=d.dim, H=d.H, H_real=d.H_real, E=d.E, E_real=d.E_real)
-        _, inf = fakecap.make_session(d, set(band.loaded_rot_steps) | fakecap.GPT2_BAND | set(smp.rotations() if smp else ()))
-        sess, core = fakecap.FakeSession(inf), fakecap.core
+        print("the device path runs planned (--plan); capture with --fake", file=sys.stderr)
+        return 2
+    smp = sampler_env()                 # GPT2_SAMPLER: the selection stage samples by TFHE
+    inf = R.twin(Dims.gpt2(), over, a.chain, complex_payload, extra=smp.rotations() if smp else ())
+    sess, core = fakecap.FakeSession(inf), fakecap.core
     store = weights.RawStore(a.weights)
     cfgs = config.load_configs(a.configs)
     model = Gpt2Model(inf, store, cfgs, core=core, n_layers=a.layers, profile=a.profile, packing=a.packing,
@@ -337,33 +357,7 @@ def main(argv=None, results=None):
                 print(f"[impl] tok{r['pos']} {step}: " + model.rt.ops.report_step_split(step), flush=True)
         if a.profile and hasattr(model.rt.ops, "reset"):
             model.rt.ops.reset()          # per-token tables; token 0 pays the encodes
-        line = f"[impl] tok{r['pos']} top1={r['top1']} decode={r['decode_s']:.1f}s"
-        if "kl" in r:
-            line += f" ref={r['ref']} ref_rank={r['ref_rank']} KL={r['kl']:.4g} {'OK' if r['hit'] else 'MISS'}"
-        if "free_gb" in r:
-            line += f" free={r['free_gb']}GB"
-        if "pool_gb" in r:
-            line += " pool={}/{}GB(trim {}, recycler {})".format(*r["pool_gb"])
-        if "rss_gb" in r:
-            line += f" rss={r['rss_gb']}GB"
-        if "cpu_s" in r:
-            line += (f" cpu={r['cpu_s']}s thread={r['thread_s']}s ctx={r['ctx_vol']}/{r['ctx_invol']}"
-                     f" flt={r['minflt']}/{r['majflt']}")
-        if r.get("masks"):
-            m = r["masks"]
-            line += f" masks={m.get('adopted', 0)}/{m.get('evicted', 0)}/{m.get('misses', 0)} wait={r.get('mask_wait_s', 0):.2f}s"
-        if "enc_cache" in r:
-            line += f" enc={r['enc_cache']['size']} miss={r['enc_cache']['misses']} hit={r['enc_cache']['hits']}"
-        if "ring_gap_s" in r:
-            line += f" ring_gap={r['ring_gap_s']}s gaps={r['ring_gaps']}"
-        if "cutmax" in r:
-            line += f" cutmax={r['cutmax']} {'OK' if r['cutmax'] == r['top1'] else 'MISS'} z_mass={r['z_mass']:.4f} argmax={r['argmax_s']:.1f}s bts={r.get('argmax_bts', '?')}"
-        if "arena_gb" in r:
-            line += " arena={}/{}GB".format(*r["arena_gb"])
-        if "served" in r:
-            line += (f" token={r['token_s']:.2f}s host(record {r['record_s']}s patch {r['patch_s']}s issue "
-                     f"{r['issue_s']}s staged {r['staged']}) served={r['served']}")
-        print(line, flush=True)
+        print(token_line(r), flush=True)
 
     first = 0
     if a.fake_prefix:
@@ -380,8 +374,7 @@ def main(argv=None, results=None):
               f"({time.time() - t0:.0f}s)", flush=True)
     t0 = time.time()
     if not a.fake:
-        from perseus import config as pcfg
-        classed = pcfg.plan_runtime(a.plan, a.chain, base=pcfg.preset("n32_gpt2_decode"))["model.sm_periodic"] == 2
+        classed = R.run_config(a.plan, a.chain)["model.sm_periodic"] == 2
         if a.windows and not classed:
             print("--plan-windows: the classed (SM_PERIODIC=2) planned run only", file=sys.stderr)
             return 2

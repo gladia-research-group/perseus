@@ -84,7 +84,7 @@ def streamed_run(a, twin, lw, plan, *, log=print):
     generate = getattr(a, "generate", False)
     argmax = generate or getattr(a, "argmax", False)
     if generate:
-        from perseus.examples.gpt2.run_generate import GenRecorder as Recorder
+        from perseus.transformer.generate import GenRecorder as Recorder
     rec = Recorder(twin, n)
     rec.first = 1
     labels = [f"block_{b}" for b in range(n)] + [f"block_{n_total + i}" for i in range(1 + argmax + generate)]
@@ -271,7 +271,7 @@ def main(argv=None):
     hf.select(a.model)
     entry = model_entry(hf.NAME)
     from perseus._paths import resolve
-    from perseus.examples.defaults import apply_card, apply_env, default_windows, on_few_gpus
+    from perseus.defaults import apply_card, apply_env, default_windows, on_few_gpus
     apply_env(entry.windows if entry else "llama_decode")
     apply_card(entry.windows if entry else "llama_decode", a)
     a.windows = None

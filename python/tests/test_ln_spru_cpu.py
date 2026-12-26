@@ -81,7 +81,7 @@ CFG_REF = CFG
 def test_key_lanes_match_full_ladders(monkeypatch, kc):
     """SoftmaxCfg.key_lanes = 16: q's replicate, the head sums and P.V's key sum over 16 lanes give the scores, the
     probabilities and the attention output of the t-lane ladders while kc <= 16."""
-    from perseus.examples.gpt2 import ref  # noqa: F401
+    from perseus.transformer import mirror as ref  # noqa: F401
     from perseus.impl import attention
     monkeypatch.setenv("SM_CHEB_GS", "1")
     base = config.load_configs(str(CFG_REF)).softmax["transformer.h.0.attn"]

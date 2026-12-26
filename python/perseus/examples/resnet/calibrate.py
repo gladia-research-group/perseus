@@ -14,23 +14,25 @@ import sys
 
 from omegaconf import OmegaConf
 
+from perseus.compat import earlier_first
 
-def site_max(sd, x, batch=500):
-    import torch
-    from . import weights as R
+
+@earlier_first("resnet")
+def site_max(net, x, batch=500):
+    from perseus.convnet.weights import exact, reference
     mx = {}
 
     def act(t, site):
         mx[site] = max(mx.get(site, 0.0), float(t.abs().max()))
-        return torch.clamp_min(t, 0)
-    for i in range(0, len(x), batch):
-        R.reference(sd, x[i:i + batch], act)
+        return exact(t, site)
+    reference(net, x, act, batch=batch)
     return mx
 
 
 def main(argv=None):
     from perseus._paths import CONFIGS
     from perseus.calibrate.approximations.relu import fit_relu_section
+
     from . import weights as R
     ap = argparse.ArgumentParser()
     ap.add_argument("--degs", default="15,15,27")
@@ -43,10 +45,9 @@ def main(argv=None):
     ap.add_argument("--eval", default=None, choices=("folded",),
                     help="folded: every series by impl/relu.odd_series, the product by x in the last one")
     a = ap.parse_args(argv)
-    sd = R.state_dict()
     x, _ = R.cifar10(a.n, split="train")
     cfg = OmegaConf.create({"degs": [int(d) for d in a.degs.split(",")], "eps": a.eps, "margin": a.margin})
-    section = fit_relu_section(site_max(sd, x), cfg)
+    section = fit_relu_section(site_max(R.network(), x), cfg)
     if a.eval:      # the product by x rides the last series: no level of its own
         section["eval"] = a.eval
         section["depth"] -= 1

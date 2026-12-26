@@ -75,7 +75,7 @@ contract.stamp_file(sys.argv[2], json.load(open(sys.argv[1])))' "$GRAPH_DIR/capt
     rm -f "$P/block_$((AM + 1))_placement.json"
     "$PY" - "$P" "$AM" "${GRAPH_DIR}_loop" <<'PY'
 import json, sys
-from perseus.examples.gpt2.run_generate import feedback_stub
+from perseus.transformer.generate import feedback_stub
 p, am, g = sys.argv[1], int(sys.argv[2]), sys.argv[3]
 feedback_stub(p, p, am - 1, json.load(open(f"{g}/block_{am + 1}/graph.json"))["nodes"])
 PY

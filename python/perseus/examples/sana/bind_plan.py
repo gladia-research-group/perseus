@@ -246,7 +246,7 @@ class Binder:
         from perseus import _pc
         from perseus.runner.planned import plan_config
         from perseus.plan.placer.planner import _stage_outputs, stage_n_inputs, stage_outputs_ordered
-        from .planned import program_digest
+        from perseus.runner.stages import program_digest
         cfg = plan_config(str(self.D), False)
         work = self.tmp / "compile"
         prev, t0 = None, time.time()

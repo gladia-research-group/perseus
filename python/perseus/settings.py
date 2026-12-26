@@ -1,5 +1,5 @@
 """The switches of a run, read in one place. A switch has a name and a default at its reader; what sets it is, from weak to
-strong, the plan's `runtime=` line, the model's defaults (examples.defaults) and the shell, which the runners merge into the
+strong, the plan's `runtime=` line, the model's defaults (perseus.defaults) and the shell, which the runners merge into the
 process environment before the model is built.
 
 A module constant reads its switch once, when the module is first imported (`at_import=True`). Setting the switch after

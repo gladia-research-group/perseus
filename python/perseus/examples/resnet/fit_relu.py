@@ -1,4 +1,4 @@
-"""The ReLU of the default ResNet-20 plans, fitted (even_relu.py; CPU, original network and weights):
+"""The ReLU of the default ResNet-20 plans, fitted (convnet/activation.Series; CPU, original network and weights):
 
     python -m perseus.examples.resnet.fit_relu --name my_resnet20       # fit, check, write configs/.../my_resnet20
     python -m perseus.examples.resnet.fit_relu --check-only --name resnet20
@@ -21,6 +21,8 @@ import time
 
 import numpy as np
 
+from perseus.convnet.weights import forward
+
 COPIES = ("as is", "flipped", "shifted", "both")
 SITE_MARGINS = ("layer1.0.a1=2", "layer2.0.a2=1.8")
 BINS = 4000
@@ -38,6 +40,7 @@ def copy(raw, ids, k):
     """Copy k (COPIES) of the images `ids`, normalized; the shift is drawn per image and copy, black outside."""
     import torch
     import torch.nn.functional as F
+
     from . import weights as R
     out = []
     for i in ids:
@@ -52,29 +55,12 @@ def copy(raw, ids, k):
     return (torch.stack(out).float() / 255 - m) / s
 
 
-class Net:
-    """weights.reference in float32, with the weights converted once."""
+def network():
+    """The network in float32."""
+    import torch
 
-    def __init__(self, sd):
-        import torch
-        from . import weights as R
-        f = lambda W: None if W is None else tuple(torch.from_numpy(np.asarray(v)).float() for v in W)
-        stem, blks, fc = R.blocks(sd)
-        self.stem, self.fc = f(stem), f(fc)
-        self.blocks = [(n, st, f(c1), f(c2), f(sh)) for n, st, c1, c2, sh in blks]
-        self.sites = ["stem"] + [n + a for n, *_r in blks for a in (".a1", ".a2")]
-        # the sites an identity shortcut ties share one profile over the channels: a stage's a2 (and the stem)
-        self.ties = [["stem"] + [s for s in self.sites if s.startswith("layer1.") and s.endswith("a2")]]
-        self.ties += [[s for s in self.sites if s.startswith(p) and s.endswith("a2")] for p in ("layer2.", "layer3.")]
-
-    def __call__(self, x, act):
-        import torch.nn.functional as F
-        conv = lambda t, W, s: F.conv2d(t, W[0], W[1], stride=s, padding=W[0].shape[-1] // 2)
-        h = act(conv(x, self.stem, 1), "stem")
-        for n, st, c1, c2, sh in self.blocks:
-            y = conv(act(conv(h, c1, st), n + ".a1"), c2, 1)
-            h = act(y + (h if sh is None else conv(h, sh, st)), n + ".a2")
-        return h.mean((2, 3)) @ self.fc[0].T + self.fc[1]
+    from . import weights as R
+    return R.network().to(torch.float32)
 
 
 class EvenRelu:
@@ -109,7 +95,7 @@ def ranges(net, raw, ids, batch=125, log=print):
     for k, name in enumerate(COPIES):
         t0 = time.time()
         for i in range(0, len(ids), batch):
-            net(copy(raw, ids[i:i + batch], k), act)
+            forward(net, copy(raw, ids[i:i + batch], k), act)
         log(f"[fit] ranges: {len(ids)} images {name}, {time.time() - t0:.0f}s")
     return {s: v.half().float() for s, v in top.items()}
 
@@ -117,12 +103,12 @@ def ranges(net, raw, ids, batch=125, log=print):
 def scales(net, top, margin, site_margins, floor=0.1):
     """{site: B}: the site's largest value times its margin times a profile over the channels (at least `floor`)."""
     import torch
-    prof = {s: (top[s] / top[s].max()).clamp_min(floor) for s in net.sites}
-    for tie in net.ties:
+    prof = {s: (top[s] / top[s].max()).clamp_min(floor) for s in net.arch.sites}
+    for tie in net.arch.ties():
         p = torch.stack([top[s] / top[s].max() for s in tie]).amax(0).clamp_min(floor)
         prof.update({s: p for s in tie})
-    m = {s: next((v for p, v in site_margins.items() if s.startswith(p)), margin) for s in net.sites}
-    return {s: prof[s] * float(top[s].max()) * m[s] for s in net.sites}
+    m = {s: next((v for p, v in site_margins.items() if s.startswith(p)), margin) for s in net.arch.sites}
+    return {s: prof[s] * float(top[s].max()) * m[s] for s in net.arch.sites}
 
 
 def fit(net, B, x, degree=30, kappa=3e-4, batch=250):
@@ -135,12 +121,12 @@ def fit(net, B, x, degree=30, kappa=3e-4, batch=250):
         H[s] = H.get(s, 0) + torch.histc(t / B[s][:, None, None], BINS, -1, 1)
         return t.clamp_min(0)
     for i in range(0, len(x), batch):
-        net(x[i:i + batch], count)
+        forward(net, x[i:i + batch], count)
     even = {}
     grid, ends = (np.arange(BINS) + 0.5) / BINS * 2 - 1, np.cos(np.linspace(0, np.pi, 400))
     u = np.r_[grid, ends]
     V = C.chebvander(u, degree)[:, 0::2]
-    for s in net.sites:
+    for s in net.arch.sites:
         rho = (H[s] / H[s].sum() * BINS / 2).double().numpy()
         w = np.r_[np.sqrt(rho + kappa * max(rho.max(), 1.0) + kappa), np.full(len(ends), np.sqrt(kappa))]
         even[s] = np.linalg.lstsq(V * w[:, None], np.abs(u) / 2 * w, rcond=None)[0]
@@ -151,14 +137,14 @@ def fit(net, B, x, degree=30, kappa=3e-4, batch=250):
         y, z = a.clamp_min(0), act(b, s)
         act.shift[s] = (y - z).mean((0, 2, 3))
         return torch.cat([y, z + act.shift[s][:, None, None]])
-    net(torch.cat([x, x]), centre)
+    forward(net, torch.cat([x, x]), centre)
     return act
 
 
 def section(net, act, meta):
     """The configs.json "lp" section."""
     sites = {}
-    for s in net.sites:
+    for s in net.arch.sites:
         c = np.zeros(2 * len(act.even[s]) - 1)
         c[0::2] = act.even[s]
         c[1] = 0.5
@@ -176,18 +162,18 @@ def load(net, lp):
 def check(net, act, raw, ids, batch=125, log=print):
     """The number of copies of the images `ids` with an input outside its range in the network with the fitted ReLUs."""
     import torch
-    out, worst, same = 0, {s: 0.0 for s in net.sites}, 0
+    out, worst, same = 0, {s: 0.0 for s in net.arch.sites}, 0
     for k, name in enumerate(COPIES):
         t0, bad = time.time(), 0
         for i in range(0, len(ids), batch):
             x = copy(raw, ids[i:i + batch], k)
-            y = net(x, act)
-            top = torch.stack([act.top[s] for s in net.sites])
+            y = forward(net, x, act)
+            top = torch.stack([act.top[s] for s in net.arch.sites])
             bad += int((~(top <= 1)).any(0).sum())      # a NaN is outside too
-            for s, v in zip(net.sites, top.amax(1).tolist()):
+            for s, v in zip(net.arch.sites, top.amax(1).tolist()):
                 worst[s] = max(worst[s], v)
             if k == 0:
-                same += int((y.argmax(1) == net(x, lambda t, s: t.clamp_min(0)).argmax(1)).sum())
+                same += int((y.argmax(1) == forward(net, x).argmax(1)).sum())
         out += bad
         log(f"[fit] check: {len(ids)} images {name}, {bad} out of range, {time.time() - t0:.0f}s")
     log("[fit] largest |x| / B: " + " ".join(f"{s}={v:.2f}" for s, v in worst.items()))
@@ -211,19 +197,19 @@ def main(argv=None):
     ap.add_argument("--threads", type=int, default=None)
     a = ap.parse_args(argv)
     import torch
+
     from perseus._paths import CONFIGS
-    from . import weights as R
-    from .even_relu import load_lp
+    from perseus.convnet.activation import lp_section
     assert a.fit_n <= a.n and 0 < a.check_n <= 50000 - a.n, "the check needs images the ranges did not read"
     if a.threads:
         torch.set_num_threads(a.threads)
     log = lambda m: print(m, flush=True)
     path = os.path.join(CONFIGS, a.name, "configs.json")
-    net = Net(R.state_dict())
+    net = network()
     raw = images(a.n + a.check_n)
     with torch.no_grad():
         if a.check_only:
-            act = load(net, load_lp(json.load(open(path))["lp"]))
+            act = load(net, lp_section(json.load(open(path))["lp"]))
         else:
             own = [m for m in (a.site_margin or SITE_MARGINS) if m != "none"]
             act = fit(net, scales(net, ranges(net, raw, range(a.n), log=log), a.margin,
@@ -239,6 +225,11 @@ def main(argv=None):
         json.dump({"lp": section(net, act, meta), "conv": {"layout": "mux"}}, f, indent=1)
     log(f"[fit] -> {path}")
     return 0
+
+
+from perseus.compat import moved  # noqa: E402  (earlier names)
+
+__getattr__ = moved(__name__)
 
 
 if __name__ == "__main__":

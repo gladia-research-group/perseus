@@ -20,6 +20,8 @@ import os
 import sys
 import time
 
+from perseus.runner import mags
+
 
 def main(argv=None):
     ap = argparse.ArgumentParser()
@@ -41,12 +43,8 @@ def main(argv=None):
     if not a.configs:
         from .run_encoder import DEFAULT_CONFIGS
         a.configs = DEFAULT_CONFIGS
-    from perseus.runner import env
     from .run_encoder import runtime_env
-    over = {**runtime_env(a.plan), "GPT2_PACKING": "cachemir", **dict(kv.split("=", 1) for kv in a.set)}
-    for k, v in {"CHAIN": "n32", **env.ENV, **over}.items():
-        os.environ[k] = str(v)
-    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    mags.export({**runtime_env(a.plan), "GPT2_PACKING": "cachemir", **dict(kv.split("=", 1) for kv in a.set)})
     from perseus.impl import magtape
     clips = list(a.audio)
     t0 = time.time()
@@ -65,75 +63,49 @@ def main(argv=None):
 
 def encoder_tapes(graph_dir, configs, clip):
     """{stage: magtape records} of the encoder's prefill of one clip on the numpy fake."""
-    from perseus.impl import config, fake, magtape
+    from perseus.impl import config, fake
+
     from . import weights as W
-    from .encoder import WhisperEncoder
+    from .encoder import SpeechEncoder
     from .run_encoder import dims
-    d = dims()
-    fhe, inf = fake.make_fake(N=d.N, hid=d.hid, dim=d.dim, H=d.H, H_real=d.H_real, E=d.E, E_real=d.E_real,
-                              rot_steps=magtape.load_rot_steps(graph_dir, d.N), complex_payload=True)
+    _, inf = mags.fake_session(dims(), graph_dir)
     store = W.WhisperStore("encoder")
-    model = WhisperEncoder(inf, store, config.load_configs(configs), core=fake.core)
-    tape = magtape.attach(fhe, inf)
-    tapes = magtape.tape_stages(model, tape, 0)
+    model = SpeechEncoder(inf, store, config.load_configs(configs), core=fake.core)
     os.environ.setdefault("STEPS_T", "128")
     os.environ["MULTI_T"] = str(W.T)
     model.preload_prefill()
-    model.prefill(W.mel_rows(W.log_mel(W.load_audio(clip), store.path)))
-    return {b: list(r) for b, r in tapes.items()}
+    rows = W.mel_rows(W.log_mel(W.load_audio(clip), store.path))
+    return {b: list(r) for b, r in mags.tape(model, lambda: model.prefill(rows), say=False).items()}
 
 
 def decoder_mags(a):
     from perseus._paths import resolve
-    from perseus.runner import env
-    from .run_asr import DEC_CONFIGS, decoder_env, teacher_rows, utterance
+
+    from .handoff import cross_metas
+    from .run_asr import DEC_CONFIGS, DEC_ENTRY, DEC_PLAN, decoder_env, teacher_rows, utterance
     from .run_encoder import dims
-    over = decoder_env(a.plan, a.set)
-    for k, v in {"CHAIN": "n32", **env.ENV, **over}.items():
-        os.environ[k] = str(v)
-    os.environ["CUDA_VISIBLE_DEVICES"] = ""
+    mags.export(decoder_env(a.plan, a.set))
     from perseus.impl import config, fake, magtape
+
     from . import weights as W
     from .decoder import WhisperDecoder
-    d = dims()
-    fhe, inf = fake.make_fake(N=d.N, hid=d.hid, dim=d.dim, H=d.H, H_real=d.H_real, E=d.E, E_real=d.E_real,
-                              rot_steps=magtape.load_rot_steps(a.graph_dir, d.N), complex_payload=True)
+    _, inf = mags.fake_session(dims(), a.graph_dir)
     model = WhisperDecoder(inf, W.WhisperStore("decoder"), config.load_configs(resolve(a.configs or DEC_CONFIGS)),
                            core=fake.core, kv_offload=False)
-    if a.rows:            # the all-slot ladders' radix groups (as gpt2.capture_mags --argmax)
-        from perseus.impl.layout import ladder_chunks, ladder_radix_bits
-        for g in ladder_chunks(1, inf.slots, ladder_radix_bits()):
-            fhe._rot |= {int(k) for k in g}
-    from .run_asr import cross_metas
+    if a.rows:
+        mags.ladder_keys(inf)
     model.cross_metas = cross_metas(a.enc_plan)
-    from .run_asr import DEC_ENTRY, DEC_PLAN
     model.entry = DEC_ENTRY if a.plan and os.path.abspath(resolve(a.plan)) == os.path.abspath(resolve(DEC_PLAN)) else None
     enc_out, ref = utterance(model, a.audio[0], a.max_new)
     model.fill_plain(enc_out)
-    tape = magtape.attach(fhe, inf)
-    tapes = magtape.tape_stages(model, tape, a.pos)
-    entry, argmax_encrypted = {}, model.argmax_encrypted
-
-    def argmax_entry(tiles, pos):                 # CutMax's input meta, for the rows
-        entry.setdefault("meta", tiles[0].meta)
-        return argmax_encrypted(tiles, pos)
-    model.argmax_encrypted = argmax_entry
-    t0 = time.time()
-    model.run_decode(teacher_rows(model, ref)[:a.pos + 1], argmax=True)
-    model.argmax_encrypted = argmax_encrypted
-    print(f"[mags] fake tape: {len(tapes)} stages, {sum(map(len, tapes.values()))} records, {time.time() - t0:.0f}s",
-          flush=True)
+    tapes, meta = mags.tape_decode(model, teacher_rows(model, ref)[:a.pos + 1], a.pos)
     if a.rows:
-        import multiprocessing
-        import numpy as np
-        from perseus.examples.gpt2 import capture_mags as G
-        b, recs = model.n_layers + 1, []
+        recs = []
         for path in a.rows:
-            G._ROWS.update(model=model, tapes=tapes, meta=entry["meta"], pos=a.pos, rows=np.load(path, mmap_mode="r"))
-            with multiprocessing.get_context("fork").Pool(a.procs) as pool:
-                recs += pool.map(G._cutmax_row, range(len(G._ROWS["rows"])), chunksize=1)
-            print(f"[mags] {path}: {len(G._ROWS['rows'])} CutMax rows", flush=True)
-        tapes[b] = magtape.merge_max(recs)
+            got = mags.cutmax_rows(model, tapes, meta, a.pos, path, a.procs)
+            print(f"[mags] {path}: {len(got)} CutMax rows", flush=True)
+            recs += got
+        tapes[model.n_layers + 1] = magtape.merge_max(recs)
     magtape.fill_dir(a.graph_dir, tapes)
     return 0
 

@@ -1,7 +1,7 @@
 #!/bin/bash
 # GPT-2 encrypted decode up to a CTX-token context (default 512): CTX positions with the encrypted argmax, teacher-forced
 # on a CTX-token reference; the number is the e2e of the positions near CTX in `[precise] tok<p>`. The default plans
-# (python/perseus/examples/defaults.py) bind at every cache length: up to 512 one per 128-position window, past it one
+# (python/perseus/defaults.py) bind at every cache length: up to 512 one per 128-position window, past it one
 # up to GPT-2's 1,024. Every position is recorded on the CPU twin at setup and grouped into program classes (the
 # softmax's sparse route grows with the cache: Gp x 512 slots). PP=<n>: positions 0..n-1 computed in plaintext on the
 # CPU (--plain-prefix), the encrypted decode from n. Past 128 the reference of the CTX-token context is generated:

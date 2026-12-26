@@ -1,4 +1,4 @@
-"""SoftmaxCfg.gs_num on the grouped-query softmax (attention.py's GQA merge, Llama's decode below t keys: G query groups'
+"""SoftmaxCfg.gs_num on the grouped-query softmax (attention/grouped.py's merge, Llama's decode below t keys: G query groups'
 scores in one G tH-periodic ciphertext, the head sum over G tH), on the numpy fake: the same probabilities with and
 without the scores folded into the Goldschmidt recursion, and fewer products."""
 import dataclasses
@@ -20,7 +20,7 @@ CFG = PKG / "configs/model/approximation/gpt2_base_n32_ctx512s/configs.json"
 
 
 def _merged_probs(cfg, kc, G, seed=3):
-    """attention.py's GQA merge on the fake: G groups' scores summed into one G tH-periodic ciphertext, one softmax
+    """attention/grouped.py's merge on the fake: G groups' scores summed into one G tH-periodic ciphertext, one softmax
     under gq_merge = G; returns its probabilities and the number of products."""
     fhe, inf = fake.make_fake(complex_payload=True)
     rt = Rt(FheOps(inf, fake.core, fhe.unit), layout.Dims.from_inf(inf))

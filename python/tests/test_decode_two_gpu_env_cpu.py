@@ -1,11 +1,11 @@
-"""The switches examples.defaults.apply_env gives each model on one GPU, with one helper GPU and with two: the decodes'
+"""The switches perseus.defaults.apply_env gives each model on one GPU, with one helper GPU and with two: the decodes'
 K split (PC_KV_HOMES) only with exactly one helper."""
 import os
 from unittest import mock
 
 import pytest
 
-from perseus.examples.defaults import apply_env
+from perseus.defaults import apply_env
 
 SCHED2 = {"PC_SCHED2": "1", "PC_SCHED2_FIN": "async"}
 PART = {"PC_SCHED2_PART": "1", "PC_SCHED2_PART_ALL": "1"}

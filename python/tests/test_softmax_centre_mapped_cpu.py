@@ -13,7 +13,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from perseus._paths import PKG  # noqa: E402
-from perseus.examples.llama.block import softcap_map  # noqa: E402
+from perseus.decoder.block import softcap_map  # noqa: E402
 from perseus.decoder.config import SoftcapCfg  # noqa: E402
 from perseus.impl import attention, config, fake, layout  # noqa: E402
 from perseus.impl.ops import FheOps  # noqa: E402

@@ -1,5 +1,5 @@
 """BERT-base SST-2 planned on the new runtime: every block a compiled `Program` run in Rust
-(`examples.bert.planned.BertPlannedPrefill`), the PCMM linears and the CCMM attention `Finish` ops served by the
+(`transformer.planned.EncoderPlanned`), the PCMM linears and the CCMM attention `Finish` ops served by the
 session's matmul services; the 128-token text vs the float64 model.
 
 Gates (the full gate is the paired `run_bert --text 128 --plan bootstrap_placements/bert_sst2_128`):

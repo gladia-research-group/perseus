@@ -1,8 +1,8 @@
-"""ResNet-20 / CIFAR-10 encrypted inference, gated against the float64 model (top-1 agreement, logit error).
+"""ResNet-20 / CIFAR-10 encrypted inference (perseus.convnet), gated against the float64 model (top-1 agreement, logit error).
 
-    python -m perseus.examples.resnet.run --graphs --n 64            # planned, one image a run (mux.py), the default plan
-    python -m perseus.examples.resnet.run --graphs --batch 16 --n 64 # planned, 16 images in one run (batch.py)
-    python -m perseus.examples.resnet.run --graphs --sign-relu       # planned, the composite-sign ReLU (model.py)
+    python -m perseus.examples.resnet.run --graphs --n 64            # planned, one image a run, the default plan
+    python -m perseus.examples.resnet.run --graphs --batch 16 --n 64 # planned, 16 images in one run
+    python -m perseus.examples.resnet.run --graphs --sign-relu       # planned, the composite-sign ReLU
     python -m perseus.examples.resnet.run --mirror --n 1000          # plaintext mirror (also with --batch 16, --sign-relu)
     tools/gpu.sh <log> python -m perseus.examples.resnet.run --eager --debug-refresh --n 4
 
@@ -20,61 +20,29 @@ import time
 
 import numpy as np
 
+# perseus.convnet and the driver under it are imported in the functions: they read switches that main sets first
+
 CONFIGS = "configs/model/approximation/resnet20/configs.json"
 SIGN_CONFIGS = "configs/model/approximation/resnet20_cifar10/configs.json"
 BATCH_CONFIGS = "configs/model/approximation/resnet20_batch16/configs.json"
-TFHE_SCALE = 0.5        # --tfhe: the ReLU inputs read x / (B TFHE_SCALE) (the sign LUT's (-2, 2))
 
 
-def relu_act(section):
-    """(act(ops, cts, site), stages, {site: B}) from the configs.json "relu" section; the act reads inputs already
-    divided by their B (model.ResNet20 with scales=B). "eval": "folded" evaluates by impl/relu.relu_folded."""
-    from perseus.impl.relu import relu_config, relu_folded, relu_unit, unit_stages
-    stages, B = relu_config(section)
-    coefs = unit_stages(stages)
-    unit = relu_folded if section.get("eval") == "folded" else relu_unit
-
-    def act(ops, xs, site, gain=1.0, geom=None):
-        return [unit(ops, x, coefs, gain) for x in xs]
-    return act, stages, B
-
-
-def tfhe_act(ops, xs, site, gain=1.0, geom=None):
-    """gain * ReLU by scheme switching (impl/tfhe.py): x * (gain * step(x)) with the sign from a TFHE LUT on the
-    layout's valid slots of the first channel copy, written to every copy by the switch's repack (impl/conv.py fills a
-    ciphertext with Q / cpc copies of its channels; the gaps come back zero), one product. The sign LUT reads x on
-    (-2, 2): with --tfhe the scales are B TFHE_SCALE, x = input / (B / 2) on (-1.33, 1.33), twice the resolution a
-    general LUT's [-1, 1) would allow (ReLU is positively homogeneous: the network is unchanged)."""
-    from perseus.impl import tfhe
-    from perseus.impl.conv import S
-    masks = geom.pack(np.ones((geom.C, geom.H, geom.H)))
-    lut = tfhe.scaled_step(gain)
-    span = geom.cpc * S            # one copy of the channels
-    copies = list(range(span, geom.slots, span))
-    out = []
-    for j, x in enumerate(xs):
-        idx = np.nonzero(np.real(masks[j][:span]))[0]
-        sl = tfhe.register_slots(f"g{geom.C}x{geom.H}/{geom.g}.{j}", idx, copies)
-        s = tfhe.tfhe_lut(ops, x, lut, sl)
-        out.append(np.real(x) * s if isinstance(x, np.ndarray) else ops.mult(x, s))
-    return out
-
-
-def _net(a, sd, act, **kw):
-    """The configs.json's network: model.ResNet20, or by "conv": {"layout"} mux.ResNet20Mux ("mux") or
-    batch.ResNet20Batch ("batch16")."""
-    if a.layout:
-        from .batch import ResNet20Batch
-        from .mux import ResNet20Mux
-        assert not a.tfhe_argmax, "--tfhe-argmax: the layout of model.py"
-        return {"mux": ResNet20Mux, "batch16": ResNet20Batch}[a.layout](sd, act, scales=a.scales, lp=a.lp)
-    from .model import ResNet20
-    return ResNet20(sd, act, scales=a.scales, conv_m=a.conv_m, **kw)
+def _net(a, act, argmax=True, **kw):
+    """The network on the layout its configs name; `--tfhe-argmax`: with the argmax stage, `a.argmax`, unless `argmax` is
+    False."""
+    from perseus.convnet import layouts, network
+    assert not (a.tfhe_argmax and "layout" in a.conv), "--tfhe-argmax: the gapped layout"
+    net = network.Network(a.weights, act, layouts.layout(a.weights.arch, a.conv), **kw)
+    if a.tfhe_argmax and argmax:
+        from perseus.convnet.tfhe import Argmax
+        a.argmax = Argmax(net.layout.fc.go)
+        net.tail.append(("argmax", a.argmax))
+    return net
 
 
 def _inputs(net, x):
     """[(first image, what net.encode takes)]: one image each, or whole batches of net.batch images."""
-    n = getattr(net, "batch", 1)
+    n = net.batch
     if n == 1:
         return list(enumerate(x))
     assert len(x) % n == 0, f"--n must be a multiple of {n}"
@@ -95,22 +63,22 @@ def _onehot_check(a, lg, oh):
           f"{float(np.abs(oh - np.rint(oh)).max()):.3g})", flush=True)
 
 
-def _mirror(a, sd, act, x, y, ref):
+def _mirror(a, act, x, y, ref):
     from perseus.impl.ops import NumpyOps
-    m = _net(a, sd, act, argmax=a.tfhe_argmax)
+    m = _net(a, act)
     ops = NumpyOps()
     outs = [m.forward(ops, m.encode(xi)) for _i, xi in _inputs(m, x)]
     lg = np.concatenate([np.atleast_2d(m.logits(o)) for o in outs])
     if a.tfhe_argmax:
-        _onehot_check(a, lg, [m.onehot(o) for o in outs])
+        _onehot_check(a, lg, [a.argmax.onehot(o) for o in outs])
     return lg
 
 
-def _eager(a, sd, act, x, y, ref):
+def _eager(a, act, x, y, ref):
     from perseus import _pc
     from perseus.impl.ops import FheOps
-    m = _net(a, sd, act)
-    assert getattr(m, "batch", 1) == 1, "--eager runs one image at a time"
+    m = _net(a, act, argmax=False)          # no TFHE in the eager session
+    assert m.batch == 1, "--eager runs one image at a time"
     cfg = _pc.Config.preset(a.preset)
     t0 = time.time()
     keys = _pc.KeySource.generate(m.rotations(), layout=a.key_layout, seed=0)
@@ -135,37 +103,10 @@ def _eager(a, sd, act, x, y, ref):
     return np.stack(lgs)
 
 
-def _twin(a, net, impl=None):
-    """The CPU twin session (perseus.impl.fakecap) and the model on it; `--capture` writes the stage graphs. `impl`:
-    the driver class (default ResnetImpl)."""
-    from perseus.runner import env
-    from perseus.impl import fakecap
-    from perseus.impl.layout import Dims
-    from .impl import ResnetImpl
-    impl = impl or ResnetImpl
-    over = dict(kv.split("=", 1) for kv in a.set)
-    if a.plan:      # the record runs under the plan's runtime switches, as its capture did (--set wins)
-        from perseus.config import _plan_cmd, _runtime_line
-        line = _plan_cmd(a.plan).get("runtime")
-        over = {**(_runtime_line(line) if line else {}), **over}
-    over.setdefault("AUTO_BTS_LEVEL", str(a.twin_limit))     # the twin's ceiling, stamped in the capture's Config too
-    env.export_env(None, chain="n32", CKKS_COMPLEX="1", **over)
-    fakecap.session_env(env.ENV, {"CKKS_COMPLEX": "1", **over})
-    # the reactive ceiling at the planner's (make_plan.sh MAX_LEVEL): a stage output the twin refreshed reactively
-    # would carry that refresh's name, which the compiled program (reactive refreshes erased) does not produce
-    _, inf = fakecap.make_session(Dims.gpt2(), set(net.rotations()), limit=a.twin_limit, bts_out=a.twin_bts_out)
-    model = impl(inf, net, core=fakecap.core)
-    if a.capture:
-        model.set_capture(a.capture)
-        from perseus.impl.magtape import save_rot_steps
-        save_rot_steps(a.capture, inf.fhe.loaded_rot_steps)
-        inf.fhe.magnitude_suppressed = a.structure_only     # the planner reads the twin's magnitudes
-    return model
-
-
-def _fake(a, sd, act, x, y, ref):
-    net = _net(a, sd, act, refresh=not a.one_stage, one_stage=a.one_stage, argmax=a.tfhe_argmax)
-    model = _twin(a, net)
+def _fake(a, act, x, y, ref):
+    from perseus.convnet.driver import twin
+    net = _net(a, act, refresh=not a.one_stage, one_stage=a.one_stage)
+    model = twin(a, net)
     lgs, ohs = [], []
     inputs = _inputs(net, x)
     for i, xi in inputs[:1] if a.capture else inputs:
@@ -180,7 +121,7 @@ def _fake(a, sd, act, x, y, ref):
                   f"{np.abs(lb - ref[i:i + len(lb)]).max():.3g}", flush=True)
             continue
         if a.tfhe_argmax:
-            ohs.append(model.net.onehot([np.real(model.rt.ops.decrypt_slots_complex(c)) for c in xs]))
+            ohs.append(a.argmax.onehot(model.values(xs)))
         print(f"[resnet] twin image {i}: {time.time() - t0:.1f}s ours {lgs[-1].argmax()} ref {ref[i].argmax()} "
               f"max|dlogit| {np.abs(lgs[-1] - ref[i]).max():.3g}", flush=True)
     if a.capture:
@@ -190,16 +131,15 @@ def _fake(a, sd, act, x, y, ref):
     return np.stack(lgs + [ref[i] for i in range(len(lgs), len(x))])
 
 
-def _planned(a, sd, act, x, y, ref):
+def _planned(a, act, x, y, ref):
     from perseus import _pc
+    from perseus.convnet.driver import ResnetPlanned, twin, work_dir
     from perseus.runner.planned import plan_config
-    from .impl import ResnetPlanned
-    net = _net(a, sd, act, refresh=not a.one_stage, one_stage=a.one_stage, argmax=a.tfhe_argmax)
-    model = _twin(a, net)
+    net = _net(a, act, refresh=not a.one_stage, one_stage=a.one_stage)
+    model = twin(a, net)
     cfg = plan_config(a.plan, graphs=a.graphs)
     keys = _pc.KeySource.generate([], conj=True, layout=a.key_layout)
-    work = a.work_dir or os.path.join(os.environ.get("PC_WORK_DIR", "/tmp"), f"resnet_{os.getpid()}")
-    run = ResnetPlanned(model, a.plan, cfg, keys, work_dir=work, pt_rows=a.pt_rows, pool=a.pool,
+    run = ResnetPlanned(model, a.plan, cfg, keys, work_dir=work_dir(a, "resnet"), pt_rows=a.pt_rows, pool=a.pool,
                         log=lambda m: print(m, flush=True))
     run.tfhe_chunk = a.tfhe_chunk if (a.tfhe or a.tfhe_argmax) else 0
     t0 = time.time()
@@ -213,7 +153,7 @@ def _planned(a, sd, act, x, y, ref):
     run.setup(inputs[0][1])
     print(f"[resnet] planned setup {time.time() - t0:.1f}s; device free {run.fhe.mem_info()[0] / 2 ** 30:.2f} GB",
           flush=True)
-    n = getattr(net, "batch", 1)
+    n = net.batch
     lgs, walls, fwd, ohs = [], [], [], []
     for i, xi in inputs:        # the wall: from the images' packing and encryption to their decrypted logits
         t0 = time.time()
@@ -227,7 +167,7 @@ def _planned(a, sd, act, x, y, ref):
         fwd.append(t2 - t1)
         lgs.append(lb)
         if a.tfhe_argmax:
-            ohs.append(run.onehot(regs))
+            ohs.append(a.argmax.onehot(run.values(regs)))
         r = ref[i:i + n]
         print(f"[resnet] image{f's {i}-{i + n - 1}' if n > 1 else f' {i}'}: wall {walls[-1]:.4f}s (without packing and decryption {fwd[-1]:.4f}s) label "
               f"{' '.join(map(str, y[i:i + n]))} ours {' '.join(map(str, lb.argmax(1)))} ref {' '.join(map(str, r.argmax(1)))} "
@@ -260,7 +200,7 @@ def main(argv=None, results=None):
     ap.add_argument("--graphs", action="store_true", help="--plan: replay as CUDA graphs (the first image captures)")
     ap.add_argument("--n", type=int, default=16)
     ap.add_argument("--start", type=int, default=0)
-    ap.add_argument("--batch", type=int, choices=(1, 16), default=1, help="16: the default plan of 16 images in one run (batch.py)")
+    ap.add_argument("--batch", type=int, choices=(1, 16), default=1, help="16: the default plan of 16 images in one run")
     ap.add_argument("--sign-relu", action="store_true",
                     help="the default plan of the composite-sign ReLU (resnet20_folded): deeper, closer to the exact ReLU")
     ap.add_argument("--configs", default=None)
@@ -276,7 +216,7 @@ def main(argv=None, results=None):
     ap.add_argument("--pt-slots", type=int, default=8)
     a = ap.parse_args(argv)
     from perseus._paths import resolve
-    from perseus.examples.defaults import apply_card, apply_env, default_plan, on_one_gpu
+    from perseus.defaults import apply_card, apply_env, default_plan, on_one_gpu
     assert a.batch == 1 or not a.sign_relu, "--sign-relu: one image a run"
     if not (a.mirror or a.eager or a.fake or a.plan):
         model = "resnet_sign" if a.sign_relu else "resnet" if a.batch == 1 else "resnet_batch"
@@ -293,50 +233,44 @@ def main(argv=None, results=None):
     a.key_layout = a.key_layout or "packed"
     if a.pool is None:
         a.pool = 256 if a.eager else 32
+    from perseus.convnet import activation, check
+    from perseus.convnet import weights as W
+
     from . import weights as R
-    from .model import relu_exact
-    sd = R.state_dict()
+    a.weights = R.network(R.state_dict())
     x, y = R.cifar10(a.n, a.start)
-    a.scales, a.conv_m, a.layout, a.lp = None, None, None, None
-    if a.exact_relu:
-        act, ref_relu = relu_exact, None
-    else:
-        from perseus.calibrate.approximations.relu import relu_apply
-        import torch
-        from .even_relu import load_lp, lp_act, lp_reference, lp_scales
+    a.conv, act = {}, activation.Exact()
+    if not a.exact_relu:
         if a.configs is None:
             from perseus.config import plan_configs
             by_plan = a.plan or (resolve(default_plan("resnet_sign")) if a.sign_relu else None)
             one = CONFIGS if a.mirror and not (a.tfhe or a.tfhe_argmax) else SIGN_CONFIGS
             a.configs = plan_configs(by_plan, BATCH_CONFIGS if a.batch > 1 else one)
         doc = json.load(open(resolve(a.configs)))
-        a.conv_m, a.layout, a.lp = doc.get("conv", {}).get("baby_steps"), doc.get("conv", {}).get("layout"), load_lp(doc.get("lp"))
-        assert a.batch == 1 or a.layout == "batch16", "--batch 16 needs a plan / configs of the batch layout"
-        a.one_stage = a.one_stage or a.layout is not None
-        if a.lp is not None:
-            act, ref_relu, a.scales = lp_act(a.lp), lp_reference(a.lp), lp_scales(a.lp)
-        else:
-            act, stages, B = relu_act(doc["relu"])
-            a.scales = B
-            ref_relu = lambda t, site: torch.from_numpy(relu_apply(t.numpy(), B[site], stages))
+        a.conv, act = doc.get("conv", {}), activation.from_configs(doc)
+        assert a.batch == 1 or a.conv.get("layout") == "batch16", "--batch 16 needs a plan / configs of the batch layout"
+        a.one_stage = a.one_stage or "layout" in a.conv
         if a.tfhe:      # the exact sign (up to the switch's noise band): the reference is the exact model
-            assert a.lp is None, "--tfhe: a composite-sign configuration"
-            act, ref_relu = tfhe_act, None
-            a.scales = {k: v * TFHE_SCALE for k, v in B.items()}
-    exact = R.reference(sd, x)
-    ref = R.reference(sd, x, ref_relu)          # what the encrypted run approximates
-    lg = (_mirror if a.mirror else _eager if a.eager else _fake if a.fake else _planned)(a, sd, act, x, y, ref)
+            assert not isinstance(act, activation.Series), "--tfhe: a composite-sign configuration"
+            from perseus.convnet.tfhe import SignSwitch
+            act = SignSwitch(act.scales)
+    exact = W.reference(a.weights, x)
+    ref = W.reference(a.weights, x, act.float)          # what the encrypted run approximates
+    lg = (_mirror if a.mirror else _eager if a.eager else _fake if a.fake else _planned)(a, act, x, y, ref)
     if lg is None:
         return 0
-    err = np.abs(lg - ref).max()
-    agree = int((lg.argmax(1) == ref.argmax(1)).sum())
-    print(f"[resnet] SUMMARY n={a.n} top1={int((lg.argmax(1) == y).sum())}/{a.n} (exact model "
-          f"{int((exact.argmax(1) == y).sum())}/{a.n}) agree-with-ref={agree}/{a.n} max|dlogit|={err:.3g} "
-          f"agree-with-exact={int((lg.argmax(1) == exact.argmax(1)).sum())}/{a.n}", flush=True)
+    r = check.compare(lg, ref, exact, y)
+    print(f"[resnet] SUMMARY n={a.n} top1={r.top1}/{a.n} (exact model {r.float_top1}/{a.n}) agree-with-ref={r.agree}/{a.n} "
+          f"max|dlogit|={r.max_error:.3g} agree-with-exact={r.agree_float}/{a.n}", flush=True)
     if results is not None:
-        results({"n": a.n, "top1": int((lg.argmax(1) == y).sum()), "exact_top1": int((exact.argmax(1) == y).sum()),
-                 "agree": agree, "max_dlogit": float(err), "onehot_agree": getattr(a, "onehot_agree", None)})
+        results({"n": a.n, "top1": r.top1, "exact_top1": r.float_top1, "agree": r.agree, "max_dlogit": r.max_error,
+                 "onehot_agree": getattr(a, "onehot_agree", None)})
     return 0
+
+
+from perseus.compat import moved  # noqa: E402  (earlier names)
+
+__getattr__ = moved(__name__)
 
 
 if __name__ == "__main__":

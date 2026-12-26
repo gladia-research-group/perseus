@@ -49,7 +49,7 @@ def silu_ref(x, cfg):
 
 
 def softmax_ref(s, valid, cfg):
-    """softmax_thor (perseus/impl/attention.py) over the last axis: s (..., T) scores, valid the
+    """softmax_thor (perseus/impl/attention) over the last axis: s (..., T) scores, valid the
     causal mask; kc (the cache count) is the row's number of valid entries."""
     import torch
     kc = valid.sum(-1, keepdim=True).to(s.dtype)

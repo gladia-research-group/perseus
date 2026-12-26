@@ -1,4 +1,4 @@
-"""SM_NUM_RAISE: the softmax numerator refreshes landed lower (impl/attention.py) and its probe-to-switch
+"""SM_NUM_RAISE: the softmax numerator refreshes landed lower (impl/attention/raises.py) and its probe-to-switch
 step (scripts/utils/delib_drops.py)."""
 import json
 import os

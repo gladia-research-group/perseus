@@ -4,7 +4,7 @@ real computation it replaces (tests/test_pairing_cpu.py, tests/gpu/test_pairing.
 
 The general constructions: output pairing (W_a + i W_b, one product, one conjugate splits Re / Im), input pairing
 (x_a + i x_b against the conjugated W_a - i W_b), paired products (Re((v_a + i v_b)(s_a - i s_b))). The decode's own
-uses live in attention.py and linear.py. Weights are slot vectors; `key` names them for the plaintext cache.
+uses live in attention/ and linear.py. Weights are slot vectors; `key` names them for the plaintext cache.
 """
 from __future__ import annotations
 

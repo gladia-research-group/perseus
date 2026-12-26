@@ -1,14 +1,12 @@
-"""HF ViT weights under the GPT-2 export's tensor names (perseus/examples/gpt2/weights.py reads them), the
+"""HF ViT weights under the GPT-2 export's tensor names (perseus/transformer/weights.py reads them), the
 image -> encrypted-input rows, the per-token embedding offsets and the float64 reference."""
 from __future__ import annotations
-
-import json
-import os
-import types
 
 import numpy as np
 
 from perseus.settings import switch
+from perseus.transformer import ref
+from perseus.transformer.store import MappedStore
 
 MODEL = switch("VIT_MODEL", "google/vit-base-patch16-224", at_import=True)
 # VIT_MASSIVE="187,382,759,183": the residual stream carries these channels (ViT-B/16's massive activations, up to
@@ -22,6 +20,8 @@ def residual_scale(dim=768):
     r = np.ones(dim)
     r[MASSIVE] = MASSIVE_SCALE
     return r
+
+
 T, P, D = 197, 16, 768
 
 
@@ -30,19 +30,9 @@ def snapshot():
     return snapshot_download(MODEL, allow_patterns=["*.json", "*.safetensors"])
 
 
-class VitStore:
-    """tensor(name) for the GPT-2 names gpt2_from_primitives.weights / .model read (float64)."""
-
+class VitStore(MappedStore):
     def __init__(self, path=None):
-        from safetensors.numpy import load_file
-        self.path = path or snapshot()
-        self.raw = load_file(os.path.join(self.path, "model.safetensors"))
-        self.config = json.load(open(os.path.join(self.path, "config.json")))
-        self._zip = types.SimpleNamespace(filename=os.path.join(self.path, "model.safetensors"))
-        self._cache = {}
-
-    def r(self, n):
-        return np.asarray(self.raw[n], dtype=np.float64)
+        super().__init__(path or snapshot())
 
     def _map(self, name):
         p = name.split(".")
@@ -68,24 +58,6 @@ class VitStore:
         if rest.startswith("mlp.c_proj."):
             return self.r(L + "output.dense." + p[-1])
         raise KeyError(name)
-
-    def tensor(self, name):
-        if name not in self._cache:
-            self._cache[name] = self._map(name)
-        return self._cache[name]
-
-    def has(self, name):
-        try:
-            self.tensor(name)
-            return True
-        except KeyError:
-            return False
-
-    def shape(self, name):
-        return list(self.tensor(name).shape)
-
-    def names(self):
-        return sorted(self.raw)
 
 
 def pixels(path):
@@ -119,91 +91,36 @@ def embed(store, rows):
     return rows @ patch_matrix(store) + embed_offsets(store)
 
 
-def unscale(rows):
-    """Decrypted residual rows (VIT_MASSIVE scaled) -> the model's."""
-    return np.asarray(rows) / residual_scale(np.asarray(rows).shape[1])
+def _ref_args(store):
+    """The float64 reference's settings (ref.block); VIT_REF_CAUSAL: the causal variant (diagnostic)."""
+    return {"heads": int(store.config.get("num_attention_heads", 12)), "eps": _eps(store),
+            "causal": bool(switch("VIT_REF_CAUSAL"))}
 
 
-def _heads(store):
-    """The attention heads of the store's model (ViT-B/16: 12)."""
-    return int(store.config.get("num_attention_heads", 12))
+def _eps(store):
+    return float(store.config.get("layer_norm_eps", 1e-12))
 
 
 def exact_blocks(store, x, n_layers=12):
-    """Bidirectional pre-LN blocks (HF ViT's) in float64 on the embedded rows: the per-block hidden states. Any
-    store with the GPT-2 block names (heads and LayerNorm eps from its config)."""
-    from scipy.special import erf
-    from perseus.examples.gpt2 import weights as GW
-    x = np.asarray(x, dtype=np.float64)
-    eps = float(store.config.get("layer_norm_eps", 1e-12))
-
-    def ln(h, g, b):
-        mu = h.mean(axis=1, keepdims=True)
-        return (h - mu) / np.sqrt(((h - mu) ** 2).mean(axis=1, keepdims=True) + eps) * g + b
-
-    t = store.tensor
-    H = _heads(store)
-    dh = x.shape[1] // H
-    out = []
-    for blk in range(n_layers):
-        n = GW.block_names(blk)
-        h = ln(x, t(n["ln1_w"]), t(n["ln1_b"]))
-        q, k, v = np.split(h @ t(n["qkv_w"]).T + t(n["qkv_b"]), 3, axis=1)
-        o = np.zeros_like(q)
-        for hh in range(H):
-            sl = slice(hh * dh, (hh + 1) * dh)
-            s = q[:, sl] @ k[:, sl].T / np.sqrt(dh)
-            if switch("VIT_REF_CAUSAL"):
-                s = s + np.triu(np.full(s.shape, -np.inf), 1)
-            p = np.exp(s - s.max(axis=1, keepdims=True))
-            p /= p.sum(axis=1, keepdims=True)
-            o[:, sl] = p @ v[:, sl]
-        x = x + o @ t(n["out_w"]).T + t(n["out_b"])
-        h = ln(x, t(n["ln2_w"]), t(n["ln2_b"]))
-        u = h @ t(n["up_w"]).T + t(n["up_b"])
-        u = 0.5 * u * (1.0 + erf(u / np.sqrt(2.0)))
-        x = x + u @ t(n["down_w"]).T + t(n["down_b"])
-        out.append(x.copy())
-    return out
+    """The blocks in float64 on the embedded rows: the per-block hidden states."""
+    return ref.exact_blocks(store, x, n_layers, **_ref_args(store))
 
 
 def logits(store, hidden):
     """Final LayerNorm + the classifier on the CLS row of decrypted hidden rows."""
-    eps = float(store.config.get("layer_norm_eps", 1e-12))
     h = np.asarray(hidden, dtype=np.float64)[:1]
-    mu = h.mean(axis=1, keepdims=True)
-    n = (h - mu) / np.sqrt(((h - mu) ** 2).mean(axis=1, keepdims=True) + eps) * store.tensor("transformer.ln_f.weight") \
-        + store.tensor("transformer.ln_f.bias")
+    n = ref.layer_norm(h, store.tensor("transformer.ln_f.weight"), store.tensor("transformer.ln_f.bias"), _eps(store))
     return n @ store.r("classifier.weight").T + store.r("classifier.bias")
 
 
-def block0_taps(store, x, b=0):
-    """Block b's float64 values at tapped_block's points (x: the block's input rows)."""
-    from scipy.special import erf
-    from perseus.examples.gpt2 import weights as GW
-    eps = float(store.config.get("layer_norm_eps", 1e-12))
-    t = store.tensor
-    n = GW.block_names(b)
-    nrm = lambda h: (h - h.mean(1, keepdims=True)) / np.sqrt(((h - h.mean(1, keepdims=True)) ** 2).mean(1, keepdims=True) + eps)
-    out = {"ln1": nrm(x)}
-    h = out["ln1"] * t(n["ln1_w"]) + t(n["ln1_b"])
-    q, k, v = np.split(h @ t(n["qkv_w"]).T + t(n["qkv_b"]), 3, axis=1)
-    o = np.zeros_like(q)
-    H = _heads(store)
-    dh = q.shape[1] // H
-    for hh in range(H):
-        sl = slice(hh * dh, (hh + 1) * dh)
-        s = q[:, sl] @ k[:, sl].T / np.sqrt(dh)
-        if switch("VIT_REF_CAUSAL"):
-            s = s + np.triu(np.full(s.shape, -np.inf), 1)
-        p = np.exp(s - s.max(axis=1, keepdims=True))
-        p /= p.sum(axis=1, keepdims=True)
-        o[:, sl] = p @ v[:, sl]
-    out["attn_out"] = o @ t(n["out_w"]).T + t(n["out_b"])
-    x = x + out["attn_out"]
-    out["ln2"] = nrm(x)
-    u = (out["ln2"] * t(n["ln2_w"]) + t(n["ln2_b"])) @ t(n["up_w"]).T + t(n["up_b"])
-    out["mlp_out"] = (0.5 * u * (1.0 + erf(u / np.sqrt(2.0)))) @ t(n["down_w"]).T + t(n["down_b"])
-    out["u_max"] = np.abs(u).max()
-    out["u"] = u
-    return out
+def block_taps(store, x, b=0):
+    """Block b's float64 values at Encoder.tap's points (x: the block's input rows), and the GELU input's range."""
+    v = ref.block_values(store, b, x, **_ref_args(store))
+    return {"ln1": ref.layer_norm(v["ln1_in"], 1.0, 0.0, _eps(store)), "attn_out": v["attn_out"],
+            "ln2": ref.layer_norm(v["ln2_in"], 1.0, 0.0, _eps(store)), "mlp_out": v["mlp_out"],
+            "u_max": np.abs(v["gelu_in"]).max()}
+
+
+from perseus.compat import moved  # noqa: E402  (earlier names)
+
+__getattr__ = moved(__name__)

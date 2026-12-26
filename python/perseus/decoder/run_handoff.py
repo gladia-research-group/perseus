@@ -460,7 +460,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.cpu:
         os.environ["PERSEUS_DEVICE"] = "cpu"
-    from perseus.examples.defaults import PLANS_HANDOFF, default_plan, default_windows
+    from perseus.defaults import PLANS_HANDOFF, default_plan, default_windows
     from . import hf
     from .arch import model_entry
     entry = model_entry(hf.NAME)

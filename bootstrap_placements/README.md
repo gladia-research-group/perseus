@@ -12,7 +12,7 @@ and `graphs/GEMMA2.txt` list them and how to record them).
 ## Result plans
 
 Each runs with `--plan` alone (a window set with `--plan-windows`), and each but `llama31_8b_decode` is its model's
-default plan (`python/perseus/examples/defaults.py`); `scripts/repro/` has one script per result.
+default plan (`python/perseus/defaults.py`); `scripts/repro/` has one script per result.
 
 | directory | model and task |
 |---|---|

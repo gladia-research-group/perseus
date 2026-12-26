@@ -302,7 +302,7 @@ class PcmmLinear:
     @classmethod
     def encode(cls, W, t, scale=1.0, bias=None, shift=0, name=None, wbits=None, ws=None, defer=True):
         """`ws`: the weight scale (a power of two; default: the largest that keeps W in the digits' reach), for a linear
-        split into parts that must share one scale and stamp (sana.fold's folded outputs). `defer=False`: the planes
+        split into parts that must share one scale and stamp (dit.hidden's folded outputs). `defer=False`: the planes
         now even inside deferred_planes (a caller that writes them out)."""
         sh = Shape(t)
         wbits = wbits or weight_bits()
@@ -432,7 +432,7 @@ def _raise_of(lin, table=None):
 
 def _drop_of(lin, m):
     """Output m's raise drop: PF_PCMM_RAISE_OUT's when it names (lin, m), PF_PCMM_RAISE_HI's for the second half when it
-    names lin, else PF_PCMM_RAISE's. A linear split into parts (sana.fold) carries `m_orig` (its outputs' indices in the
+    names lin, else PF_PCMM_RAISE's. A linear split into parts (dit.hidden) carries `m_orig` (its outputs' indices in the
     unsplit linear) and `n_out_orig`: the tables keep naming the unsplit outputs."""
     if getattr(lin, "m_orig", None) is not None:
         m = lin.m_orig[m]
@@ -478,7 +478,7 @@ def run(rt, xs, lin, prepped=False):
 
 def prep(rt, xs, t):
     """The blocks as the engine reads them (rotated, refresh-hinted to its entry): for blocks that feed several calls
-    (sana.fold's split linears), so each is hinted once."""
+    (dit.hidden's split linears), so each is hinted once."""
     return engine(rt, t).prep(xs)
 
 

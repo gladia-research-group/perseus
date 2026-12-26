@@ -112,7 +112,7 @@ With `PC_REMOTE_DEVICE=1` and two visible GPUs (`REMOTE=<index>` for the scripts
 with a two-GPU time in the table at the top split their forward pass across both. The linear layers' weights, the
 attention heads, the refreshes and the element-wise work are shared, and the copies between the GPUs overlap with
 compute. Each model runs with the two-GPU switches that are fastest for it (`TWO_GPU_ENV` in
-`python/perseus/examples/defaults.py`).
+`python/perseus/defaults.py`).
 
 Llama-3-8B and Gemma-2-2B also decode on two GPUs, one token at a time as on one. A search places each token's
 steps over both GPUs. For Gemma the K cache is split between them, so that each GPU computes the attention scores of its
@@ -149,7 +149,7 @@ PC_BENCH_CHAIN=n32a4 cargo run --release -p pc-tools --bin pc-bench -- bts --all
 
 After the [install](#0-install), each script prints one row's time and its accuracy against the
 float64 model (`NODE`/`MEMS` bind it to the GPU's NUMA node); each runs the model's default plan
-(`python/perseus/examples/defaults.py`).
+(`python/perseus/defaults.py`).
 
 ```bash
 GPU=0 NODE=1 MEMS=1,2 bash scripts/repro/llama_prefill128.sh   # Llama-3-8B, 128-token prefill

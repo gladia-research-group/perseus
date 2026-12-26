@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from perseus.examples.defaults import PLANS_HANDOFF, default_plan
+from perseus.defaults import PLANS_HANDOFF, default_plan
 from perseus.examples.resnet import run as resnet
 from perseus.examples.resnet18 import run as resnet18
 
@@ -29,8 +29,8 @@ def _plan(main, module, argv, monkeypatch, remote):
     monkeypatch.setattr(weights, "state_dict", stop)
     for k in ("PC_COEFF_MANY", "PC_PATCH_AHEAD"):       # what the choice sets is undone with the test
         monkeypatch.delenv(k, raising=False)
-    monkeypatch.setattr("perseus.examples.defaults.apply_env", lambda _m: None)
-    monkeypatch.setattr("perseus.examples.defaults.apply_card", lambda _m, _a: None)
+    monkeypatch.setattr("perseus.defaults.apply_env", lambda _m: None)
+    monkeypatch.setattr("perseus.defaults.apply_card", lambda _m, _a: None)
     monkeypatch.delenv("PC_REMOTE_DEVICE", raising=False)
     if remote is not None:
         monkeypatch.setenv("PC_REMOTE_DEVICE", remote)
@@ -77,7 +77,7 @@ def test_the_two_gpu_plans():
 ])
 def test_llama_prefill_plan(monkeypatch, remote, argv, want):
     from perseus.decoder import run_prefill
-    from perseus.examples import defaults
+    from perseus import defaults
     seen = []
 
     def stop(a):

@@ -322,9 +322,9 @@ def _report(a, h, L, outs, walls):
 
 
 def fake(a, L):
-    from perseus.examples.resnet.run import _twin
+    from perseus.convnet.driver import twin
     h = Head(a.mode, k=a.k, L=a.L, W=a.W, probes=a.probes, fine=a.fine, minp=a.minp, topp=a.topp)
-    model = _twin(a, h)
+    model = twin(a, h)
     h.rt = model.rt
     outs = []
     for x in _inputs(a, L)[:1 if a.capture else None]:
@@ -384,10 +384,10 @@ def _compile_dir(plan, work):
 def planned(a, L):
     from perseus import _pc
     from perseus.runner.planned import plan_config
-    from perseus.examples.resnet.impl import ResnetPlanned
-    from perseus.examples.resnet.run import _twin
+    from perseus.convnet.driver import ResnetPlanned
+    from perseus.convnet.driver import twin
     h = Head(a.mode, k=a.k, L=a.L, W=a.W, probes=a.probes, fine=a.fine, minp=a.minp, topp=a.topp)
-    model = _twin(a, h)
+    model = twin(a, h)
     h.rt = model.rt
     keys = _pc.KeySource.generate([], conj=True, layout="packed")
     work = a.work_dir or os.path.join(switch("PC_WORK_DIR", "/tmp"), f"tfhe_head_{os.getpid()}")

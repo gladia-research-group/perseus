@@ -1,5 +1,5 @@
-"""ResNet-20 / CIFAR-10 planned on the new runtime (`examples.resnet.impl.ResnetPlanned`): the convs as plaintext
-diagonals (impl/conv.py), the composite-sign ReLU, every stage a compiled `Program`; 8 test images vs the float64
+"""ResNet-20 / CIFAR-10 planned on the new runtime (`convnet.driver.ResnetPlanned`): the convs as plaintext
+diagonals (convnet/maps/gapped.py), the composite-sign ReLU, every stage a compiled `Program`; 8 test images vs the float64
 model with the same polynomial ReLU.
 
 Gate (the full one is `resnet.run --plan bootstrap_placements/resnet20_cifar10 --n 64`): argmax agreement 8/8, logits

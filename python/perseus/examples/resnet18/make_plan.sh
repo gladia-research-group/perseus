@@ -52,5 +52,5 @@ recipe=$RECIPE
 runtime=$RUNTIME BTS_MAX_INPUT_LEVEL=54 PC_BTS_MERGE_S2D=1 PC_BTS_STC_PS=6 PC_EM_LEVEL_KEYS=1 PC_EM_FUSE_RESCALE=1 PC_BTS_PAIR=1 PC_BTS_PAIR_LOOSE=1 PC_BTS_PAIR_WINDOW=6144 PC_BTS_PAIR_CF_MAX=15 FIDESLIB_CTS_ALT_BUDGET=5 PC_MULT_SUM=1 PC_PULL_RR=4 PC_COEFF_NTT_GB=$NTT_GB ${EXTRA_RUNTIME:-}
 note=PC_COEFF_NTT_GB=$NTT_GB: device GB of stored NTT rows of the streamed convs, sized for a 96 GB card (5 GB of it free after the capture, or the run stops); a smaller GPU takes a smaller value (0: none)
 configs=$CONFIGS
-replanned=dense, one stage, on n32sph (StC-first entry 50), refreshes raise-dropped (drops $RAISE_DROPS), activations of $CONFIGS, multiplexed convs (impl/mconv.py), complex-packed pairs
+replanned=dense, one stage, on n32sph (StC-first entry 50), refreshes raise-dropped (drops $RAISE_DROPS), activations of $CONFIGS, multiplexed convs (convnet/maps/multiplexed.py), complex-packed pairs
 EOT

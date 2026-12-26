@@ -1,12 +1,12 @@
-"""The SANA planned prefill's record cache: save_record / load_record round-trip a record exactly; another key, or
+"""A staged planned run's record cache: save_record / load_record round-trip a record exactly; another key, or
 another stage count, loads nothing."""
 from types import SimpleNamespace
 
 import numpy as np
 
-from perseus.examples.sana.planned import SanaPlannedPrefill as P, record_key
 from perseus.impl.driver import BlockRec
 from perseus.impl.pcmm import PcmmLinear
+from perseus.runner.record_cache import RecordCache as P, record_key
 
 
 def _run(rng, n_stages=3):

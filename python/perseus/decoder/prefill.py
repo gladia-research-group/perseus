@@ -190,7 +190,7 @@ def llama_prefill_block_blocked(rt, Xs, P, cfgs, ch: Chunks, rope, prefixes, B, 
     ln1, ln2, sm, act = cfgs
     smap = None
     if softcap is not None and not sm.cap_fold:      # cap_fold: the soft-cap rides the exp's series
-        from perseus.examples.llama.block import softcap_map
+        from perseus.decoder.block import softcap_map
         f = softcap_map(softcap)
         smap = lambda r, x: f(r, x, 1.0, 0.0, scale=1.0)
 

@@ -22,7 +22,7 @@ CFG = PKG / "configs/model/approximation/gpt2_base_n32_ctx512s/configs.json"
 
 
 def _run(cfg, kc, seed=5, general=False, cleanse=False):
-    from perseus.examples.gpt2 import ref  # noqa: F401
+    from perseus.transformer import mirror as ref  # noqa: F401
     from perseus.impl import attention
     fhe, inf = fake.make_fake(complex_payload=True)
     rt = Rt(FheOps(inf, fake.core, fhe.unit), layout.Dims.from_inf(inf))

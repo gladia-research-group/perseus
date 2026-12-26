@@ -20,10 +20,12 @@ import time
 
 import numpy as np
 
+from perseus.runner import token_decode as R
 from perseus.settings import switch
+
+from . import handoff
 from . import weights as _W
 
-_ENV0 = dict(os.environ)          # the launch env: the encoder's process starts from it, not from the decoder's switches
 _DEC = "whisper_base_en_dec" + ("" if _W.T == 1500 else f"_{_W.T}")      # the decode's configs / plan per encoder window
 DEC_CONFIGS = f"configs/model/approximation/{_DEC}/configs.json"
 DECODE_TEMPLATE = "bootstrap_placements/gpt2_decode"
@@ -36,17 +38,13 @@ DEC_ENTRY = (26, 2)
 def decoder_env(plan=None, sets=(), device=None):
     """The decode's session env: the plan's runtime switches (default DECODE_TEMPLATE's), the complex payload, the
     cachemir_complex packing; `sets` KEY=VALUE overrides. Returns the overrides applied."""
-    from perseus.runner import env
-    over = {**env.plan_runtime(plan or DECODE_TEMPLATE, "n32"), "GPT2_PACKING": "cachemir_complex",
-            **dict(kv.split("=", 1) for kv in sets)}
-    env.export_env(device, chain="n32", CKKS_COMPLEX="1", **over)
-    return over
+    return R.arm(plan or DECODE_TEMPLATE, "cachemir_complex", sets, device)
 
 
 def fake_decoder(a):
     """The decoder on the CPU twin: (model, inf); a capture's session when a.capture (at position a.capture_pos)."""
     from perseus.runner import env
-    from perseus.impl import config, fake, fakecap
+    from perseus.impl import config, fakecap
     from .decoder import WhisperDecoder
     from .run_encoder import dims
     from . import weights as W
@@ -57,13 +55,10 @@ def fake_decoder(a):
     if getattr(a, "capture", None):
         os.environ["FHE_GRAPH_DIR"] = a.capture
         os.environ["FHE_GRAPH_CAPTURE_TOKEN"] = str(a.capture_pos)
-    fakecap.session_env(env.ENV, {"CKKS_COMPLEX": "1", **over}, "n32", True)
-    d = dims()
-    band, _ = fake.make_fake(N=d.N, hid=d.hid, dim=d.dim, H=d.H, H_real=d.H_real, E=d.E, E_real=d.E_real)
-    _, inf = fakecap.make_session(d, set(band.loaded_rot_steps) | fakecap.GPT2_BAND)
+    inf = R.twin(dims(), over)
     model = WhisperDecoder(inf, W.WhisperStore("decoder"), config.load_configs(a.configs), core=fakecap.core,
                            kv_offload=False)
-    model.cross_metas = cross_metas(getattr(a, "enc_plan", None))
+    model.cross_metas = handoff.cross_metas(getattr(a, "enc_plan", None))
     model.entry = a.entry
     missing = env.rotation_audit(inf.fhe, model.rt.dims)
     if missing:
@@ -87,8 +82,8 @@ def utterance(model, clip, max_new):
 
 def teacher_rows(model, tokens):
     """The client's rows of the forced start then `tokens`, one per position (a teacher-forced decode)."""
-    from perseus.examples.gpt2 import weights as GW
-    return [GW.token_embedding(model.store, tok, p, model.rt.dims.dim)
+    from perseus.transformer import weights as TW
+    return [TW.token_embedding(model.store, tok, p, model.rt.dims.dim)
             for p, tok in enumerate(list(model.gen.start) + list(tokens))]
 
 
@@ -108,7 +103,6 @@ def capture(a, log=lambda *x: print(*x, flush=True)):
 
 
 def run_fake(a, log=lambda *x: print(*x, flush=True)):
-    from . import weights as W
     model, _inf = fake_decoder(a)
     gen = model.gen
     res = []
@@ -141,11 +135,11 @@ def run_fake(a, log=lambda *x: print(*x, flush=True)):
 
 
 def planned_run(model, plan, rows, work, log=print, debug=False, secret=None, key_layout="packed", stc_cache=8):
-    """The decoder's planned generation (gpt2.run_generate.GenerateRun) on the twin `model` whose cross caches are
+    """The decoder's planned generation (transformer.generate.GenerateRun) on the twin `model` whose cross caches are
     filled: recorded on `rows` (any rows: the twin records op streams, not tokens), compiled; the device session set
     up and every block's cross caches given before token 0 at the twin's metadata (`cross_cts`)."""
-    from perseus import _pc, config as pcfg
-    from perseus.examples.gpt2.run_generate import GenRecorder, GenerateRun
+    from perseus import _pc
+    from perseus.transformer.generate import GenerateRun, GenRecorder
 
     class Run(GenerateRun):
         def input_ct(self, t, rows_, p):
@@ -157,10 +151,9 @@ def planned_run(model, plan, rows, work, log=print, debug=False, secret=None, ke
             v[np.arange(d.dim) * d.t] = np.asarray(rows_[t], dtype=np.float64)[:d.dim]
             return self.fhe.encrypt(v, lv, dg)
 
-    cfg = pcfg.plan_runtime(plan, "n32", base=pcfg.preset("n32_gpt2_decode"))
     keys = _pc.KeySource.generate([], conj=True, layout=key_layout, secret=secret)
     n_fixed = sum(len(model.fixed_cache_keys(b)) for b in range(model.n_layers))
-    run = Run(GenRecorder(model, model.n_layers), plan, cfg, keys, work_dir=work, pt_rows=28, stc_cache=stc_cache,
+    run = Run(GenRecorder(model, model.n_layers), plan, R.run_config(plan), keys, work_dir=work, pt_rows=28, stc_cache=stc_cache,
               pool=16 + n_fixed, log=log,        # the pool holds the cross caches' states, given once
               dyn_rot=[1] + [-i for i in range(model.rt.dims.t)])   # the push's lane moves over a t-token group
     run.debug = debug                    # every block's output and states decrypted against the twin's values
@@ -172,88 +165,10 @@ def planned_run(model, plan, rows, work, log=print, debug=False, secret=None, ke
     return run
 
 
-def cross_cts(run, model, b, vecs=None):
-    """Block b's cross cache states on the device, {cache key: Ct}: `vecs` (one utterance's cache values in cache_cts'
-    order; default the twin's own) encrypted at the twin's (level, deg) (public values: the decoder without the
-    encrypted encoder's hand-off)."""
-    cts, keys = model.xkv[b].cts(f"impl.b{b}.x")
-    vecs = [c.vec for c in cts] if vecs is None else vecs
-    return {k: run.fhe.encrypt(np.asarray(v), int(c.level), int(c.noise_deg)) for c, k, v in zip(cts, keys, vecs)}
-
-
-def cross_metas(enc_plan):
-    """[(level, deg)] the encoder plan hands the cross cache states at (its run_encoder.XKV_METAS, written when it is
-    compiled), None without an encoder plan: the decoder's twin adopts them there (its capture and planned run)."""
-    import json
-    from perseus._paths import resolve
-    from .run_encoder import XKV_METAS
-    if not enc_plan:
-        return None
-    path = os.path.join(resolve(enc_plan), XKV_METAS)
-    if not os.path.exists(path):
-        raise FileNotFoundError(f"{path}: compile the encoder plan first (run_encoder --plan {enc_plan} --compile-only)")
-    return [tuple(m) for m in json.load(open(path))]
-
-
-def _export_child(plan, files, device, work_dir, secret):
-    from .run_encoder import export_caches
-    return export_caches(plan, files, None, device, log=lambda m: print(m, flush=True), work_dir=work_dir,
-                         secret=secret)
-
-
 def max_new(model):
     """The tokens one utterance may generate: the decode plan's positions hold one program structure while the keys
     fit one lane group (position < t, the cachemir layout's), the forced start's included."""
     return model.rt.dims.t - len(model.gen.start)
-
-
-def client_secret():
-    """The client's secret (ClientSecret.to_bytes()): the encoder's and the decoder's sessions generate their keys from
-    it, so the encoder's ciphertexts are the decoder's (one client, one key)."""
-    from perseus import _pc
-    return _pc.ClientSecret.generate(chain=switch("CHAIN_PRESET") or "n32").to_bytes()
-
-
-def encoder_caches(plan, files, device=None, work_dir=None, secret=None):
-    """The encrypted encoder's cross caches of `files` (run_encoder.export_caches) from a spawned process (its env
-    and its session apart from the decoder's): ({file: [limbs]}, {file: seconds}), each state as the plan hands it
-    (XKV_METAS)."""
-    import multiprocessing as mp
-    cur = dict(os.environ)
-    os.environ.clear()
-    os.environ.update(_ENV0)         # a spawned child inherits os.environ at its start: the launch env, not the decoder's
-    try:
-        with mp.get_context("spawn").Pool(1) as pool:
-            return pool.apply(_export_child, (plan, list(files), device, work_dir, secret))
-    finally:
-        os.environ.clear()
-        os.environ.update(cur)
-
-
-def import_pool(run, model):
-    """The decoder session's ciphertexts the cross cache states are imported into, {(block, cache key): Ct}: one per
-    state at the twin's (level, deg), encrypted once per session, overwritten in place for every clip (import_cts)."""
-    pool = {}
-    for b in range(model.n_layers):
-        for c, k in zip(*model.xkv[b].cts(f"impl.b{b}.x")):
-            pool[b, k] = run.fhe.encrypt(np.zeros(model.rt.dims.N, dtype=np.complex128), int(c.level),
-                                         int(c.noise_deg))
-    return pool
-
-
-def import_cts(run, model, b, limbs, pool):
-    """Block b's cross cache states imported into the decoder's session (`pool`'s ciphertexts, import_pool) from the
-    encoder's limbs (uint64), {cache key: Ct} (the same chain: the limbs are residues of the same primes)."""
-    cts, keys = model.xkv[b].cts(f"impl.b{b}.x")
-    out = {}
-    for c, k, x in zip(cts, keys, limbs):
-        ct = pool[b, k]
-        if int(x["noise_level"]) != int(c.noise_deg):      # a level apart, import_limbs refuses the limbs
-            raise RuntimeError(f"block {b} {k}: the encoder hands it at deg {x['noise_level']}, the decoder reads it at "
-                               f"({c.level}, {c.noise_deg}): re-capture the decoder with --enc-plan")
-        run.fhe.import_limbs(ct, x["c0"], x["c1"], x["noise_factor"], x["noise_level"])
-        out[k] = ct
-    return out
 
 
 def transcribe(run, model, dmodel, rows, n_new, log=print, ref=None, check=None):
@@ -312,7 +227,7 @@ def run_planned(a, log=lambda *x: print(*x, flush=True)):
     from . import weights as W
     from .decoder import WhisperDecoder
     work = a.work_dir or os.path.join(switch("PC_WORK_DIR", "/tmp"), f"whisper_dec_{os.getpid()}")
-    secret = client_secret() if a.enc_plan else None
+    secret = handoff.client_secret() if a.enc_plan else None
     model, _inf = fake_decoder(a)
     gen = model.gen
     first = utterance(model, a.clips[0], a.max_new)
@@ -327,14 +242,14 @@ def run_planned(a, log=lambda *x: print(*x, flush=True)):
         handed = pool = None
         if a.enc_plan:      # the encrypted encoder first, in a process and a device session of its own
             t0 = time.time()
-            handed, times = encoder_caches(resolve(a.enc_plan), chunk, a.device, os.path.join(work, "encoder"), secret)
+            handed, times = handoff.encoder_caches(resolve(a.enc_plan), chunk, a.device, os.path.join(work, "encoder"), secret)
             log(f"[asr] encoder: {len(handed)} clips' cross caches handed over in {time.time() - t0:.0f}s (incl. setup)")
         run = planned_run(model, a.plan, rows, work, log, debug=a.debug, secret=secret,
                           key_layout=a.key_layout, stc_cache=a.stc_cache)
         # the client's decrypt helpers on the device session, at the model's geometry (the session's default: GPT-2's)
         dmodel = WhisperDecoder(run.fhe, model.store, model.cfgs, core=_pc, kv_offload=False, dims=model.rt.dims)
         if handed is not None:
-            pool = import_pool(run, model)
+            pool = handoff.import_pool(run, model)
         for clip in chunk:
             enc_out, ref = first if clip == a.clips[0] else utterance(model, clip, a.max_new)
             if handed is not None:
@@ -351,8 +266,8 @@ def run_planned(a, log=lambda *x: print(*x, flush=True)):
             for b in range(model.n_layers):
                 run.kv_first.pop(b, None)        # the last utterance's states freed first: the pool holds one set
                 part = vecs[b * per:(b + 1) * per]
-                run.give_kv(b, import_cts(run, model, b, part, pool) if handed is not None else
-                            cross_cts(run, model, b, part))
+                run.give_kv(b, handoff.import_cts(run, model, b, part, pool) if handed is not None else
+                            handoff.cross_cts(run, model, b, part))
             run.fhe.device_sync()
             imported = time.time() - t0
             del vecs
@@ -450,10 +365,15 @@ def main(argv=None, clips=None):
         print(f"GPU {a.device} has other processes: {busy}; refusing (use --force)", file=sys.stderr)
         return 2
     a.plan = resolve(a.plan)
-    from perseus.examples.defaults import apply_card, apply_env
+    from perseus.defaults import apply_card, apply_env
     apply_env("whisper_decode")          # the decoder's; the encoder's process starts from the launch env (_ENV0)
     apply_card("whisper_decode", a)
     return run_planned(a)
+
+
+from perseus.compat import moved  # noqa: E402  (earlier names)
+
+__getattr__ = moved(__name__)
 
 
 if __name__ == "__main__":

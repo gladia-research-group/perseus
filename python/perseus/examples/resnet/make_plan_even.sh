@@ -1,5 +1,5 @@
 #!/bin/bash
-# make_plan_even.sh — capture and plan the default ResNet-20 (CPU only), one image (mux.py) or 16 images a run (batch.py):
+# make_plan_even.sh — capture and plan the default ResNet-20 (CPU only), one image or 16 images a run:
 #   bash python/perseus/examples/resnet/make_plan_even.sh [resnet20 | resnet20_batch16]
 # The configs.json of that name names the layout and the ReLU (fit_relu.py: x / 2 plus an even degree-30 series per site,
 # 5 levels). Two convs and two ReLUs take exactly the 12 levels an EvalMod 23:4 refresh gives, so a residual block takes

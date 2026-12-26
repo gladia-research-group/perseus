@@ -45,7 +45,7 @@ Waste no slot and no computation. An operation costs the same on a full cipherte
 
 Every port runs with the fastest switches we have, and your code must work under all of them. Do not turn one off to make
 something pass: fix the code. The full list is the `runtime=` line of a shipped plan's `PLAN_CMD.txt`
-(`bootstrap_placements/llama31_8b_decode_ctx512_w16`), plus `RUN_ENV` in `examples/defaults.py`. For a part you add or change, go
+(`bootstrap_placements/llama31_8b_decode_ctx512_w16`), plus `RUN_ENV` in `defaults.py`. For a part you add or change, go
 through that list and say which switches concern it. The ones that shape the code:
 
 | Part | On by default |

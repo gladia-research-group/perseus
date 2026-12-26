@@ -1,8 +1,8 @@
 """The whole text-to-image forward encrypted: SanaImpl with the text side on the server. The client's ciphertexts are
 the model input's and the carry's rows and the prompt's Gemma embedding rows (E[id] sqrt(2304), the n_tok tokens on the
 real lanes of one chunk); the 26 Gemma-2 stages run the general encoder (decoder/encoder.py: the general blocked
-prefill at 16 lanes, the instruction prefix's keys / values plaintext), then the caption stage (text.caption: final
-norm, caption_projection, caption_norm) produces SANA's text rows T, then SanaImpl's steps."""
+prefill at 16 lanes, the instruction prefix's keys / values plaintext), then the caption stage (text.caption_stage:
+final norm, caption_projection, caption_norm) produces SANA's text rows T, then SanaImpl's steps."""
 from __future__ import annotations
 
 import os
@@ -13,11 +13,12 @@ from perseus.settings import switch
 from perseus.decoder import weights as LW
 from perseus.decoder.config import load_configs as llama_configs
 from perseus.decoder.encoder import Encoder
+from perseus.dit import text_rows
 
 from . import hf
-from . import text as TX
+from .text import caption_stage
 from .impl import SanaImpl
-from .layout import G
+from .layout import D, G
 
 # the encoder's Gemma-2 configs (SANA_TEXT_CONFIGS): calibrate.py --first 207 on instruction + prompt windows, tune.py,
 # the single SiLU series baked (the softmax design covers the prefix's 207 keys plus the prompt's)
@@ -53,13 +54,13 @@ class SanaTextImpl(SanaImpl):
     def set_prompt_ids(self, x_in, prompt_ids, txt_bos, z2=None):
         """The prompt by its token ids after the public prefix (the client embeds them)."""
         self.emb_rows = self.embed(prompt_ids)
-        self.set_prompt(x_in, np.zeros((len(prompt_ids), 1152)), txt_bos, z2)
+        self.set_prompt(x_in, np.zeros((len(prompt_ids), D)), txt_bos, z2)
 
     def input_values(self, x_in=None, txt_rows=None, z2=None):
         """The model input's and the carry's rows (2 G ciphertexts), then the prompt's embedding rows (the encoder's
         Kh blocks)."""
-        noise = super().input_values(x_in, np.zeros((len(self.emb_rows), 1152)), z2)[:2 * G]
-        return noise + TX.encode(self.emb_rows, self.enc.blocks.Kh)
+        noise = super().input_values(x_in, np.zeros((len(self.emb_rows), D)), z2)[:2 * G]
+        return noise + text_rows.encode(self.emb_rows, self.enc.blocks.Kh)
 
     def text_linears(self):
         """The encoder's PCMM linears (the session carries them beside SANA's)."""
@@ -82,7 +83,7 @@ class SanaTextImpl(SanaImpl):
 
         def caption(state):
             xs, X = state[:nx], state[nx:]
-            T = TX.caption(rt, X, None, self.Wg, self.W, n_tok, nl, tlin)
+            T = caption_stage(rt, X, self.Wg, self.W, n_tok, nl, tlin)
             return [rt.ops.copy(x) for x in xs] + [rt.ops.realize(t) for t in T]
         text = [(f"g{b}", gemma(b)) for b in range(self.text_layers)] + [("caption", caption)]
         return text + super().stages()

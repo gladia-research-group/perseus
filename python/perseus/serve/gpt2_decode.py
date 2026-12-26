@@ -24,15 +24,14 @@ import numpy as np
 from perseus.settings import switch
 from . import export_frame, private_dir
 
-PRESET = "n32_gpt2_decode"
 # CutMax's z: a near one-hot (each slot within [0, 1] up to the approximation's error)
 Z_BOUND = 4.0
 
 
 def _config(plan, chain):
-    from perseus import config as pcfg
     from perseus._paths import resolve
-    return pcfg.plan_runtime(resolve(plan), chain, base=pcfg.preset(PRESET))
+    from perseus.runner.token_decode import run_config
+    return run_config(resolve(plan), chain)
 
 
 # ── server ──────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -41,21 +40,18 @@ class Gpt2Handler:
     def __init__(self, a):
         from perseus import _pc
         from perseus._paths import resolve
-        from perseus.impl import config, fake, fakecap
+        from perseus.examples.gpt2.model import Gpt2Model
+        from perseus.impl import config, fakecap
         from perseus.impl.driver import PlannedRun, Recorder
         from perseus.impl.layout import Dims
-        from perseus.examples.gpt2 import weights
-        from perseus.runner import env
-        from perseus.examples.gpt2.model import Gpt2Model
+        from perseus.runner import env, token_decode
+        from perseus.transformer import weights
         self.a, self._pc = a, _pc
         plan = resolve(a.plan)
-        over = {**env.plan_runtime(plan, a.chain), "GPT2_PACKING": a.packing}
-        env.export_env(3, chain=a.chain, CKKS_COMPLEX="1", **over)
-        configs = env.plan_configs(plan, a.chain, "configs/model/approximation/gpt2_base_n32/configs.json")
-        fakecap.session_env(env.ENV, {"CKKS_COMPLEX": "1", **over}, a.chain, True)
+        over = token_decode.arm(plan, a.packing, device=3, chain=a.chain)
+        configs = env.plan_configs(plan, a.chain, env.CONFIGS_N32)
         d = Dims.gpt2()
-        band, _ = fake.make_fake(N=d.N, hid=d.hid, dim=d.dim, H=d.H, H_real=d.H_real, E=d.E, E_real=d.E_real)
-        _, inf = fakecap.make_session(d, set(band.loaded_rot_steps) | fakecap.GPT2_BAND)
+        inf = token_decode.twin(d, over, a.chain)
         model = Gpt2Model(inf, weights.RawStore(a.weights), config.load_configs(configs), core=fakecap.core,
                           n_layers=a.layers, packing=a.packing, kv_offload=False)
         self.n = model.n_layers
@@ -139,9 +135,10 @@ def client_main(a):
     import types
     from perseus.client import Client, ClientSecret, Remote, contract_hash, pack_token_rows
     from perseus.impl.layout import Dims
-    from perseus.examples.gpt2 import oracle_io, weights
+    from perseus.examples.gpt2 import oracle_io
     from perseus.impl.head import decode_logits, decode_z
-    from perseus.examples.gpt2.model import dist_gate, dist_report
+    from perseus.transformer import weights
+    from perseus.transformer.report import dist_gate, dist_report
     os.environ["ALL_BLOCKS_IO_DIR"] = a.io_dir or ""
     os.environ.setdefault("STEPS_T", "128")
     os.environ["MULTI_T"] = str(a.tokens)
@@ -203,7 +200,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser()
     ap.add_argument("role", choices=("server", "client"))
     ap.add_argument("--addr", required=True, help="Unix socket path or host:port")
-    from perseus.examples.defaults import default_plan
+    from perseus.defaults import default_plan
     ap.add_argument("--plan", default=default_plan("gpt2_decode"))
     ap.add_argument("--chain", default="n32")
     ap.add_argument("--tokens", type=int, default=16)
@@ -221,6 +218,11 @@ def main(argv=None):
     a = ap.parse_args(argv)
     a.work_dir = private_dir(a.work_dir)
     return server_main(a) if a.role == "server" else client_main(a)
+
+
+from perseus.compat import moved  # noqa: E402  (earlier names)
+
+__getattr__ = moved(__name__)
 
 
 if __name__ == "__main__":

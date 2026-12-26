@@ -90,7 +90,7 @@ def _twin(a, net):
     from perseus.runner import env
     from perseus.impl import fakecap
     from perseus.impl.layout import Dims
-    from perseus.examples.resnet.impl import ResnetImpl
+    from perseus.convnet.driver import ResnetImpl
     over = dict(kv.split("=", 1) for kv in a.env)
     if a.plan:
         from perseus.config import _plan_cmd, _runtime_line
@@ -156,7 +156,7 @@ def run_eager(a, task):
 def run_planned(a, task):
     from perseus import _pc
     from perseus.runner.planned import plan_config
-    from perseus.examples.resnet.impl import ResnetPlanned
+    from perseus.convnet.driver import ResnetPlanned
     net = TaskNet(task)
     model = _twin(a, net)
     cfg = plan_config(a.plan)

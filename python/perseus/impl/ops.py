@@ -158,7 +158,7 @@ class FheOps:
         # PF_NORM_FOLD=1: the blocked norm's seed takes its input map from the statistic's masks (blocked.norm_blocked)
         self.pf_norm_fold = os.environ.get("PF_NORM_FOLD", "0") not in ("", "0")
         # RMS_LATE=1: the second RMSNorm's inverse root is applied to the gate and up projections' outputs, refreshed
-        # from the residual as it is (norm.rms_norm_late, examples/llama/block.py): that residual needs no refresh
+        # from the residual as it is (norm.rms_norm_late, decoder/block.py): that residual needs no refresh
         self.rms_late = os.environ.get("RMS_LATE", "0") not in ("", "0")
         # (SM_HRS_PACK and CUTMAX_PAIR need a complex payload; a real-slot session runs both unpacked)
         # CUTMAX_PAIR (default 1): two inverse-sigma cascade passes share one 1-slot refresh (examples/.../head.py)

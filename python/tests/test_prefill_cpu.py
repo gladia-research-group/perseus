@@ -249,7 +249,7 @@ def test_attention_periodic_prefix(T, pack, share, monkeypatch):
 @pytest.mark.skipif(not os.environ.get("WEIGHTS_PATH") or not os.path.exists(os.environ.get("WEIGHTS_PATH", "")),
                     reason="needs the GPT-2 export (WEIGHTS_PATH)")
 def test_gpt2_two_blocks():
-    from perseus.examples.gpt2 import weights
+    from perseus.transformer import weights
     from perseus.examples.gpt2.prefill import Gpt2Prefill, exact_blocks
     d = layout.Dims.gpt2()
     fhe, inf = fake.make_fake(N=d.N, hid=d.hid, dim=d.dim, H=d.H, H_real=d.H_real, E=d.E, E_real=d.E_real,

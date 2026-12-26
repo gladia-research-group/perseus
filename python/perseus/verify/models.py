@@ -38,7 +38,7 @@ def parts(model: str, tokens: int) -> list:
     import os
 
     from perseus._paths import resolve
-    from perseus.examples.defaults import default_plan
+    from perseus.defaults import default_plan
     d = default_plan(model, 128)
     return [port.Part("bootstrap plans", os.path.isdir(resolve(d)), d)]
 

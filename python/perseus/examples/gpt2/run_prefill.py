@@ -16,8 +16,8 @@ import time
 
 import numpy as np
 
+from perseus.runner import whole_input as R
 from perseus.settings import switch
-from perseus.runner.env import gpu_busy
 
 
 def _step_profile_map(work, labels):
@@ -36,19 +36,51 @@ def _step_profile_map(work, labels):
         json.dump(m, f)
 
 
+def _verdict(a, logits, gt):
+    """(per-position rows, summary) of the decrypted logits: the whole prompt's, the last position's with --tail."""
+    from perseus.transformer.report import report
+    return report(logits, gt[-1:] if a.tail else gt)
+
+
+def _passed(a, model, out):
+    ok = model.n_layers != 12 or (out["top1"] >= 0.9 * (1 if a.tail else a.tokens) and out["medianKL"] < 0.1)
+    print("[prefill] PASS" if ok else "[prefill] FAIL")
+    return ok
+
+
+def _kl_line(rows):
+    print("[prefill] per-position KL " + " ".join(f"{r['kl']:.3g}" for r in rows), flush=True)
+
+
+def _warm_up(a, run, rows, wpe):
+    """GPT2_PF_WARMUP (default 1; 0 = time the cold first pass, "same" = warm on the timed prompt): one untimed forward
+    of another prompt of the same length first (the same tokens with positions 1.. reversed, the position embeddings
+    kept in place)."""
+    warm = switch("GPT2_PF_WARMUP", "1")
+    if warm not in ("", "0"):
+        tok = np.asarray(rows) - wpe
+        if warm != "same":
+            tok[1:] = tok[1:][::-1].copy()
+        t_w = time.time()
+        run.run(vals=run.input_values(tok + wpe))
+        run.fhe.device_sync()
+        print(f"[prefill] warm-up forward (other prompt) {time.time() - t_w:.2f}s", flush=True)
+    return warm
+
+
 def _planned(a, model, store, rows, gt, ref, results=None):
     """PLANNED on the new runtime (impl.prefill.PlannedPrefill): record + compile + session, then `--repeat` timed
     forwards (each: block 0's inputs encrypted, every block issued, the device drained); gated on the last one."""
-    from perseus import _pc, config as pcfg
-    from perseus._paths import resolve
+    from perseus import config as pcfg
     from perseus.impl.prefill import PlannedPrefill
-    from .prefill import plain_logits, report
+    from perseus.transformer import weights
+    from perseus.transformer.report import max_error
+
+    from .prefill import plain_logits
     cfg = pcfg.plan_runtime(a.plan, "n32", base=pcfg.preset("n32_gpt2_prefill"))
     cfg["exec.use_graphs"] = bool(a.graphs)
-    keys = _pc.KeySource.generate([], conj=True, layout=a.key_layout)
-    work = a.work_dir or os.path.join(switch("PC_WORK_DIR", "/tmp"), f"m8_prefill_{os.getpid()}")
-    run = PlannedPrefill(model, resolve(a.plan), cfg, keys, work_dir=work, pt_rows=a.pt_rows, stc_cache=a.stc_cache,
-                         check_meta=a.check_meta, log=lambda m: print(m, flush=True), schedule=a.schedule)
+    args, kw = R.planned_args(a, "m8_prefill", config=cfg)
+    run = PlannedPrefill(model, *args, **kw, schedule=a.schedule)
     t_set = time.time()
     if a.compile_only:
         run.prepare(rows)
@@ -61,263 +93,108 @@ def _planned(a, model, store, rows, gt, ref, results=None):
                   flush=True)
         return 0
     run.setup(rows)
-    _step_profile_map(work, run.labels)
-    progs = [run.progs[lab] for lab in run.labels]
-    n_bts = sum(p.n_bootstraps for p in progs)
-    n_fin = [sum(p.n_finishes[i] for p in progs) for i in (0, 1)]
-    free0 = run.fhe.mem_info()[0] / 2 ** 30
-    print(f"[prefill] planned setup {time.time() - t_set:.1f}s; {n_bts} refresh sites + {n_fin[1]} PCMM outputs "
-          f"({n_fin[0]} linears) = {n_bts + n_fin[1]} bts; device free {free0:.2f} GB", flush=True)
-    # GPT2_PF_WARMUP (the old driver's semantics, default 1; 0 = time the cold first pass, "same" = warm on the
-    # timed prompt): one untimed forward of another prompt of the same length first (the same tokens with positions
-    # 1.. reversed, the position embeddings kept in place), then the `--repeat` timed forwards
-    warm = switch("GPT2_PF_WARMUP", "1")
-    if warm not in ("", "0"):
-        from . import weights
-        wpe = np.asarray(store.tensor(weights.WPE)[:a.tokens])
-        tok = np.asarray(rows) - wpe
-        if warm != "same":
-            tok[1:] = tok[1:][::-1].copy()
-        t_w = time.time()
-        run.run(vals=run.input_values(tok + wpe))
-        run.fhe.device_sync()
-        print(f"[prefill] warm-up forward (other prompt) {time.time() - t_w:.2f}s", flush=True)
+    _step_profile_map(kw["work_dir"], run.labels)
+    bts = R.sites(run)
+    free0 = R.free_gb(run)
+    print(f"[prefill] planned setup {time.time() - t_set:.1f}s; {bts.refreshes} refresh sites + {bts.outputs} PCMM outputs "
+          f"({bts.finishes} linears) = {bts.total} bts; device free {free0:.2f} GB", flush=True)
+    warm = _warm_up(a, run, rows, np.asarray(store.tensor(weights.WPE)[:a.tokens]))
     walls, frees = [], []
     for k in range(max(1, a.repeat)):
-        t0 = time.time()
-        info = []
-        regs = run.run(on_block=lambda b, i: info.append(i))
-        run.fhe.device_sync()
-        walls.append(time.time() - t0)
-        frees.append(round(run.fhe.mem_info()[0] / 2 ** 30, 2))
-        host = sum(i["host_us"] for i in info) / 1e6
-        mm = [(b, i["meta_mismatches"], i["first_mismatches"][:2]) for b, i in enumerate(info) if i["meta_mismatches"]]
+        f = R.forward(run)
+        walls.append(f.wall)
+        frees.append(f.free)
+        mm = [(b, i["meta_mismatches"], i["first_mismatches"][:2]) for b, i in enumerate(f.info) if i["meta_mismatches"]]
         if a.check_meta:
-            print(f"[prefill] metadata vs compile: {sum(m[1] for m in mm)} mismatches {mm[:3]}", flush=True)
-        print(f"[prefill] forward {k}: wall {walls[-1]:.2f}s ({walls[-1] / a.tokens:.3f} s/tok), host issue {host:.2f}s, "
-              f"served {''.join(i['served'][0] for i in info)}, free {frees[-1]} GB", flush=True)
+            print(f"[prefill] metadata vs compile: {f.mismatches} mismatches {mm[:3]}", flush=True)
+        print(f"[prefill] forward {k}: wall {f.wall:.2f}s ({f.wall / a.tokens:.3f} s/tok), host issue {f.host:.2f}s, "
+              f"served {''.join(i['served'][0] for i in f.info)}, free {f.free} GB", flush=True)
     wall = sorted(walls)[len(walls) // 2]
     if switch("PF_GRAPH_VERIFY") and a.graphs:
         run.verify_graphs()     # graph replay vs eager on one encryption, every stage's output compared
     if ref is not None:
         for b in range(model.n_layers):
-            h = run.hidden(b)
-            err = np.abs(h - ref[b]).max(1)
-            print(f"[prefill] block {b} maxerr={err.max():.3g} (pos {int(err.argmax())}) |x|={np.abs(ref[b]).max():.3g}",
-                  flush=True)
+            print(f"[prefill] block {b} {max_error(run.hidden(b), ref[b], 'pos')}", flush=True)
     h = run.hidden()
     out = {"wall": wall}
     if model.n_layers == 12:
-        rows_, s = report(plain_logits(store, h[-1:]), gt[-1:]) if a.tail else report(plain_logits(store, h), gt)
+        rows_, s = _verdict(a, plain_logits(store, h[-1:] if a.tail else h), gt)
         out.update(s)
-        print("[prefill] per-position KL " + " ".join(f"{r['kl']:.3g}" for r in rows_), flush=True)
-    st = run.sess.pcmm_stats() if n_fin[0] else {}
+        _kl_line(rows_)
+    st = run.sess.pcmm_stats() if bts.finishes else {}
     print(f"[pcmm] calls={st.get('calls')} keygen={st.get('keygen_s', 0):.1f}s linears={st.get('linears')} "
           f"missing={st.get('missing')}; planned {run.sess.planned_stats()}", flush=True)
-    print(f"[prefill] SUMMARY T={a.tokens} wall={wall:.2f}s per_token={wall / a.tokens:.3f}s bts={n_bts + n_fin[1]} "
+    print(f"[prefill] SUMMARY T={a.tokens} wall={wall:.2f}s per_token={wall / a.tokens:.3f}s bts={bts.total} "
           f"top1={out.get('top1')}/{a.tokens} medianKL={out.get('medianKL', float('nan')):.4g} "
           f"maxKL={out.get('maxKL', float('nan')):.4g} free={frees}GB (setup {free0:.2f}) walls={[round(w, 2) for w in walls]} "
           f"warmup={warm}",
           flush=True)
-    ok = model.n_layers != 12 or (out["top1"] >= 0.9 * (1 if a.tail else a.tokens) and out["medianKL"] < 0.1)
-    print("[prefill] PASS" if ok else "[prefill] FAIL")
+    ok = _passed(a, model, out)
     if results is not None:
-        results({**out, "walls": walls, "free_gb": frees, "bts": n_bts + n_fin[1], "pcmm_calls": st.get("calls")})
+        results({**out, "walls": walls, "free_gb": frees, "bts": bts.total, "pcmm_calls": st.get("calls")})
     run.close()
     return 0 if ok else 1
 
 
-def main(argv=None, results=None):
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--tokens", type=int, default=64)
-    ap.add_argument("--layers", type=int, default=None)
-    ap.add_argument("--device", type=int, default=None,
-                    help="GPU index (default: the first of CUDA_VISIBLE_DEVICES)")
-    ap.add_argument("--capture", default=None)
-    ap.add_argument("--structure-only", action="store_true")
-    ap.add_argument("--plan", default=None)
-    ap.add_argument("--weights", default=switch("WEIGHTS_PATH"))
-    ap.add_argument("--configs", default=switch("CONFIGS_PATH"))
-    ap.add_argument("--cpp-bootstrap", action="store_true")
-    ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
-    ap.add_argument("--force", action="store_true")
-    ap.add_argument("--profile", action="store_true")
-    ap.add_argument("--check", action="store_true", help="also compare every block with the float64 reference")
-    ap.add_argument("--taps", action="store_true", help="compare block 0's sub-steps with the float64 reference")
-    ap.add_argument("--fake", action="store_true", help="capture on the numpy fake (perseus.impl.fakecap): no GPU")
-    ap.add_argument("--cpu", action="store_true", help="the encrypted run on the host device (PERSEUS_DEVICE=cpu): the GPU kernels' results, on the CPU")
-    ap.add_argument("--random-ids", type=int, default=None, metavar="SEED",
-                    help="a random prompt (wte[ids] + wpe), gated against the float64 model instead of the oracle "
-                         "(any T up to the 1024 positions)")
-    ap.add_argument("--key-layout", choices=("dense", "packed"), default=None,
-                    help="planned: rotation keys resident (dense) or 28-bit b + seed regenerated per use (packed); default by card")
-    ap.add_argument("--pt-rows", type=int, default=28, help="planned: rows per plaintext slot (0 = every prime)")
-    ap.add_argument("--stc-cache", type=int, default=16, help="planned: StC-first last-stage cache entries")
-    ap.add_argument("--graphs", action="store_true", help="planned: capture each block as CUDA graphs (exec.use_graphs; "
-                                                          "a one-shot forward only pays the capture)")
-    ap.add_argument("--check-meta", action="store_true", help="planned: compare every step's metadata with the compile")
-    ap.add_argument("--tail", action="store_true", help="the last position's encrypted tail as two more stages (ln_f + "
-                                                        "LM head, then CutMax), gated on its decrypted logits")
-    ap.add_argument("--repeat", type=int, default=1, help="planned: run the forward this many times (wall = median)")
-    ap.add_argument("--work-dir", default=None, help="planned: where the recorded stream is written")
-    ap.add_argument("--compile-only", action="store_true", help="planned: record + compile on the CPU, then stop")
-    ap.add_argument("--schedule", choices=("siblings", "program", "lockstep"), default="siblings",
-                    help="planned: op order before K-batching (siblings: refresh pairs (PC_BTS_PAIR) and pulled sibling "
-                         "batches; lockstep: more batched refreshes)")
-    a = ap.parse_args(argv)
-    if a.cpu:
-        os.environ["PERSEUS_DEVICE"] = "cpu"
-    from perseus.examples.defaults import apply_card, apply_env, default_plan
-    apply_env("gpt2_prefill")
-    apply_card("gpt2_prefill", a)
-    if a.plan is None and not (a.fake or a.capture):
-        a.plan = default_plan("gpt2_prefill", a.tokens)
+def _set_taps(a, model, store, rows):
+    """--taps: block 0's sub-steps against the float64 model's (the token layout only)."""
+    from perseus.impl.prefill import Chunks
+    from perseus.transformer.dense import tap_rows
 
-    # prefill K / V stay on the device: a pinned KV arena would only lock host memory
-    os.environ.setdefault("KV_ARENA_GB", "0")
-    busy = None if (a.fake or a.compile_only) else gpu_busy(a.device)
-    if busy and not a.force:
-        print(f"GPU {a.device} has other processes: {busy}; refusing (use --force)", file=sys.stderr)
-        return 2
-    from perseus.runner import env
-    # the fastest measured config is the default: sync-free encodes / PCMM / CCMM + StC-first power-of-two cache keys
-    # (2026-10-18, prefill-128 45.9 -> 40.5 s, same top-1 / KL; it replaces the host wait on device-encoded plaintexts
-    # that FIDESlib f12c06e had restored for this path). The shell or --set overrides each (FIDESLIB_ENCODE_NOSYNC=0:
-    # the wait).
-    fast = {"FIDESLIB_ENCODE_NOSYNC": "1", "FIDESLIB_CCMM_ASYNC": "1", "FIDESLIB_PCMM_NOSYNC": "1",
-            "FIDESLIB_ENCODE_PINNED_RING": "256", "FIDESLIB_STC_POW2_KEY": "1"}
-    over = {**{k: switch(k, v) for k, v in fast.items()}, **env.plan_runtime(a.plan, "n32"),
-            "GPT2_PACKING": "cachemir", **dict(kv.split("=", 1) for kv in a.set)}
-    for k, v in over.items():          # a plan's PF_* switches (the arm it was made for); the shell's win
-        if k.startswith("PF_"):
-            os.environ.setdefault(k, str(v))
-    pcmm = switch("PF_LINEAR", "") == "pcmm"
-    if pcmm and a.plan and not switch("PF_PCMM_CALIB_IN"):   # a PCMM plan carries its calibration
-        from perseus._paths import resolve
-        cal = os.path.join(resolve(a.plan), "pcmm_calib.json")
-        if os.path.exists(cal):
-            os.environ["PF_PCMM_CALIB_IN"] = cal
-    if pcmm:   # StC-first on the dense route, for the PCMM only
-        over = {"FIDESLIB_BTS_STC_FIRST": "2", "FIDESLIB_BTS_STC_FIRST_ROUTES": "dense",
-                "FIDESLIB_BTS_STC_FIRST_STAGED_ONLY": switch("PF_PCMM_STAGED_ONLY", "1"), **over}
-    env.export_env(a.device, chain="n32", CKKS_COMPLEX="1", **over)
-    if a.fake:
-        os.environ["CUDA_VISIBLE_DEVICES"] = ""
-    if not a.configs:   # the prefill keeps the composite GELU its plans were cut for
-        a.configs = env.plan_configs(a.plan, "n32", env.CONFIGS_N32_LEGACY)
-    if a.capture:
-        os.environ["FHE_GRAPH_DIR"] = a.capture
-    from perseus.impl import config
-    from perseus.impl.layout import Dims
-    from perseus.impl.pcmm import rot_steps as pcmm_rot_steps
-    blocked_steps = set()
-    if switch("PF_LAYOUT", "") == "blocked":
-        from perseus.impl.blocked import Blocks, blocked_rot_steps
-        from perseus.impl.layout import ladder_radix_bits
-        blocked_steps = blocked_rot_steps(Blocks(Dims.gpt2(), int(switch("PF_NCH", "512"))), ladder_radix_bits())
-    from perseus.impl.prefill import diag_rot_steps, prefill_rot_steps
-    from . import weights
-    from .prefill import Gpt2Prefill, exact_blocks, plain_logits, report
-
-    extra = prefill_rot_steps(Dims.gpt2()) | diag_rot_steps(Dims.gpt2()) | (pcmm_rot_steps() if pcmm else set()) \
-        | blocked_steps
-    if not a.fake and (not a.plan or a.capture):
-        # the new runtime has no eager device path: a forward is a planned run (its stream recorded on the CPU twin)
-        print("the device path runs planned (--plan); capture with --fake", file=sys.stderr)
-        return 2
-    # the fake session: the capture (--fake) or the planned run's CPU twin
-    from perseus.impl import fakecap
-    from perseus.impl.layout import ladder_radix_bits, ladder_radix_steps
-    fakecap.session_env(env.ENV, {"CKKS_COMPLEX": "1", **over})
-    rot = extra | fakecap.GPT2_BAND | (ladder_radix_steps(Dims.gpt2(), ladder_radix_bits())
-                                       if ladder_radix_bits() >= 2 else set())
-    _fhe_f, inf = fakecap.make_session(Dims.gpt2(), rot)
-    sess = fakecap.FakeSession(inf)
-    core = fakecap.core
-    store = weights.RawStore(a.weights)
-    cfgs = config.load_configs(a.configs)
-    model = Gpt2Prefill(inf, store, cfgs, core=core, n_layers=a.layers, profile=a.profile)
-    model.with_tail = a.tail
+    from .prefill import block0_taps
     d = model.rt.dims
-    if a.capture:
-        model.set_capture(a.capture)
-        from perseus.impl.magtape import save_rot_steps
-        save_rot_steps(a.capture, inf.fhe.loaded_rot_steps)
-        if a.structure_only:
-            inf.fhe.magnitude_suppressed = True
-    if a.plan and a.fake:
-        model.load_plans(a.plan, argmax_blocks=False)
+    want = block0_taps(store, rows, d)
+    chk, done = Chunks(a.tokens, d.t), set()
 
-    os.environ.setdefault("STEPS_T", "128")
-    os.environ["MULTI_T"] = str(a.tokens)
-    from . import oracle_io
-    rc = oracle_io.RunConfig.from_env()
-    if a.random_ids is not None:
-        ids = np.random.default_rng(a.random_ids).integers(0, store.shape(weights.WTE)[0], a.tokens)
-        rows = store.tensor(weights.WTE)[ids] + store.tensor(weights.WPE)[:a.tokens]
-        gt = plain_logits(store, exact_blocks(store, rows, 12)[-1])
-    else:
-        rows = np.asarray(oracle_io.read_teacher_forced_inputs(rc)[:a.tokens])
-        gt = np.asarray(oracle_io.read_lm_head_steps(rc).logits)[:a.tokens]
-    ref = exact_blocks(store, rows, model.n_layers) if a.check else None
-    print(f"[prefill] T={a.tokens} layers={model.n_layers} cts={(a.tokens + 2 * d.t - 1) // (2 * d.t)} "
-          f"capture={a.capture} plan={a.plan}", flush=True)
-    if not a.fake:
-        rc_ = _planned(a, model, store, rows, gt, ref, results)
-        model.close()
-        sess.close()
-        return rc_
-    b0 = [int(inf.fhe.total_bootstraps)]
+    def tap(name, cts):
+        if name in want and name not in done:
+            done.add(name)
+            got = tap_rows(model.rt, cts, chk, want[name].shape[1])
+            err = np.abs(got - want[name]).max(1)
+            print(f"[tap] {name}: maxerr {err.max():.3g} at pos {int(err.argmax())} |x| {np.abs(want[name]).max():.3g} "
+                  f"per-pos {' '.join(f'{e:.2g}' for e in err[:a.tokens])}", flush=True)
+    model.rt.tap = tap
+
+
+def _fake(a, model, store, rows, gt, ref):
+    """The forward on the numpy fake (captures, CPU smokes)."""
+    from perseus.impl.prefill import Chunks, LockstepOps
+    from perseus.transformer.report import max_error
+
+    from .prefill import plain_logits
+    fhe, d = model.inf.fhe, model.rt.dims
+    seen = [int(fhe.total_bootstraps)]
 
     def on_block(b, Xs, s):
-        tb = int(inf.fhe.total_bootstraps)
-        line = f"[prefill] block {b} {s:.2f}s bts={tb - b0[0]}"
-        b0[0] = tb
+        seen.append(int(fhe.total_bootstraps))
+        line = f"[prefill] block {b} {s:.2f}s bts={seen[-1] - seen[-2]}"
         if ref is not None:
-            from perseus.impl.prefill import Chunks
-            h = model.hidden(Xs, Chunks(a.tokens, d.t))
-            err = np.abs(h - ref[b]).max(1)
-            line += f" maxerr={err.max():.3g} (pos {int(err.argmax())}) |x|={np.abs(ref[b]).max():.3g}"
+            line += " " + max_error(model.hidden(Xs, Chunks(a.tokens, d.t)), ref[b], "pos")
         print(line, flush=True)
 
     if a.taps and switch("PF_LAYOUT", "") != "blocked":
-        from .prefill import block0_taps, tap_rows
-        from perseus.impl.prefill import Chunks
-        want = block0_taps(store, rows, d)
-        chk = Chunks(a.tokens, d.t)
-
-        def tap(name, cts):
-            if name in want and not getattr(model, "_tapped", set()) >= {name}:
-                got = tap_rows(model.rt, cts, chk, want[name].shape[1])
-                err = np.abs(got - want[name]).max(1)
-                print(f"[tap] {name}: maxerr {err.max():.3g} at pos {int(err.argmax())} |x| {np.abs(want[name]).max():.3g} "
-                      f"per-pos {' '.join(f'{e:.2g}' for e in err[:a.tokens])}", flush=True)
-                model.__dict__.setdefault("_tapped", set()).add(name)
-        model.rt.tap = tap
+        _set_taps(a, model, store, rows)
     t_pre = time.time()
     model.preload_prefill()
-    if pcmm:
+    if R.pcmm():
         from perseus.impl.pcmm import engine
-        engine(model.rt).prepare(model.rt.dims.dim)
+        engine(model.rt).prepare(d.dim)
     print(f"[prefill] weights ready {time.time() - t_pre:.1f}s", flush=True)
-    # GPT2_PF_WARMUP (pers/dev 31ab85f's warm-up) is the device path's (`_planned`): the fake has no caches to warm
     t0 = time.time()
     Xs, ch, rec = model.prefill(rows, on_block=on_block)
     wall = time.time() - t0
-    out = {"wall": wall, "bts": int(inf.fhe.total_bootstraps)}
+    out = {"wall": wall, "bts": int(fhe.total_bootstraps)}
     if a.tail:
         from perseus.impl.head import decode_logits, decode_z
         lg = decode_logits(model.rt, model.tail_tiles, model.vocab, model.W_tile)
-        rows_, s = report(lg[None, :], gt[-1:])
+        rows_, s = _verdict(a, lg[None, :], gt)
         out.update(s)
         print(f"[prefill] tail: position {a.tokens - 1} KL {rows_[0]['kl']:.3g} top1 {int(np.argmax(lg))} "
               f"CutMax {int(np.argmax(decode_z(model.rt, Xs, model.vocab, model.W_tile)))}", flush=True)
     elif model.n_layers == 12:
-        h = model.hidden(Xs, ch)
-        rows_, s = report(plain_logits(store, h), gt)
+        rows_, s = _verdict(a, plain_logits(store, model.hidden(Xs, ch)), gt)
         out.update(s)
-        print("[prefill] per-position KL " + " ".join(f"{r['kl']:.3g}" for r in rows_), flush=True)
-    from perseus.impl.prefill import LockstepOps
+        _kl_line(rows_)
     o = model.rt.ops
     print(f"[prefill] levels: limit={o.level_limit()} bts_out={o.bts_out()} unit={o.unit} "
           f"joint_refreshes={LockstepOps.total} deliberate={o.n_bootstraps}", flush=True)
@@ -330,14 +207,92 @@ def main(argv=None, results=None):
     print(f"[prefill] SUMMARY T={a.tokens} wall={wall:.1f}s per_token={wall / a.tokens:.3f}s "
           f"bts={out['bts']} top1={out.get('top1')}/{a.tokens} medianKL={out.get('medianKL', float('nan')):.4g} "
           f"maxKL={out.get('maxKL', float('nan')):.4g} free={rec.get('free_gb')}GB", flush=True)
-    if a.profile and hasattr(model.rt.ops, "report"):
-        print("[prefill] time split:\n" + model.rt.ops.report())
-        print("[prefill] per step:\n" + model.rt.ops.report_steps(1))
-    ok = model.n_layers != 12 or (out["top1"] >= 0.9 * (1 if a.tail else a.tokens) and out["medianKL"] < 0.1)
-    print("[prefill] PASS" if ok else "[prefill] FAIL")
+    if a.profile and hasattr(o, "report"):
+        print("[prefill] time split:\n" + o.report())
+        print("[prefill] per step:\n" + o.report_steps(1))
+    return 0 if _passed(a, model, out) else 1
+
+
+def _prompt(a, store):
+    """(embedding rows, reference logits): the oracle's teacher-forced prompt, or --random-ids'."""
+    from perseus.transformer import weights
+
+    from .prefill import exact_blocks, plain_logits
+    os.environ.setdefault("STEPS_T", "128")
+    os.environ["MULTI_T"] = str(a.tokens)
+    if a.random_ids is not None:
+        ids = np.random.default_rng(a.random_ids).integers(0, store.shape(weights.WTE)[0], a.tokens)
+        rows = store.tensor(weights.WTE)[ids] + store.tensor(weights.WPE)[:a.tokens]
+        return rows, plain_logits(store, exact_blocks(store, rows, 12)[-1])
+    from . import oracle_io
+    rc = oracle_io.RunConfig.from_env()
+    return (np.asarray(oracle_io.read_teacher_forced_inputs(rc)[:a.tokens]),
+            np.asarray(oracle_io.read_lm_head_steps(rc).logits)[:a.tokens])
+
+
+def options():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--tokens", type=int, default=64)
+    ap.add_argument("--weights", default=switch("WEIGHTS_PATH"))
+    ap.add_argument("--cpp-bootstrap", action="store_true")
+    ap.add_argument("--taps", action="store_true", help="compare block 0's sub-steps with the float64 reference")
+    ap.add_argument("--random-ids", type=int, default=None, metavar="SEED",
+                    help="a random prompt (wte[ids] + wpe), gated against the float64 model instead of the oracle "
+                         "(any T up to the 1024 positions)")
+    ap.add_argument("--tail", action="store_true", help="the last position's encrypted tail as two more stages (ln_f + "
+                                                        "LM head, then CutMax), gated on its decrypted logits")
+    ap.add_argument("--repeat", type=int, default=1, help="planned: run the forward this many times (wall = median)")
+    ap.add_argument("--schedule", choices=("siblings", "program", "lockstep"), default="siblings",
+                    help="planned: op order before K-batching (siblings: refresh pairs (PC_BTS_PAIR) and pulled sibling "
+                         "batches; lockstep: more batched refreshes)")
+    R.session_options(ap, check="also compare every block with the float64 reference",
+                      fake="capture on the numpy fake (perseus.impl.fakecap): no GPU")
+    R.planned_options(ap, graphs="planned: capture each block as CUDA graphs (exec.use_graphs; a one-shot forward only "
+                                 "pays the capture)")
+    ap.set_defaults(configs=switch("CONFIGS_PATH"))
+    return ap
+
+
+def main(argv=None, results=None):
+    a = options().parse_args(argv)
+    R.apply_defaults("gpt2_prefill", a, a.tokens)
+    # prefill K / V stay on the device: a pinned KV arena would only lock host memory
+    os.environ.setdefault("KV_ARENA_GB", "0")
+    if R.busy(a):
+        return 2
+    from perseus.runner import env
+    # the prefill keeps the composite GELU its plans were cut for
+    over = R.arm(a, env.CONFIGS_N32_LEGACY, keep_visible=False)
+    if R.no_plan(a, a.capture):
+        return 2
+    from perseus.impl import config, fakecap
+    from perseus.impl.layout import Dims
+    from perseus.transformer import weights
+
+    from .prefill import Gpt2Prefill, exact_blocks
+    d = Dims.gpt2()
+    inf, sess = R.twin(d, over, blocked=switch("PF_LAYOUT", "") == "blocked")
+    store = weights.RawStore(a.weights)
+    model = Gpt2Prefill(inf, store, config.load_configs(a.configs), core=fakecap.core, n_layers=a.layers,
+                        profile=a.profile)
+    model.with_tail = a.tail
+    R.start_capture(a, model)
+    if a.plan and a.fake:
+        model.load_plans(a.plan, argmax_blocks=False)
+    rows, gt = _prompt(a, store)
+    ref = exact_blocks(store, rows, model.n_layers) if a.check else None
+    print(f"[prefill] T={a.tokens} layers={model.n_layers} cts={(a.tokens + 2 * d.t - 1) // (2 * d.t)} "
+          f"capture={a.capture} plan={a.plan}", flush=True)
+    rc = (_fake(a, model, store, rows, gt, ref) if a.fake
+          else _planned(a, model, store, rows, gt, ref, results))
     model.close()
     sess.close()
-    return 0 if ok else 1
+    return rc
+
+
+from perseus.compat import moved  # noqa: E402  (earlier names)
+
+__getattr__ = moved(__name__)
 
 
 if __name__ == "__main__":

@@ -271,7 +271,7 @@ class Configs:
     gelu: dict
     cutmax: Optional[CutMaxCfg]
     # ln_f folded into the LM head (its gain into the weights, its bias as the normalised input's shift): one product
-    # fewer at the end of the tail, so the logits leave it a level earlier (examples/gpt2 weights.lm_head_matrix)
+    # fewer at the end of the tail, so the logits leave it a level earlier (transformer/weights.lm_head_matrix)
     lnf_fold: int = 0
 
     def block(self, b: int):

@@ -1,5 +1,5 @@
 """Every GPU test imports perseus' Python modules afresh: many read their switches from the environment at import time
-(impl/prefill.py, impl/pcmm.py, impl/activation.py, ...), so a model run after another in the same process would keep
+(impl/prefill, impl/pcmm.py, impl/activation.py, ...), so a model run after another in the same process would keep
 the first one's. The extension `perseus._pc` stays: it cannot be initialised twice."""
 import sys
 

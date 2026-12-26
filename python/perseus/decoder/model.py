@@ -23,7 +23,7 @@ from perseus.impl.stream import StreamRows, stream_sum_recorder
 
 from . import argmax as AM
 from . import prefix as P
-from perseus.examples.llama.block import llama_block
+from perseus.decoder.block import llama_block
 
 
 # LLAMA_LMHEAD_BOTTOM=1: the LM head runs at the bottom of the chain (its logits are only decrypted)

@@ -65,7 +65,7 @@ def test_merged_glu_matches_the_slices(monkeypatch):
     """LLAMA_MLP_MERGE: one activation over both slices gives the same MLP as one per slice, padding included."""
     from types import SimpleNamespace
 
-    from perseus.examples.llama.block import _merged_glu
+    from perseus.decoder.block import _merged_glu
     monkeypatch.setenv("LLAMA_MLP_SPLIT", "2")
     monkeypatch.setenv("LLAMA_MLP_MERGE", "1")
     N, hid, E_real = 4096, 512, 1100
@@ -83,7 +83,7 @@ def test_merged_glu_matches_the_slices(monkeypatch):
     D = rng.standard_normal((2048, hid))
     sq = lambda v: 0.5 + v - 0.25 * v * v                           # any polynomial with f(0) != 0
     want = (sq(x @ G[:d.dim]) * (x @ U[:d.dim]))[:E_real] @ D[:E_real]
-    monkeypatch.setattr("perseus.examples.llama.block.activation",
+    monkeypatch.setattr("perseus.decoder.block.activation",
                         lambda rt, g, _c: ops.add(ops.sub(g, ops.mult(ops.square(g), 0.25)), 0.5))
     xc = ops.encode_token(x)
     rows = lambda M, o, w: W.interleave_rows(M[:, o:o + w], w) if w < hid else M[:, o:o + w]

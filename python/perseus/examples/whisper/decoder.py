@@ -1,5 +1,5 @@
-"""Whisper's decoder on GPT-2's decode (examples/gpt2/model.py: cachemir_complex packing, the encrypted CutMax argmax
-and its feedback): each block's cross-attention sub-block (gpt2.block.transformer_block `cross`) reads a cache the
+"""Whisper's decoder on the one-token decode (transformer/decode.py: cachemir_complex packing, the encrypted CutMax argmax
+and its feedback): each block's cross-attention sub-block (decode_block.transformer_block `cross`) reads a cache the
 encoder's output filled once per utterance (impl.cross_attention.fill_cache), and the LM head covers only the tokens
 greedy decoding may emit (weights.Generation.allowed): the client maps its column back to the token."""
 from __future__ import annotations
@@ -11,9 +11,8 @@ import numpy as np
 from perseus.impl.cross_attention import cross_masks
 from perseus.impl.layout import rearrange_qkv_biases, rearrange_qkv_weights, rearrange_wo_weights
 from perseus.impl.linear import EncodedLinear
-
-from perseus.examples.gpt2 import weights as GW
-from perseus.examples.gpt2.model import Gpt2Model
+from perseus.transformer import weights as TW
+from perseus.transformer.decode import DecodeModel
 
 from . import weights as W
 
@@ -27,31 +26,31 @@ class CrossWeights:
 
 
 def cross_weights(store, cfgs, b, dims):
-    """Block b's CrossWeights (gpt2.weights.block_matrices' rules: ln_x's gain, descaled, folded into the query's
+    """Block b's CrossWeights (transformer.weights.block_matrices' rules: ln_x's gain, descaled, folded into the query's
     rows, its bias as the normalised input's shift; the heads in the decode's order)."""
     p, dr, dp, H = f"transformer.h.{b}.", dims.dim, dims.hid, dims.H
     lnx = cfgs.cross(b)[0]
-    g, g_pad = (v * lnx.descale for v in GW.load_vector(store, p + "ln_x.weight", dr, dp))
-    beta = GW.load_vector(store, p + "ln_x.bias", dr, dp)[0]
-    Q = GW.load_qkv(store, p + "xattn.c_attn.weight", dr, dp)[0] * g_pad[:, None]
-    bq = GW.load_qkv_bias(store, p + "xattn.c_attn.bias", dr, dp)[0]
-    O = rearrange_wo_weights(GW.load_linear(store, p + "xattn.c_proj.weight", dr, dr, dp, dp), H)
-    bo = GW.load_vector(store, p + "xattn.c_proj.bias", dr, dp)[1]
+    g, g_pad = (v * lnx.descale for v in TW.load_vector(store, p + "ln_x.weight", dr, dp))
+    beta = TW.load_vector(store, p + "ln_x.bias", dr, dp)[0]
+    Q = TW.load_qkv(store, p + "xattn.c_attn.weight", dr, dp)[0] * g_pad[:, None]
+    bq = TW.load_qkv_bias(store, p + "xattn.c_attn.bias", dr, dp)[0]
+    O = rearrange_wo_weights(TW.load_linear(store, p + "xattn.c_proj.weight", dr, dr, dp, dp), H)
+    bo = TW.load_vector(store, p + "xattn.c_proj.bias", dr, dp)[1]
     enc = EncodedLinear.encode
     return CrossWeights(q=enc(rearrange_qkv_weights(Q, H), dims.N, dp, dp, rearrange_qkv_biases(bq, H),
                               name=f"b{b}.xq"),
-                        out=enc(O, dims.N, dp, dp, bo, name=f"b{b}.xout"), shift=GW.ln_input_shift(g, beta, dr))
+                        out=enc(O, dims.N, dp, dp, bo, name=f"b{b}.xout"), shift=TW.ln_input_shift(g, beta, dr))
 
 
-class WhisperDecoder(Gpt2Model):
-    """Gpt2Model over WhisperStore("decoder") with the cross-attention caches (`fill`) and the emitted tokens' LM head
+class WhisperDecoder(DecodeModel):
+    """DecodeModel over WhisperStore("decoder") with the cross-attention caches (`fill`) and the emitted tokens' LM head
     (`tokens`: column -> token id)."""
 
     def __init__(self, inf, store, cfgs, *, gen=None, **kw):
         kw.setdefault("packing", "cachemir_complex")
         super().__init__(inf, store, cfgs, **kw)
         self.gen = gen or W.Generation(store.path)
-        self.tokens = np.flatnonzero(self.gen.allowed(GW.vocab_size(store)))
+        self.tokens = np.flatnonzero(self.gen.allowed(TW.vocab_size(store)))
         self.vocab = len(self.tokens)
         self.xkv = [None] * self.n_layers
         self.cross_metas = None          # adopt_values: [(level, deg)] the handed cache states arrive at, cache_cts'
@@ -62,7 +61,7 @@ class WhisperDecoder(Gpt2Model):
         self._xw = {}
 
     def lm_matrix(self, fold_lnf):
-        full = GW.lm_head_matrix(self.store, self.cfgs.ln_f, self.rt.dims, GW.vocab_size(self.store), fold_lnf)
+        full = TW.lm_head_matrix(self.store, self.cfgs.ln_f, self.rt.dims, TW.vocab_size(self.store), fold_lnf)
         return full[:, self.tokens]
 
     def cross_weights(self, b):
@@ -76,13 +75,13 @@ class WhisperDecoder(Gpt2Model):
             self.cross_weights(b)
 
     def adopt(self, caches):
-        """The cross caches of one utterance as the encoder's last stage filled them (WhisperEncoder.cross_caches)."""
+        """The cross caches of one utterance as the encoder's last stage filled them (SpeechEncoder.cross_caches)."""
         if len(caches) < self.n_layers:
             raise ValueError(f"{len(caches)} cross caches for {self.n_layers} blocks")
         self.xkv = list(caches[:self.n_layers])
 
     def adopt_values(self, vecs, n=W.T):
-        """`adopt` from the caches' slot values (WhisperEncoder.cross_caches' ciphertexts decrypted, cache_cts' order per
+        """`adopt` from the caches' slot values (SpeechEncoder.cross_caches' ciphertexts decrypted, cache_cts' order per
         layer), each encrypted here at the refresh landing, as the device hand-off leaves them (every state refreshed
         once in the decoder's session): the decoder's twin on the encrypted encoder's output (run_encoder --save)."""
         from perseus.impl.cross_attention import cache_from
@@ -109,7 +108,7 @@ class WhisperDecoder(Gpt2Model):
                 for re, im in W.cross_cache_ref(K, V, len(enc_out), self.rt.dims)]
         self.adopt_values(vecs, n=len(enc_out))
 
-    # ── Gpt2Model's hooks ──
+    # ── DecodeModel's hooks ──
     def block_cross(self, b):
         if self.xkv[b] is None:
             raise RuntimeError(f"block {b}: the cross cache is empty (fill it from the encoder's K / V first)")
@@ -149,7 +148,12 @@ class WhisperDecoder(Gpt2Model):
     # ── the client's side ──
     def prompt_rows(self):
         """The forced start's embedding rows (public tokens: the client encrypts them as it would any)."""
-        return [GW.token_embedding(self.store, tok, p, self.rt.dims.dim) for p, tok in enumerate(self.gen.start)]
+        return [TW.token_embedding(self.store, tok, p, self.rt.dims.dim) for p, tok in enumerate(self.gen.start)]
 
     def token_of(self, col):
         return int(self.tokens[int(col)])
+
+
+from perseus.compat import moved  # noqa: E402  (earlier names)
+
+__getattr__ = moved(__name__)

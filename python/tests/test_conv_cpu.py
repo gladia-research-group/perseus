@@ -1,11 +1,11 @@
-"""impl/conv.py on the plaintext mirror (NumpyOps) against torch's conv2d in float64: every ResNet-20 conv shape, the
+"""convnet/maps/gapped.py on the plaintext mirror (NumpyOps) against torch's conv2d in float64: every ResNet-20 conv shape, the
 zero-slot invariant, and the pooled 1x1 head."""
 import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
 
-from perseus.impl import conv
+from perseus.convnet.maps import gapped as conv
 from perseus.impl.ops import NumpyOps
 
 

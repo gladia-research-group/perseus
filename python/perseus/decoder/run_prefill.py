@@ -162,7 +162,7 @@ def _planned(a, model, toks, gt, ref, results=None):
 def pcmm_batch(name, a):
     """The PCMM finish group size of a run: --pcmm-batch, else PF_PCMM_BATCH's (the shell's or the plan's: None), else 2
     for Llama's prefill where it takes the prefill kernels."""
-    from perseus.examples.defaults import prefill_kernels
+    from perseus.defaults import prefill_kernels
     if a.pcmm_batch is not None or switch("PF_PCMM_BATCH"):
         return a.pcmm_batch
     return 2 if name == "llama_prefill" and prefill_kernels(name, a) else None
@@ -217,7 +217,7 @@ def main(argv=None, results=None):
     a = ap.parse_args(argv)
     if a.cpu:
         os.environ["PERSEUS_DEVICE"] = "cpu"
-    from perseus.examples.defaults import apply_card, apply_env, default_plan, on_one_gpu
+    from perseus.defaults import apply_card, apply_env, default_plan, on_one_gpu
     from . import hf
     from .arch import model_entry
     entry = model_entry(hf.NAME)
@@ -376,7 +376,7 @@ def main(argv=None, results=None):
 
     if a.taps and switch("PF_LAYOUT", "") != "blocked":
         from perseus.impl.prefill import Chunks
-        from perseus.examples.gpt2.prefill import tap_rows
+        from perseus.transformer.dense import tap_rows
         from .prefill import block0_taps
         want = block0_taps(model, toks)
         chk = Chunks(a.tokens, dims.t, base=1)

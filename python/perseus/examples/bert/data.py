@@ -8,9 +8,14 @@ from pathlib import Path
 import numpy as np
 
 from perseus.settings import switch
+from perseus.transformer import ref
+from perseus.transformer.ref import gelu_erf as gelu  # noqa: F401  (an earlier name)
+from perseus.transformer.weights import RawStore
 
 MODEL = "textattack/bert-base-uncased-SST-2"
 TEXT128 = Path(__file__).with_name("bert128_text.txt")
+EPS = 1e-12                     # the LayerNorms'
+STATS = {"ln1_in": "ln1", "ln2_in": "ln2", "gelu_in": "gelu", "scores": "scores"}     # ref.block's name -> the site's
 
 
 def export_dir():
@@ -20,7 +25,6 @@ def export_dir():
 
 def store():
     """The perseus export (weights.bin.zip, transformer.h.<b>.* grammar: perseus/export.py _bert_tensors)."""
-    from perseus.examples.gpt2.weights import RawStore
     return RawStore(str(export_dir() / "weights.bin.zip"))
 
 
@@ -67,17 +71,12 @@ def drawn(count: int, seed: int, T: int):
     return out
 
 
-def _ln(x, g, b, eps=1e-12):
-    mu = x.mean(-1, keepdims=True)
-    return (x - mu) / np.sqrt(((x - mu) ** 2).mean(-1, keepdims=True) + eps) * g + b
-
-
 def embed(ids, cl=None):
     """Client front: word + position + token-type (0) embeddings, then the embeddings LayerNorm: (T, 768)."""
     cl = client() if cl is None else cl
     T = len(ids)
     x = cl["word_embeddings"][ids] + cl["position_embeddings"][:T] + cl["token_type_embeddings"][0]
-    return _ln(x.astype(np.float64), cl["emb_ln_weight"], cl["emb_ln_bias"])
+    return ref.layer_norm(x.astype(np.float64), cl["emb_ln_weight"], cl["emb_ln_bias"], EPS)
 
 
 def head(hidden_cls, cl=None):
@@ -87,45 +86,14 @@ def head(hidden_cls, cl=None):
     return cl["classifier_weight"] @ p + cl["classifier_bias"]
 
 
-def gelu(x):
-    from scipy.special import erf
-    return 0.5 * x * (1.0 + erf(x / np.sqrt(2.0)))
-
-
 def exact_blocks(st, rows, n_keys, n_layers=12, stats=None):
-    """Post-LN BERT blocks in float64 on the embedded rows (T, 768), keys >= n_keys masked: per-block hidden states.
+    """The post-LN blocks in float64 on the embedded rows (T, 768), keys >= n_keys masked: per-block hidden states.
     `stats` (dict) collects per-site arrays: ln1 / ln2 inputs, the GELU input, the attention scores."""
-    from perseus.examples.gpt2 import weights as W
-    x = np.asarray(rows, dtype=np.float64)
-    T = x.shape[0]
-    t = st.tensor
-    H, dh = 12, 64
-    out = []
-    for b in range(n_layers):
-        n = W.block_names(b)
-        qkv = x @ t(n["qkv_w"]).T + t(n["qkv_b"])
-        q, k, v = np.split(qkv, 3, axis=1)
-        o = np.zeros_like(q)
-        for hh in range(H):
-            sl = slice(hh * dh, (hh + 1) * dh)
-            s = q[:, sl] @ k[:n_keys, sl].T / np.sqrt(dh)
-            if stats is not None:
-                stats.setdefault(("scores", b), []).append(s)
-            p = np.exp(s - s.max(1, keepdims=True)); p /= p.sum(1, keepdims=True)
-            o[:, sl] = p @ v[:n_keys, sl]
-        y = x + o @ t(n["out_w"]).T + t(n["out_b"])
-        if stats is not None:
-            stats.setdefault(("ln1", b), []).append(y)
-        x = _ln(y, t(n["ln1_w"]), t(n["ln1_b"]))
-        u = x @ t(n["up_w"]).T + t(n["up_b"])
-        if stats is not None:
-            stats.setdefault(("gelu", b), []).append(u)
-        y = x + gelu(u) @ t(n["down_w"]).T + t(n["down_b"])
-        if stats is not None:
-            stats.setdefault(("ln2", b), []).append(y)
-        x = _ln(y, t(n["ln2_w"]), t(n["ln2_b"]))
-        out.append(x.copy())
-    return out
+    def see(b, name, value):
+        if name in STATS:
+            stats.setdefault((STATS[name], b), []).append(value)
+    return ref.exact_blocks(st, rows, n_layers, see=None if stats is None else see, eps=EPS, keys=n_keys,
+                            post_norm=True)
 
 
 def kl2(logits, ref):
@@ -136,3 +104,8 @@ def kl2(logits, ref):
         return z - m - np.log(np.exp(z - m).sum())
     a, b = lsm(ref), lsm(logits)
     return float(np.sum(np.exp(a) * (a - b)))
+
+
+from perseus.compat import moved  # noqa: E402  (earlier names)
+
+__getattr__ = moved(__name__)

@@ -5,7 +5,7 @@ approximation=whisper_base_en_dec` for the decoder), refitted as the default pla
     .venv/bin/python -m perseus.examples.whisper.calibrate BASE.json OUT.json --audio DIR [--part decoder]
 
 The encoder as ViT's (vit_base_224):
-- norm: the LN_CHEB seeds on each LayerNorm's inverse-sqrt inputs over the clips (examples.vit.refit_norm.fit_sites),
+- norm: the LN_CHEB seeds on each LayerNorm's inverse-sqrt inputs over the clips (transformer.norm_fit.fit_sites),
   one centring scale per site, both statistics on one complex ladder (`zladder`);
 - softmax: the active mask in the exp series (`exp_mask_fold`), the SM_CHEB_GS reciprocal counts designed up to
   --kc-max keys (scripts/utils/sm_cheb_design.py; the 1500 real keys of the 30-s window);
@@ -20,7 +20,7 @@ The decoder as GPT-2's decode (gpt2_base_n32_cm):
 - softgelu: one Chebyshev series per site (scripts/utils/fit_gelu_series.py, the decode's GELU);
 - cutmax: GPT-2's decode schedule (CUTMAX_REF's entry scale, powers and centring) with the scaled normalisers fitted
   on the decoder's logit rows over the emitted tokens (calibrate.approximations.cutmax.fit_scaled), every held-out row
-  checked through the plaintext CutMax (examples.gpt2.ref.cutmax_ref);
+  checked through the plaintext CutMax (transformer.mirror.cutmax_ref);
 - `lnf_fold`: ln_f's gain folded into the LM head, one product fewer at the end of the tail (CutMax's first masked
   product would cross the refresh envelope otherwise).
 """
@@ -114,7 +114,7 @@ def fit_cutmax(rows, check):
     argmax and its one-hot mass (the miss count, the least mass) printed."""
     from perseus._paths import resolve
     from perseus.calibrate.approximations.cutmax import fit_scaled
-    from perseus.examples.gpt2.ref import cutmax_ref
+    from perseus.transformer.mirror import cutmax_ref
     from perseus.impl.config import parse_cutmax
     ref = json.load(open(resolve(CUTMAX_REF)))["cutmax"]
     sec = fit_scaled([rows], {k: ref[k] for k in ("entry_scale", "p", "c", "m")})
@@ -168,7 +168,7 @@ def main(argv=None):
     ap.add_argument("--nch", type=int, default=512, help="hidden units per output block (the PCMM's)")
     ap.add_argument("--gelu-safety", type=float, default=1.5, help="a split block's xmax over its widest unit")
     a = ap.parse_args(argv)
-    from perseus.examples.vit.refit_norm import fit_sites
+    from perseus.transformer.norm_fit import fit_sites
     enc = a.part == "encoder"
     j = json.load(open(a.base))
     if enc:

@@ -1,4 +1,4 @@
-"""examples.defaults.apply_card: stored keys (and what goes with them) on a B200, nothing new on an RTX PRO 6000, and an
+"""perseus.defaults.apply_card: stored keys (and what goes with them) on a B200, nothing new on an RTX PRO 6000, and an
 explicit --key-layout or an environment switch always first."""
 import argparse
 import os
@@ -7,8 +7,8 @@ from unittest import mock
 
 import pytest
 
-from perseus.examples import defaults
-from perseus.examples.defaults import CARD_ENV, CARD_MODEL_ENV, KERNEL_MODEL_ENV, apply_card
+from perseus import defaults
+from perseus.defaults import CARD_ENV, CARD_MODEL_ENV, KERNEL_MODEL_ENV, apply_card
 
 B200, RTX = ("10.0", 179.1), ("12.0", 95.6)
 HELD = CARD_MODEL_ENV["llama_decode"]

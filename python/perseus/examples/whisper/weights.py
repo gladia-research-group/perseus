@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import json
 import os
-import types
 
 import numpy as np
 
 from perseus.settings import switch
+from perseus.transformer import ref
+from perseus.transformer.ref import gelu_erf as gelu, layer_norm
+from perseus.transformer.store import MappedStore
 
 MODEL = switch("WHISPER_MODEL", "openai/whisper-base.en", at_import=True)
 SR = 16000                      # samples per second
@@ -45,32 +47,21 @@ _BLOCK = {                     # GPT-2 block tensor -> Whisper layer tensor (sel
 }
 
 
-class WhisperStore:
+class WhisperStore(MappedStore):
     """tensor(name) for the GPT-2 names the GPT-2 machinery reads (float64), over one half of the model: `part`
     "encoder" (its blocks, ln_f = the encoder's final LayerNorm) or "decoder" (its blocks with `ln_x` / `xattn.*`
     for the cross-attention, wte / wpe the token and position embeddings, ln_f the decoder's final LayerNorm)."""
 
     def __init__(self, part="encoder", path=None):
-        from safetensors.numpy import load_file
         if part not in ("encoder", "decoder"):
             raise ValueError(f"part {part!r}")
+        super().__init__(path or snapshot())
         self.part = part
-        self.path = path or snapshot()
-        self.raw = load_file(os.path.join(self.path, "model.safetensors"))
-        hf = json.load(open(os.path.join(self.path, "config.json")))
-        self.hf_config = hf
-        # the keys the shared float64 references read (examples.vit.weights.exact_blocks)
-        self.config = {"num_attention_heads": hf[f"{part}_attention_heads"], "hidden_size": hf["d_model"],
+        hf = self.hf_config = self.config
+        # the names vit.weights' float64 references read
+        self.config = {**hf, "num_attention_heads": hf[f"{part}_attention_heads"], "hidden_size": hf["d_model"],
                        "layer_norm_eps": 1e-5, "num_hidden_layers": hf[f"{part}_layers"]}
-        self._zip = types.SimpleNamespace(filename=os.path.join(self.path, "model.safetensors"))
-        self._cache = {}
-
-    @property
-    def n_layers(self):
-        return self.config["num_hidden_layers"]
-
-    def r(self, n):
-        return np.asarray(self.raw[n], dtype=np.float64)
+        self.n_layers, self.heads = self.config[f"{part}_layers"], self.config[f"{part}_attention_heads"]
 
     def _qkv(self, L, att, s):
         if s == "weight":
@@ -98,24 +89,6 @@ class WhisperStore:
         if rest in _BLOCK and (self.part == "decoder" or not rest.startswith(("ln_x", "xattn"))):
             return self.r(f"{L}{_BLOCK[rest]}.{s}")
         raise KeyError(name)
-
-    def tensor(self, name):
-        if name not in self._cache:
-            self._cache[name] = self._map(name)
-        return self._cache[name]
-
-    def has(self, name):
-        try:
-            self.tensor(name)
-            return True
-        except KeyError:
-            return False
-
-    def shape(self, name):
-        return list(self.tensor(name).shape)
-
-    def names(self):
-        return sorted(self.raw)
 
 
 # ── client: audio -> rows ────────────────────────────────────────────────────────────────────────────────────────────
@@ -166,11 +139,6 @@ def positions(store):
     return store.r("model.encoder.embed_positions.weight")[:T]
 
 
-def gelu(x):
-    from scipy.special import erf
-    return 0.5 * x * (1.0 + erf(x / np.sqrt(2.0)))
-
-
 def stem(store, rows, taps=None):
     """The front-end in float64 on the client's rows: the encoder blocks' input (T, d). `taps`: a dict receiving the
     two GELU inputs (h1, h2), the calibration's ranges."""
@@ -188,14 +156,8 @@ def stem(store, rows, taps=None):
 
 def encoder_ref(store, rows):
     """Float64 encoder on the client's rows: (per-block hidden states, the output after the final LayerNorm)."""
-    from perseus.examples.vit.weights import exact_blocks
-    hs = exact_blocks(store, stem(store, rows), store.n_layers)
+    hs = ref.exact_blocks(store, stem(store, rows), store.n_layers, heads=store.heads)
     return hs, layer_norm(hs[-1], store.tensor("transformer.ln_f.weight"), store.tensor("transformer.ln_f.bias"))
-
-
-def layer_norm(h, g, b, eps=1e-5):
-    mu = h.mean(axis=-1, keepdims=True)
-    return (h - mu) / np.sqrt(((h - mu) ** 2).mean(axis=-1, keepdims=True) + eps) * g + b
 
 
 # ── the decoder (float64) ────────────────────────────────────────────────────────────────────────────────────────────
@@ -222,37 +184,21 @@ class Generation:
         return ok
 
 
-def _attn(q, k, v, H, causal):
-    dh = q.shape[1] // H
-    o = np.zeros_like(q)
-    for h in range(H):
-        sl = slice(h * dh, (h + 1) * dh)
-        s = q[:, sl] @ k[:, sl].T / np.sqrt(dh)
-        if causal:
-            s = s + np.triu(np.full(s.shape, -np.inf), 1)
-        p = np.exp(s - s.max(axis=1, keepdims=True))
-        o[:, sl] = (p / p.sum(axis=1, keepdims=True)) @ v[:, sl]
-    return o
-
-
 def decoder_ref(store, enc_out, tokens):
     """Teacher-forced decoder in float64 (store: WhisperStore("decoder")): the logits of every position (T, vocab)."""
-    from perseus.examples.gpt2 import weights as GW
-    t, H = store.tensor, store.config["num_attention_heads"]
-    n = len(tokens)
-    x = t("transformer.wte.weight")[tokens] + t("transformer.wpe.weight")[:n]
+    t = store.tensor
+    x = t("transformer.wte.weight")[tokens] + t("transformer.wpe.weight")[:len(tokens)]
+    kv = cross_kv(store, enc_out)
     for b in range(store.n_layers):
-        nm = GW.block_names(b)
         p = f"transformer.h.{b}."
-        q, k, v = np.split(layer_norm(x, t(nm["ln1_w"]), t(nm["ln1_b"])) @ t(nm["qkv_w"]).T + t(nm["qkv_b"]), 3, 1)
-        x = x + _attn(q, k, v, H, True) @ t(nm["out_w"]).T + t(nm["out_b"])
-        Wx, bx = t(p + "xattn.c_attn.weight"), t(p + "xattn.c_attn.bias")
-        d = x.shape[1]
-        q = layer_norm(x, t(p + "ln_x.weight"), t(p + "ln_x.bias")) @ Wx[:d].T + bx[:d]
-        k, v = enc_out @ Wx[d:2 * d].T + bx[d:2 * d], enc_out @ Wx[2 * d:].T + bx[2 * d:]
-        x = x + _attn(q, k, v, H, False) @ t(p + "xattn.c_proj.weight").T + t(p + "xattn.c_proj.bias")
-        u = layer_norm(x, t(nm["ln2_w"]), t(nm["ln2_b"])) @ t(nm["up_w"]).T + t(nm["up_b"])
-        x = x + gelu(u) @ t(nm["down_w"]).T + t(nm["down_b"])
+
+        def cross(x, b=b, p=p):
+            d = x.shape[1]
+            q = layer_norm(x, t(p + "ln_x.weight"), t(p + "ln_x.bias")) @ t(p + "xattn.c_attn.weight")[:d].T \
+                + t(p + "xattn.c_attn.bias")[:d]
+            o = ref.attention(q, *kv[b], store.heads)
+            return x + o @ t(p + "xattn.c_proj.weight").T + t(p + "xattn.c_proj.bias")
+        x = ref.block(store, b, x, heads=store.heads, causal=True, cross=cross)
     x = layer_norm(x, t("transformer.ln_f.weight"), t("transformer.ln_f.bias"))
     return x @ t("transformer.wte.weight").T
 

@@ -2,7 +2,7 @@
 PLAN_RAISE_DELIB=1 (the deliberate-drop probe, plan/placer/planner.py), as the runtime switches that land them there:
 PF_PCMM_RAISE_OUT for the PCMM finishes (impl/pcmm.py: "linear:out:drop[:lo-hi]", the drop counted from the chain top,
 the probe's slack added to the drop the capture already has) and KV_PUSH_RAISE for the K/V push refreshes
-(impl/attention.py: "block:drop"), SM_NUM_RAISE for the softmax numerator refreshes ("block:which:drop"). Other
+(impl/attention/raises.py: "block:drop"), SM_NUM_RAISE for the softmax numerator refreshes ("block:which:drop"). Other
 deliberate refreshes the probe names are listed, not switched; with
 CCMM attention (PF_ATTN=ccmm in the environment) the qkv finishes, CCMM operands, keep their drops.
     PLAN_RAISE_DELIB=1 bash scripts/utils/rd_pass.sh PLAN > LOG 2>&1
@@ -29,7 +29,7 @@ def probe(log: str) -> dict[int, dict[str, int]]:
 
 
 def is_num(n: dict) -> bool:
-    """A softmax numerator refresh (impl/attention.py::_num_refresh): the decode softmax's real dense refresh."""
+    """A softmax numerator refresh (impl/attention/raises.py::_num_refresh): the decode softmax's real dense refresh."""
     return n["step"].endswith(".softmax") and bool((n.get("args") or {}).get("route", {}).get("real"))
 
 

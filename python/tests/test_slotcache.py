@@ -1,4 +1,4 @@
-"""The slot-vector cache (perseus/examples/gpt2/slotcache.py): a hit equals a fresh build; the configs, the
+"""The slot-vector cache (perseus/transformer/slotcache.py): a hit equals a fresh build; the configs, the
 weights, the build arguments and the builder sources are part of the key; an unreadable entry is rebuilt; the
 eviction rules keep the latest variants per family under a size cap."""
 import os
@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from perseus._paths import PKG  # noqa: E402
 
-from perseus.examples.gpt2 import slotcache  # noqa: E402
+from perseus.transformer import slotcache  # noqa: E402
 from perseus.impl.config import load_configs  # noqa: E402
 
 CFG = PKG / "configs/model/approximation/gpt2_base_n32/configs.json"

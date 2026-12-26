@@ -2,7 +2,7 @@
 import os
 
 from perseus._paths import resolve
-from perseus.examples.defaults import PLANS, WINDOWS, default_plan, default_windows
+from perseus.defaults import PLANS, WINDOWS, default_plan, default_windows
 
 
 def test_default_plans_exist():
