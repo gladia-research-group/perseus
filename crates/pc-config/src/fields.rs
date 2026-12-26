@@ -7,13 +7,13 @@ use crate::section;
 section! {
     /// `chain` (5 legacy env names).
     ChainSection "chain" {
-        #[doc = "`CHAIN`. Default None. Read at _env.py::current_chain; examples/gpt2/env.py::export_env; examples/gpt2/env.py::open_session; examples/gpt2/run_decode.py::main; examples/gpt2/run_generate.py::main; plan/contract.py::current_contract/contract_mismatches [contract]."]
+        #[doc = "`CHAIN`. Default None. Read at _env.py::current_chain; runner/env.py::export_env; examples/gpt2/env.py::open_session; examples/gpt2/run_decode.py::main; examples/gpt2/run_generate.py::main; plan/contract.py::current_contract/contract_mismatches [contract]."]
         #[doc = "Shipped plans: capture_env all 39."]
         chain: Str = "CHAIN", "None";
         #[doc = "`CKKS_COMPLEX`. Default None. Read at plan/contract.py::current_contract/contract_mismatches [contract]."]
         #[doc = "Shipped plans: capture_env all 39."]
         ckks_complex: Flag = "CKKS_COMPLEX", "None";
-        #[doc = "`COMPOSITE_DEGREE`. Default '2'. Read at impl/driver.py::ImplModel.__init__."]
+        #[doc = "`COMPOSITE_DEGREE`. Default '2'. Read at impl/driver/model.py::ImplModel.__init__."]
         #[doc = "Shipped plans: none."]
         composite_degree: Int = "COMPOSITE_DEGREE", "'2'";
         #[doc = "`LOGN`. Default None. Read at plan/contract.py::current_contract/contract_mismatches [contract]."]
@@ -34,10 +34,10 @@ section! {
         #[doc = "`BTS_ITERATIONS`. Default None. Read at plan/contract.py::current_contract/contract_mismatches [contract]."]
         #[doc = "Shipped plans: capture_env all 39."]
         bts_iterations: Int = "BTS_ITERATIONS", "None";
-        #[doc = "`BTS_MAX_INPUT_LEVEL`. Default None. Read at impl/prefill.py::LockstepOps._ceiling."]
+        #[doc = "`BTS_MAX_INPUT_LEVEL`. Default None. Read at impl/prefill/lockstep.py::LockstepOps._ceiling."]
         #[doc = "Shipped plans: runtime= 14."]
         bts_max_input_level: Int = "BTS_MAX_INPUT_LEVEL", "None";
-        #[doc = "`BTS_PRECISION`. Default '12'. Read at impl/driver.py::ImplModel.__init__."]
+        #[doc = "`BTS_PRECISION`. Default '12'. Read at impl/driver/model.py::ImplModel.__init__."]
         #[doc = "Shipped plans: none."]
         bts_precision: Int = "BTS_PRECISION", "'12'";
         #[doc = "`CORRECTION_FACTOR`. Default None. Read at plan/contract.py::current_contract/contract_mismatches [contract]."]
@@ -202,7 +202,7 @@ section! {
 section! {
     /// `host` (11 legacy env names).
     HostSection "host" {
-        #[doc = "`HF_HOME`. Default '.' / None / os.path.expanduser('~/.cache/huggingface'). Read at examples/gpt2/prefill.py::Gpt2Prefill.diag_weights; examples/gpt2/prefill.py::Gpt2Prefill.prefill_weights; examples/gpt2/slotcache.py::_cache_dir; decoder/run_decode.py::main; decoder/run_handoff.py::main; decoder/run_prefill.py::main; decoder/weights.py::LlamaWeights.__init__."]
+        #[doc = "`HF_HOME`. Default '.' / None / os.path.expanduser('~/.cache/huggingface'). Read at examples/gpt2/prefill.py::Gpt2Prefill.diag_weights; examples/gpt2/prefill.py::Gpt2Prefill.prefill_weights; transformer/slotcache.py::_cache_dir; decoder/run_decode.py::main; decoder/run_handoff.py::main; decoder/run_prefill.py::main; decoder/weights.py::LlamaWeights.__init__."]
         #[doc = "Shipped plans: none."]
         hf_home: Str = "HF_HOME", "'.' / None / os.path.expanduser('~/.cache/huggingface')";
         #[doc = "`MALLOC_ARENA_MAX`. Default (unset). Read at profile.py::SessionProfile.gpt2_decode_n32; profile.py::SessionProfile.gpt2_decode_n64."]
@@ -211,19 +211,19 @@ section! {
         #[doc = "Weight-ring frames staged ahead of the running block (pc-program `RingCfg::n_in_flight`; default 2)."]
         #[doc = "No legacy env name."]
         n_in_flight: Int = "", "(unset)";
-        #[doc = "`OMP_NUM_THREADS`. Default '1' / '16'. Read at examples/gpt2/env.py::export_env; decoder/calibrate.py::main; decoder/ref.py::main; decoder/weights.py::_build_coeff_file [setdefault]."]
+        #[doc = "`OMP_NUM_THREADS`. Default '1' / '16'. Read at runner/env.py::export_env; decoder/calibrate.py::main; decoder/ref.py::main; decoder/weights.py::_build_coeff_file [setdefault]."]
         #[doc = "Shipped plans: none."]
         omp_num_threads: Int = "OMP_NUM_THREADS", "'1' / '16'";
         #[doc = "`PERSEUS_LLAMA_CACHE`. Default None. Read at decoder/weights.py::LlamaWeights.__init__."]
         #[doc = "Shipped plans: none."]
         perseus_llama_cache: Str = "PERSEUS_LLAMA_CACHE", "None";
-        #[doc = "`PERSEUS_SLOTVEC_CACHE`. Default '1'. Read at examples/gpt2/slotcache.py::enabled."]
+        #[doc = "`PERSEUS_SLOTVEC_CACHE`. Default '1'. Read at transformer/slotcache.py::enabled."]
         #[doc = "Shipped plans: none."]
         perseus_slotvec_cache: Flag = "PERSEUS_SLOTVEC_CACHE", "'1'";
-        #[doc = "`PERSEUS_SLOTVEC_CACHE_GB`. Default '32'. Read at examples/gpt2/slotcache.py::default_rules."]
+        #[doc = "`PERSEUS_SLOTVEC_CACHE_GB`. Default '32'. Read at transformer/slotcache.py::default_rules."]
         #[doc = "Shipped plans: none."]
         perseus_slotvec_cache_gb: Float = "PERSEUS_SLOTVEC_CACHE_GB", "'32'";
-        #[doc = "`PERSEUS_SLOTVEC_CACHE_VARIANTS`. Default '2'. Read at examples/gpt2/slotcache.py::default_rules."]
+        #[doc = "`PERSEUS_SLOTVEC_CACHE_VARIANTS`. Default '2'. Read at transformer/slotcache.py::default_rules."]
         #[doc = "Shipped plans: none."]
         perseus_slotvec_cache_variants: Int = "PERSEUS_SLOTVEC_CACHE_VARIANTS", "'2'";
         #[doc = "`PYTHON`. Default $_venv / (unset) / python3. Read at examples/gpt2/make_plan.sh::(shell); plan/run_bootstrap_all_blocks.sh::(shell)."]
@@ -232,7 +232,7 @@ section! {
         #[doc = "`PYTHONPATH`. Default (unset). Read at examples/gpt2/make_plan.sh::(shell)."]
         #[doc = "Shipped plans: none."]
         pythonpath: Str = "PYTHONPATH", "(unset)";
-        #[doc = "`XDG_CACHE_HOME`. Default None. Read at examples/gpt2/slotcache.py::_cache_dir."]
+        #[doc = "`XDG_CACHE_HOME`. Default None. Read at transformer/slotcache.py::_cache_dir."]
         #[doc = "Shipped plans: none."]
         xdg_cache_home: Str = "XDG_CACHE_HOME", "None";
     }
@@ -253,19 +253,19 @@ section! {
         #[doc = "`CHEB_BSGS`. Default '1'. Read at impl/ops.py::FheOps.__init__."]
         #[doc = "Shipped plans: runtime= 14."]
         cheb_bsgs: Flag = "CHEB_BSGS", "'1'";
-        #[doc = "`CUTMAX_BTS_ITERS`. Default None. Read at examples/gpt2/head.py::cutmax_iters."]
+        #[doc = "`CUTMAX_BTS_ITERS`. Default None. Read at impl/head.py::cutmax_iters."]
         #[doc = "Shipped plans: none."]
         cutmax_bts_iters: Int = "CUTMAX_BTS_ITERS", "None";
         #[doc = "`CUTMAX_PAIR`. Default '1' / None. Read at impl/ops.py::FheOps.__init__; plan/contract.py::current_contract/contract_mismatches [contract]."]
         #[doc = "Shipped plans: capture_env 13; runtime= 13."]
         cutmax_pair: Flag = "CUTMAX_PAIR", "'1' / None";
-        #[doc = "`CUTMAX_PRECISE_SCOPED`. Default '1'. Read at examples/gpt2/head.py::cutmax_iters."]
+        #[doc = "`CUTMAX_PRECISE_SCOPED`. Default '1'. Read at impl/head.py::cutmax_iters."]
         #[doc = "Shipped plans: none."]
         cutmax_precise_scoped: Flag = "CUTMAX_PRECISE_SCOPED", "'1'";
         #[doc = "`CUTMAX_SPARSE_BTS`. Default (unset). Read at examples/gpt2/env.py::ENV; decoder/env.py::ENV."]
         #[doc = "Shipped plans: none."]
         cutmax_sparse_bts: Flag = "CUTMAX_SPARSE_BTS", "(unset)";
-        #[doc = "`CUTMAX_VEC_BTS_ITERS`. Default None. Read at examples/gpt2/head.py::cutmax_iters."]
+        #[doc = "`CUTMAX_VEC_BTS_ITERS`. Default None. Read at impl/head.py::cutmax_iters."]
         #[doc = "Shipped plans: none."]
         cutmax_vec_bts_iters: Int = "CUTMAX_VEC_BTS_ITERS", "None";
         #[doc = "`FHE_LMHEAD_CAP`. Default None. Read at plan/contract.py::current_contract/contract_mismatches [contract]."]
@@ -301,7 +301,7 @@ section! {
         #[doc = "`IMPL_DEAD_OPS`. Default '1' / None. Read at impl/ops.py::FheOps.__init__; plan/contract.py::current_contract/contract_mismatches [contract]."]
         #[doc = "Shipped plans: capture_env 13; runtime= 13."]
         impl_dead_ops: Flag = "IMPL_DEAD_OPS", "'1' / None";
-        #[doc = "`IMPL_KV_OFFLOAD`. Default '0'. Read at impl/driver.py::ImplModel.__init__."]
+        #[doc = "`IMPL_KV_OFFLOAD`. Default '0'. Read at impl/driver/model.py::ImplModel.__init__."]
         #[doc = "Shipped plans: none."]
         impl_kv_offload: Flag = "IMPL_KV_OFFLOAD", "'0'";
         #[doc = "`IMPL_MASK_SUM`. Default '0'. Read at impl/rt.py::<module>."]
@@ -319,7 +319,7 @@ section! {
         #[doc = "`IMPL_STC_FIRST_ARGMAX`. Default '1'. Read at examples/gpt2/model.py::Gpt2Model.argmax_encrypted."]
         #[doc = "Shipped plans: none."]
         impl_stc_first_argmax: Flag = "IMPL_STC_FIRST_ARGMAX", "'1'";
-        #[doc = "`IMPL_STC_FIRST_KV`. Default '1'. Read at impl/attention.py::_kv_bts_scope."]
+        #[doc = "`IMPL_STC_FIRST_KV`. Default '1'. Read at impl/attention/push.py::_kv_bts_scope."]
         #[doc = "Shipped plans: runtime= 1."]
         impl_stc_first_kv: Flag = "IMPL_STC_FIRST_KV", "'1'";
         #[doc = "`IMPL_WSUM`. Default (unset). Read at fideslib_wrapper.h weighted sum sum_i ts[i] cs[i] in one call (no graph recorded)."]
@@ -340,13 +340,13 @@ section! {
         #[doc = "`LLAMA_GQA`. Default '0' / None. Read at decoder/env.py::rot_steps; decoder/model.py::LlamaModel.__init__; plan/contract.py::current_contract/contract_mismatches [contract]."]
         #[doc = "Shipped plans: none."]
         llama_gqa: Flag = "LLAMA_GQA", "'0' / None";
-        #[doc = "`LLAMA_GQA_MERGE`. Default '1'. Read at impl/attention.py::<module>."]
+        #[doc = "`LLAMA_GQA_MERGE`. Default '1'. Read at impl/attention/grouped.py::<module>."]
         #[doc = "Shipped plans: none."]
         llama_gqa_merge: Flag = "LLAMA_GQA_MERGE", "'1'";
         #[doc = "`LLAMA_KV_LEVELS`. Default '0'. Read at decoder/run_decode.py::main.on_token."]
         #[doc = "Shipped plans: none."]
         llama_kv_levels: Flag = "LLAMA_KV_LEVELS", "'0'";
-        #[doc = "`LLAMA_LINEAR_BOTTOM`. Default '0'. Read at examples/llama/block.py::<module>."]
+        #[doc = "`LLAMA_LINEAR_BOTTOM`. Default '0'. Read at decoder/block.py::<module>."]
         #[doc = "Shipped plans: none."]
         llama_linear_bottom: Str = "LLAMA_LINEAR_BOTTOM", "'0'";
         #[doc = "`LLAMA_MODEL`. Default 'meta-llama/Llama-3.1-8B'. Read at decoder/hf.py::<module>."]
@@ -355,7 +355,7 @@ section! {
         #[doc = "`LLAMA_PACKING`. Default (unset). Read at decoder/env.py::ENV."]
         #[doc = "Shipped plans: none."]
         llama_packing: Str = "LLAMA_PACKING", "(unset)";
-        #[doc = "`LN_CHEB`. Default '1' / None. Read at examples/gpt2/ref.py::norm_ref [read via _on()]; impl/ops.py::FheOps.__init__; plan/contract.py::current_contract/contract_mismatches [contract]."]
+        #[doc = "`LN_CHEB`. Default '1' / None. Read at transformer/mirror.py::norm_ref [read via _on()]; impl/ops.py::FheOps.__init__; plan/contract.py::current_contract/contract_mismatches [contract]."]
         #[doc = "Shipped plans: capture_env 15; runtime= 15."]
         ln_cheb: Flag = "LN_CHEB", "'1' / None";
         #[doc = "`MAGTAPE_BATCH`. Default '1'. Read at impl/magtape.py::Tape.__init__."]
@@ -370,7 +370,7 @@ section! {
         #[doc = "`QKV_LANES`. Default '1'. Read at impl/ops.py::FheOps.__init__."]
         #[doc = "Shipped plans: runtime= 14."]
         qkv_lanes: Flag = "QKV_LANES", "'1'";
-        #[doc = "`SM_CHEB_GS`. Default '0' / None. Read at examples/gpt2/ref.py::softmax_ref; impl/ops.py::FheOps.__init__; plan/contract.py::current_contract/contract_mismatches [contract]."]
+        #[doc = "`SM_CHEB_GS`. Default '0' / None. Read at transformer/mirror.py::softmax_ref; impl/ops.py::FheOps.__init__; plan/contract.py::current_contract/contract_mismatches [contract]."]
         #[doc = "Shipped plans: capture_env 4; runtime= 3."]
         sm_cheb_gs: Flag = "SM_CHEB_GS", "'0' / None";
         #[doc = "`SM_DEN_RECIP`. Default '1' / None. Read at impl/ops.py::FheOps.__init__; plan/contract.py::current_contract/contract_mismatches [contract]."]
@@ -379,7 +379,7 @@ section! {
         #[doc = "`SM_FOLD`. Default '1' / None. Read at impl/ops.py::FheOps.__init__; plan/contract.py::current_contract/contract_mismatches [contract]."]
         #[doc = "Shipped plans: capture_env 14; runtime= 14."]
         sm_fold: Flag = "SM_FOLD", "'1' / None";
-        #[doc = "`SM_GS_FIRST`. Default '1' / None. Read at examples/gpt2/ref.py::softmax_ref [read via _on()]; impl/ops.py::FheOps.__init__; plan/contract.py::current_contract/contract_mismatches [contract]."]
+        #[doc = "`SM_GS_FIRST`. Default '1' / None. Read at transformer/mirror.py::softmax_ref [read via _on()]; impl/ops.py::FheOps.__init__; plan/contract.py::current_contract/contract_mismatches [contract]."]
         #[doc = "Shipped plans: capture_env 15; runtime= 15."]
         sm_gs_first: Flag = "SM_GS_FIRST", "'1' / None";
         #[doc = "`SM_HRS_CLEANSE`. Default '0'. Read at impl/ops.py::FheOps.__init__."]
@@ -391,7 +391,7 @@ section! {
         #[doc = "`SM_PERIODIC`. Default '1' / None. Read at impl/ops.py::FheOps.__init__; plan/contract.py::current_contract/contract_mismatches [contract]."]
         #[doc = "Shipped plans: capture_env 14; runtime= 14."]
         sm_periodic: Int = "SM_PERIODIC", "'1' / None";
-        #[doc = "`SM_ROUTE_AHEAD`. Default '0'. Read at impl/driver.py::ImplModel.ensure_routes."]
+        #[doc = "`SM_ROUTE_AHEAD`. Default '0'. Read at impl/driver/model.py::ImplModel.ensure_routes."]
         #[doc = "Shipped plans: none."]
         sm_route_ahead: Int = "SM_ROUTE_AHEAD", "'0'";
     } subs {
@@ -409,16 +409,16 @@ section! {
         #[doc = "`PF_ATTN`. Default ''. Read at decoder/run_prefill.py::main; impl/ccmm.py::enabled."]
         #[doc = "Shipped plans: runtime= 1."]
         attn: Str = "PF_ATTN", "''";
-        #[doc = "`PF_ATTN_BSGS`. Default '0'. Read at impl/prefill.py::<module>."]
+        #[doc = "`PF_ATTN_BSGS`. Default '0'. Read at impl/prefill/switches.py::<module>."]
         #[doc = "Shipped plans: runtime= 2."]
         attn_bsgs: Flag = "PF_ATTN_BSGS", "'0'";
-        #[doc = "`PF_ATTN_PACK`. Default '0'. Read at impl/prefill.py::<module>."]
+        #[doc = "`PF_ATTN_PACK`. Default '0'. Read at impl/prefill/switches.py::<module>."]
         #[doc = "Shipped plans: runtime= 9."]
         attn_pack: Int = "PF_ATTN_PACK", "'0'";
-        #[doc = "`PF_ATTN_PAIR`. Default '1'. Read at impl/prefill.py::<module>."]
+        #[doc = "`PF_ATTN_PAIR`. Default '1'. Read at impl/prefill/switches.py::<module>."]
         #[doc = "Shipped plans: none."]
         attn_pair: Flag = "PF_ATTN_PAIR", "'1'";
-        #[doc = "`PF_ATTN_WROT`. Default '0'. Read at impl/prefill.py::<module>."]
+        #[doc = "`PF_ATTN_WROT`. Default '0'. Read at impl/prefill/switches.py::<module>."]
         #[doc = "Shipped plans: runtime= 1."]
         attn_wrot: Int = "PF_ATTN_WROT", "'0'";
         #[doc = "`PF_CCMM_CAP`. Default '0'. Read at impl/ccmm.py::Ccmm.__init__."]
@@ -472,16 +472,16 @@ section! {
         #[doc = "`PF_CHEB_LEAF_NATIVE`. Default '0'. Read at impl/poly.py::<module>."]
         #[doc = "Shipped plans: none."]
         cheb_leaf_native: Flag = "PF_CHEB_LEAF_NATIVE", "'0'";
-        #[doc = "`PF_EVICT_ALL_BELOW_GB`. Default '4'. Read at impl/prefill.py::<module>."]
+        #[doc = "`PF_EVICT_ALL_BELOW_GB`. Default '4'. Read at impl/prefill/evict.py::<module>."]
         #[doc = "Shipped plans: none."]
         evict_all_below_gb: Float = "PF_EVICT_ALL_BELOW_GB", "'4'";
-        #[doc = "`PF_EVICT_BELOW_GB`. Default '12'. Read at impl/prefill.py::<module>."]
+        #[doc = "`PF_EVICT_BELOW_GB`. Default '12'. Read at impl/prefill/evict.py::<module>."]
         #[doc = "Shipped plans: none."]
         evict_below_gb: Float = "PF_EVICT_BELOW_GB", "'12'";
-        #[doc = "`PF_EVICT_MASKS`. Default '1'. Read at impl/prefill.py::<module>."]
+        #[doc = "`PF_EVICT_MASKS`. Default '1'. Read at impl/prefill/evict.py::<module>."]
         #[doc = "Shipped plans: none."]
         evict_masks: Flag = "PF_EVICT_MASKS", "'1'";
-        #[doc = "`PF_EVICT_UNUSED`. Default '1'. Read at impl/prefill.py::<module>."]
+        #[doc = "`PF_EVICT_UNUSED`. Default '1'. Read at impl/prefill/evict.py::<module>."]
         #[doc = "Shipped plans: none."]
         evict_unused: Flag = "PF_EVICT_UNUSED", "'1'";
         #[doc = "`PF_FINISH_GRAPH`. Default '0'. Read at impl/pcmm.py::(module)."]
@@ -490,7 +490,7 @@ section! {
         #[doc = "`PF_GELU_JOINT`. Default '0'. Read at examples/gpt2/prefill.py::<module>; decoder/prefill.py::<module>."]
         #[doc = "Shipped plans: runtime= 7."]
         gelu_joint: Flag = "PF_GELU_JOINT", "'0'";
-        #[doc = "`PF_GLU_LEAN`. Default '0'. Read at decoder/prefill.py::<module>; impl/prefill.py::<module>."]
+        #[doc = "`PF_GLU_LEAN`. Default '0'. Read at decoder/prefill.py::<module>; impl/prefill/activation.py::<module>."]
         #[doc = "Shipped plans: none."]
         glu_lean: Flag = "PF_GLU_LEAN", "'0'";
         #[doc = "`PF_GLU_XU`. Default '0'. Read at decoder/prefill.py::<module>."]
@@ -499,13 +499,13 @@ section! {
         #[doc = "`PF_GQA`. Default ''. Read at decoder/prefill.py::LlamaPrefill.blocks."]
         #[doc = "Shipped plans: runtime= 3."]
         gqa: Flag = "PF_GQA", "''";
-        #[doc = "`PF_JOINT_FORCE`. Default '0'. Read at impl/prefill.py::<module>."]
+        #[doc = "`PF_JOINT_FORCE`. Default '0'. Read at impl/prefill/switches.py::<module>."]
         #[doc = "Shipped plans: runtime= 7."]
         joint_force: Flag = "PF_JOINT_FORCE", "'0'";
-        #[doc = "`PF_KV_SHARE`. Default '0'. Read at impl/prefill.py::<module>."]
+        #[doc = "`PF_KV_SHARE`. Default '0'. Read at impl/prefill/switches.py::<module>."]
         #[doc = "Shipped plans: runtime= 2."]
         kv_share: Flag = "PF_KV_SHARE", "'0'";
-        #[doc = "`PF_LANE_HOIST`. Default '0'. Read at impl/prefill.py::<module>."]
+        #[doc = "`PF_LANE_HOIST`. Default '0'. Read at impl/prefill/switches.py::<module>."]
         #[doc = "Shipped plans: none."]
         lane_hoist: Int = "PF_LANE_HOIST", "'0'";
         #[doc = "`PF_LAST_QUERY`. Default '0'. Read at examples/gpt2/prefill.py::<module>."]
@@ -520,7 +520,7 @@ section! {
         #[doc = "`PF_LOCKSTEP`. Default '0'. Read at examples/gpt2/prefill.py::<module>."]
         #[doc = "Shipped plans: none."]
         lockstep: Flag = "PF_LOCKSTEP", "'0'";
-        #[doc = "`PF_LOCKSTEP_TOP`. Default None. Read at impl/prefill.py::LockstepOps._ceiling."]
+        #[doc = "`PF_LOCKSTEP_TOP`. Default None. Read at impl/prefill/lockstep.py::LockstepOps._ceiling."]
         #[doc = "Shipped plans: none."]
         lockstep_top: Int = "PF_LOCKSTEP_TOP", "None";
         #[doc = "`PF_MASK_HOST_CACHE`. Default (unset). Read at inference.h: evicted mask encodes kept in pinned host memory (reloaded by H2D)."]
@@ -595,10 +595,10 @@ section! {
         #[doc = "`PF_PCMM_RAISE_OUT`. Default ''. Read at impl/pcmm.py::(module): linear:output:drop[:lo-hi]."]
         #[doc = "Shipped plans: none."]
         pcmm_raise_out: List = "PF_PCMM_RAISE_OUT", "''";
-        #[doc = "`KV_PUSH_RAISE`. Default ''. Read at impl/attention.py::(module): block:drop of the K/V push refreshes."]
+        #[doc = "`KV_PUSH_RAISE`. Default ''. Read at impl/attention/raises.py::(module): block:drop of the K/V push refreshes."]
         #[doc = "Shipped plans: none."]
         kv_push_raise: List = "KV_PUSH_RAISE", "''";
-        #[doc = "`SM_NUM_RAISE`. Default ''. Read at impl/attention.py::_num_raise: block:which:drop of the softmax numerator refreshes."]
+        #[doc = "`SM_NUM_RAISE`. Default ''. Read at impl/attention/raises.py::_num_raise: block:which:drop of the softmax numerator refreshes."]
         #[doc = "Shipped plans: none."]
         sm_num_raise: List = "SM_NUM_RAISE", "''";
         #[doc = "`PF_PCMM_RAISE_UP`. Default '' / None. Read at impl/pcmm.py::(module)."]
@@ -613,16 +613,16 @@ section! {
         #[doc = "`PF_PCMM_WBITS`. Default '16'. Read at impl/pcmm.py::weight_bits."]
         #[doc = "Shipped plans: runtime= 5."]
         pcmm_wbits: Int = "PF_PCMM_WBITS", "'16'";
-        #[doc = "`PF_POOL_TRIM`. Default '1'. Read at impl/prefill.py::<module>."]
+        #[doc = "`PF_POOL_TRIM`. Default '1'. Read at impl/prefill/evict.py::<module>."]
         #[doc = "Shipped plans: none."]
         pool_trim: Flag = "PF_POOL_TRIM", "'1'";
-        #[doc = "`PF_POOL_TRIM_BELOW_GB`. Default '1e9'. Read at impl/prefill.py::(module)."]
+        #[doc = "`PF_POOL_TRIM_BELOW_GB`. Default '1e9'. Read at impl/prefill/evict.py::(module)."]
         #[doc = "Shipped plans: none."]
         pool_trim_below_gb: Float = "PF_POOL_TRIM_BELOW_GB", "'1e9'";
-        #[doc = "`PF_POOL_TRIM_EVERY`. Default '1'. Read at impl/prefill.py::(module)."]
+        #[doc = "`PF_POOL_TRIM_EVERY`. Default '1'. Read at impl/prefill/evict.py::(module)."]
         #[doc = "Shipped plans: none."]
         pool_trim_every: Int = "PF_POOL_TRIM_EVERY", "'1'";
-        #[doc = "`PF_PRE_PERIODIC`. Default '0'. Read at impl/prefill.py::<module>."]
+        #[doc = "`PF_PRE_PERIODIC`. Default '0'. Read at impl/prefill/switches.py::<module>."]
         #[doc = "Shipped plans: none."]
         pre_periodic: Flag = "PF_PRE_PERIODIC", "'0'";
         #[doc = "`PF_ROT_PRUNE`. Default '1'. Read at examples/gpt2/run_prefill.py::main; decoder/run_prefill.py::main."]
@@ -631,25 +631,25 @@ section! {
         #[doc = "`PF_QKV_PACK`. Default '0'. Read at examples/gpt2/prefill.py::<module>."]
         #[doc = "Shipped plans: none."]
         qkv_pack: Flag = "PF_QKV_PACK", "'0'";
-        #[doc = "`PF_SM_HPACK`. Default '0'. Read at impl/prefill.py::<module>."]
+        #[doc = "`PF_SM_HPACK`. Default '0'. Read at impl/prefill/switches.py::<module>."]
         #[doc = "Shipped plans: runtime= 2."]
         sm_hpack: Flag = "PF_SM_HPACK", "'0'";
-        #[doc = "`PF_SILU_SINGLE`. Default '0'. Read at impl/prefill.py::<module>."]
+        #[doc = "`PF_SILU_SINGLE`. Default '0'. Read at impl/prefill/activation.py::<module>."]
         #[doc = "Shipped plans: none."]
         silu_single: Flag = "PF_SILU_SINGLE", "'0'";
-        #[doc = "`PF_SILU_SINGLE_ABS`. Default '0'. Read at impl/prefill.py::<module>."]
+        #[doc = "`PF_SILU_SINGLE_ABS`. Default '0'. Read at impl/prefill/activation.py::<module>."]
         #[doc = "Shipped plans: none."]
         silu_single_abs: Float = "PF_SILU_SINGLE_ABS", "'0'";
-        #[doc = "`PF_SILU_SINGLE_DEGS`. Default '63,95,127'. Read at impl/prefill.py::<module>."]
+        #[doc = "`PF_SILU_SINGLE_DEGS`. Default '63,95,127'. Read at impl/prefill/activation.py::<module>."]
         #[doc = "Shipped plans: none."]
         silu_single_degs: List = "PF_SILU_SINGLE_DEGS", "'63,95,127'";
-        #[doc = "`PF_SILU_SINGLE_EPS`. Default '1e-8'. Read at impl/prefill.py::<module>."]
+        #[doc = "`PF_SILU_SINGLE_EPS`. Default '1e-8'. Read at impl/prefill/activation.py::<module>."]
         #[doc = "Shipped plans: none."]
         silu_single_eps: Float = "PF_SILU_SINGLE_EPS", "'1e-8'";
-        #[doc = "`PF_SILU_SINGLE_ERR`. Default '0'. Read at impl/prefill.py::(module)."]
+        #[doc = "`PF_SILU_SINGLE_ERR`. Default '0'. Read at impl/prefill/activation.py::(module)."]
         #[doc = "Shipped plans: runtime= pr2,pr9."]
         silu_single_err: Float = "PF_SILU_SINGLE_ERR", "'0'";
-        #[doc = "`PF_SILU_SINGLE_TOL`. Default '2'. Read at impl/prefill.py::<module>."]
+        #[doc = "`PF_SILU_SINGLE_TOL`. Default '2'. Read at impl/prefill/activation.py::<module>."]
         #[doc = "Shipped plans: none."]
         silu_single_tol: Float = "PF_SILU_SINGLE_TOL", "'2'";
         #[doc = "`PF_SINC_A2`. Default '0'. Read at impl/sinc.py::<module>."]
@@ -661,7 +661,7 @@ section! {
         #[doc = "`PF_SM_EXP_EPS`. Default '0'. Read at impl/ccmm_paged.py::(module)."]
         #[doc = "Shipped plans: runtime= llama128."]
         sm_exp_eps: Float = "PF_SM_EXP_EPS", "'0'";
-        #[doc = "`PF_SM_JOINT`. Default '0'. Read at impl/prefill.py::<module>."]
+        #[doc = "`PF_SM_JOINT`. Default '0'. Read at impl/prefill/switches.py::<module>."]
         #[doc = "Shipped plans: runtime= 1."]
         sm_joint: Flag = "PF_SM_JOINT", "'0'";
         #[doc = "`PF_SM_META_CACHE`. Default '0'. Read at impl/ccmm_paged.py::(module)."]
@@ -769,7 +769,7 @@ section! {
         #[doc = "`FHE_GRAPH_CAPTURE_TOKEN`. Default '1'. Read at decoder/run_decode.py::main [setdefault]; decoder/run_prefill.py::main [setdefault]."]
         #[doc = "Shipped plans: none."]
         fhe_graph_capture_token: Str = "FHE_GRAPH_CAPTURE_TOKEN", "'1'";
-        #[doc = "`FHE_GRAPH_DIR`. Default (required) / None. Read at impl/driver.py::ImplModel.enter_stage; impl/fakecap.py::CapCore.begin_subgraph_capture; impl/fakecap.py::CapCore.end_subgraph_capture."]
+        #[doc = "`FHE_GRAPH_DIR`. Default (required) / None. Read at impl/driver/model.py::ImplModel.enter_stage; impl/fakecap.py::CapCore.begin_subgraph_capture; impl/fakecap.py::CapCore.end_subgraph_capture."]
         #[doc = "Shipped plans: none."]
         fhe_graph_dir: Str = "FHE_GRAPH_DIR", "(required) / None";
         #[doc = "`GEN_PROMPT`. Default '1'. Read at examples/gpt2/run_generate.py::main."]
@@ -861,7 +861,7 @@ section! {
         #[doc = "`PF_CCMM_VERIFY`. Default None. Read at impl/ccmm.py::Ccmm.apply."]
         #[doc = "Shipped plans: none."]
         pf_ccmm_verify: Flag = "PF_CCMM_VERIFY", "None";
-        #[doc = "`PF_DEBUG`. Default None. Read at impl/prefill.py::<module>."]
+        #[doc = "`PF_DEBUG`. Default None. Read at impl/prefill/softmax.py::<module>."]
         #[doc = "Shipped plans: none."]
         pf_debug: Flag = "PF_DEBUG", "None";
         #[doc = "`PF_FUSE_PROBE`. Default ''. Read at impl/pcmm.py::(module); impl/ccmm.py::(module)."]

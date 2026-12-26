@@ -187,8 +187,12 @@ GPU.
   - `plan/` the planner, which reads a recorded forward pass, simulates how levels are spent,
     places the bootstraps and picks each one's type. It also holds our ports of the DaCapo,
     Orion and Fhelipe planners.
-  - `examples/{gpt2,llama,bert,vit,resnet,sana}/` the models on `perseus.impl`, with their runners
-    and planning scripts (`make_plan.sh`); `defaults.py` the plan each runs by default.
+  - `transformer/`, `convnet/`, `dit/`, `runner/` the code the models share: transformer blocks,
+    convolutional networks, diffusion transformers, and the planned runs.
+  - `decoder/` Llama and Gemma; `examples/{gpt2,bert,vit,whisper,resnet,resnet18,sana}/` the other
+    models, with their runners and planning scripts (`make_plan.sh`); `defaults.py` the plan each
+    runs by default.
+  - `compat/` the import paths of earlier versions.
   - `calibrate/`, `export.py`, `hub.py` the fitting of the polynomial approximations, the export
     of HuggingFace weights, the model download.
   - `client/`, `serve/` the client that holds the secret key and the server that runs on its key bundle.
@@ -266,8 +270,8 @@ step needs and its weights; `python/perseus/impl/__init__.py` describes the modu
 
 The complete sequence for GPT-2 on the 32-bit parameters, from the weights to an encrypted run.
 Llama-3 follows the same steps with `python/perseus/decoder/make_plan.sh`. The BERT and ViT
-plans ship ready to run. Every file a step produces is already in the repository, so any step can
-be skipped.
+plans ship ready to run. The recordings, the plans and the fitted configs of GPT-2 are already in
+the repository, so steps 2 and 3 can be skipped.
 
 ### 0. Install
 
@@ -287,7 +291,7 @@ uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -e ".[hf
 .venv/bin/maturin develop --release              # builds the runtime and installs perseus._pc
 ```
 
-The planner, the weight export and the approximation fitting run without the extension.
+The weight export and the approximation fitting run without the extension.
 `scripts/local_env.sh` sets where the data lives, and a variable you export yourself always wins.
 
 | variable | what it points at | default |
@@ -303,6 +307,7 @@ typed configuration (`perseus._pc.Config`).
 
 ```bash
 .venv/bin/perseus-export --model openai-community/gpt2 --out .cache/models/openai-community/gpt2
+mkdir -p .cache/pools
 .venv/bin/python -c 'import numpy as np; from omegaconf import OmegaConf; from perseus.calibrate import data; \
     np.save(".cache/pools/openwebtext_gpt2.npy", np.asarray(data.load_token_pool("openai-community/gpt2", \
     OmegaConf.load("python/perseus/configs/dataset/openwebtext.yaml"))))'
@@ -352,7 +357,7 @@ directory's `PLAN_CMD.txt` holds its recipe, and `make_plans.sh` replays them.
 
 ```bash
 bash scripts/make_plans.sh gpt2_decode                # the GPT-2 decode plan
-bash scripts/make_plans.sh                            # every plan in the repository
+bash scripts/make_plans.sh                            # every plan whose recording is in the repository
 ```
 
 `python -m perseus.plan --help` lists the planner's options, among them the safety margin on

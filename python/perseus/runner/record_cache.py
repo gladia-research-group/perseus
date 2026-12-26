@@ -14,7 +14,8 @@ import time
 import numpy as np
 
 # switches that change how a record runs, not what it records
-_KEY_SKIP = {"PERSEUS_RECORD_WORKERS", "PERSEUS_T2I_THREADS", "PERSEUS_T2I_PLANS", "CUDA_VISIBLE_DEVICES",
+_KEY_SKIP = {"HF_HUB_DISABLE_PROGRESS_BARS", "PERSEUS_RECORD_WORKERS",
+             "PERSEUS_T2I_THREADS", "PERSEUS_T2I_PLANS", "CUDA_VISIBLE_DEVICES",
              "OMP_NUM_THREADS", "PC_WORK_DIR", "PC_STAGE_TIMES", "PC_REPLICA_LOG", "PC_REPLICA_DUMP", "PC_REMOTE_DEVICE",
              "PC_REMOTE_CHECK", "PC_REPLICA_CHECK", "PC_PER_INPUT_FAR", "PC_PT_MIRROR_ASYNC", "PC_ISSUE_ORDER"}
 
@@ -33,13 +34,13 @@ def _env_value(v):
 
 def record_key(n_stages, files=()):
     """What a record is a function of: the perseus package's Python and its runtime build, every environment switch
-    the package reads (by name, or by the SANA_ / PF_ / FIDESLIB_ / PC_ / PLAN_ / FAKECAP_ / CKKS_ prefixes), the
+    the package names (or with the SANA_ / PF_ / FIDESLIB_ / PC_ / PLAN_ / FAKECAP_ / CKKS_ prefixes), the
     `files` (configs, PCMM calibration, the prompt's dumps) and the stage count."""
     import perseus
     pkg = os.path.dirname(os.path.abspath(perseus.__file__))
     h = hashlib.blake2b(digest_size=16)
     names = set()
-    pat = re.compile(r"""(?:environ(?:\.get)?\(|environ\[|getenv\()\s*["']([A-Z][A-Z0-9_]+)["']""")
+    pat = re.compile(r"""(?:environ(?:\.get)?\(|environ\[|getenv\()\s*["']([A-Z][A-Z0-9_]+)["']|["']([A-Z][A-Z0-9]*_[A-Z0-9_]+)["']""")
     for root, dirs, fs in os.walk(pkg):
         dirs[:] = sorted(x for x in dirs if x != "__pycache__")
         for f in sorted(fs):
@@ -49,7 +50,7 @@ def record_key(n_stages, files=()):
                     b = fh.read()
                 h.update(os.path.relpath(p, pkg).encode() + hashlib.blake2b(b, digest_size=16).digest())
                 if f.endswith(".py"):
-                    names.update(pat.findall(b.decode("utf-8", "replace")))
+                    names.update(x or y for x, y in pat.findall(b.decode("utf-8", "replace")))
     pre = ("SANA_", "PF_", "FIDESLIB_", "PC_", "PLAN_", "FAKECAP_", "CKKS_")
     env = sorted((k, _env_value(v)) for k, v in os.environ.items()
                  if (k in names or k.startswith(pre)) and k not in _KEY_SKIP)

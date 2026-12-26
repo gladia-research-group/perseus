@@ -97,5 +97,10 @@ def main(argv=None):
     print(f"[write] {a.config}")
 
 
+from perseus.compat import moved  # noqa: E402  (earlier names)
+
+__getattr__ = moved(__name__)
+
+
 if __name__ == "__main__":
     main()

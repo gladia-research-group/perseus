@@ -20,6 +20,7 @@ else
     mapfile -t dirs < <(cd bootstrap_placements && find . -name PLAN_CMD.txt -printf '%h\n' | sed 's#^\./##' | sort)
 fi
 
+missing=0
 for d in "${dirs[@]}"; do
     cmd="bootstrap_placements/$d/PLAN_CMD.txt"
     [ -f "$cmd" ] || { echo "no $cmd"; exit 1; }
@@ -27,6 +28,11 @@ for d in "${dirs[@]}"; do
     tool=$(sed -n 's/^tool=\([^ ]*\).*/\1/p' "$cmd")
     # plans made before the decoder left examples/llama name its old path
     tool=${tool/#python\/perseus\/examples\/llama\/make_plan.sh/python\/perseus\/decoder\/make_plan.sh}
+    if [ ! -e "$graph" ]; then              # recorded on another machine: nothing to plan from
+        echo "$d: skipped, its recording ${graph:-(none named)} is not in the repository"
+        [ $# -eq 0 ] || missing=1
+        continue
+    fi
     recipe=$(sed -n 's/^recipe=//p' "$cmd")
     route=$(sed -n 's/^route=//p' "$cmd")
     # a decoder plan's model (python/perseus/decoder/arch.py MODELS): its layout sizes the sparse routes
@@ -56,3 +62,4 @@ for d in "${dirs[@]}"; do
     fi
     echo "$d: $(tail -n 1 "$log")"
 done
+exit $missing

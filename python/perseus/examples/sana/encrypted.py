@@ -90,6 +90,9 @@ class Encrypted:
                 run.record()
         else:
             files = [hf.data(a.configs), hf.scratch(a.dumps, f"p{a.prompt}.npz")]
+            recipe = os.path.join(a.plan, "PLAN_CMD.txt")          # its runtime= line
+            if os.path.isfile(recipe):
+                files.append(recipe)
             if switch("PF_PCMM_CALIB_IN"):
                 files.append(os.environ["PF_PCMM_CALIB_IN"])
             self.record_files = files

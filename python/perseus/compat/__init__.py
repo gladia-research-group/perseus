@@ -1,16 +1,14 @@
 """The paths and names of earlier versions: every module, function and constant that was public before keeps working.
 
 `MODULES`: a module that moved as a whole, {old: new}; the old path is the new module itself. `NAMES`: {old module: {new
-module: the names now there}}, for a module that was split. Code that was rewritten keeps its old names and arguments in
-this package's modules, on the new code. Nothing here is imported before an old path is used.
+module: the names now there}}, for a module that was split; `HOMES`: where its code is. Code that was rewritten keeps its
+old names and arguments in this package's modules, on the new code. Nothing here is imported before an old path is used.
 
-`install` (perseus/__init__.py) serves the modules that are gone; a module that is still there ends with
+perseus/__init__.py finds the modules that are gone, `Loader` fills them; a module that is still there ends with
 `__getattr__ = moved(__name__)`. python/tests/test_compat_cpu.py holds the full list of the old names."""
 from __future__ import annotations
 
 import importlib
-import importlib.abc
-import importlib.util
 import sys
 import types
 
@@ -299,7 +297,102 @@ NAMES = {
         "runner.token_decode": "PRESET",
     },
 }
-PACKAGES = ("examples.llama",)      # packages that are gone and held nothing themselves
+# {old module: the modules its code is in now}: what a name set on the old module has to reach. A module that became a
+# package is not listed: its own modules are.
+HOMES = {
+    "examples.bert.model": "compat.bert transformer.whole_input",
+    "examples.bert.planned": "compat.bert",
+    "examples.bert.run_bert": "runner.whole_input",
+    "examples.gpt2.model": "transformer.decode transformer.report",
+    "examples.gpt2.prefill": "compat.gpt2 transformer.dense transformer.linears transformer.report transformer.whole_input",
+    "examples.gpt2.run_generate": "transformer.generate",
+    "examples.gpt2.weights": "transformer.weights",
+    "examples.resnet.batch": "compat.resnet",
+    "examples.resnet.even_relu": "compat.resnet",
+    "examples.resnet.fit_relu": "compat.resnet",
+    "examples.resnet.impl": "compat.resnet_driver convnet.driver",
+    "examples.resnet.model": "compat.resnet",
+    "examples.resnet.mux": "compat.resnet convnet.layouts.mux convnet.maps.gapped",
+    "examples.resnet.run": "compat.resnet",
+    "examples.resnet.weights": "compat.resnet",
+    "examples.resnet18.impl": "compat.resnet_driver",
+    "examples.resnet18.lowdepth": "compat.resnet18",
+    "examples.resnet18.model": "compat.resnet18",
+    "examples.resnet18.run": "compat.resnet18",
+    "examples.resnet18.weights": "compat.resnet18",
+    "examples.sana.cli": "examples.sana.encrypted examples.sana.image examples.sana.plans",
+    "examples.sana.fit": "compat.sana_fit dit.fits",
+    "examples.sana.fold": "compat.sana_fold dit.hidden",
+    "examples.sana.impl": "compat.sana dit.linear examples.sana.model",
+    "examples.sana.kernels": 
+        "compat.sana dit.cross_attention dit.depthwise dit.in_head dit.linear dit.linear_attention dit.packed "
+        "dit.refresh",
+    "examples.sana.layout": "compat.sana dit.layout",
+    "examples.sana.mirror_run": "compat.sana_mirror",
+    "examples.sana.model": "compat.sana",
+    "examples.sana.nl": "compat.sana dit.nonlinear dit.refresh",
+    "examples.sana.planned": "decoder.planned runner.device_run runner.record_cache runner.stages",
+    "examples.sana.run": "examples.sana.twin",
+    "examples.sana.text": "compat.sana dit.softmax dit.text_rows",
+    "examples.vit.planned": "compat.vit",
+    "examples.vit.prefill": "compat.vit transformer.blocks transformer.whole_input",
+    "examples.vit.refit_norm": "transformer.norm_fit",
+    "examples.vit.weights": "compat.references",
+    "examples.whisper.encoder": "compat.whisper",
+    "examples.whisper.run_asr": "examples.whisper.handoff",
+    "examples.whisper.run_encoder": "examples.whisper.handoff",
+    "impl.mconv": 
+        "convnet.maps.copies convnet.maps.geometry convnet.maps.linear convnet.maps.multiplexed "
+        "convnet.maps.pairs convnet.maps.stream",
+    "serve.gpt2_decode": "runner.token_decode",
+}
+# {old module: the modules (name=module) and classes (name=module:class) it had imported and no longer does}
+IMPORTED = {
+    "examples.bert.model": "BL=perseus.impl.blocked W=perseus.examples.gpt2.weights np=numpy time=time",
+    "examples.gpt2.model": "W=perseus.examples.gpt2.weights np=numpy slotcache=perseus.examples.gpt2.slotcache time=time",
+    "examples.gpt2.prefill": "Path=pathlib:Path copy=copy dataclasses=dataclasses os=os time=time",
+    "examples.gpt2.run_generate": "json=json",
+    "examples.gpt2.weights": "dataclasses=dataclasses json=json np=numpy zipfile=zipfile",
+    "examples.resnet.batch": "R=perseus.examples.resnet.weights np=numpy",
+    "examples.resnet.even_relu": "json=json np=numpy",
+    "examples.resnet.impl": "np=numpy",
+    "examples.resnet.model": "R=perseus.examples.resnet.weights contextlib=contextlib np=numpy",
+    "examples.resnet.mux": "R=perseus.examples.resnet.weights np=numpy",
+    "examples.resnet18.impl": "np=numpy time=time",
+    "examples.resnet18.lowdepth": "R=perseus.examples.resnet18.weights json=json os=os",
+    "examples.resnet18.model": "R=perseus.examples.resnet18.weights contextlib=contextlib np=numpy os=os",
+    "examples.resnet18.run": "collections=collections",
+    "examples.sana.cli": "json=json math=math",
+    "examples.sana.fit": "sys=sys",
+    "examples.sana.fold": "L=perseus.examples.sana.layout np=numpy",
+    "examples.sana.impl": "FD=perseus.examples.sana.fold KN=perseus.examples.sana.kernels math=math",
+    "examples.sana.kernels": "np=numpy zlib=zlib",
+    "examples.sana.layout": "np=numpy",
+    "examples.sana.mirror_run": 
+        "KN=perseus.examples.sana.kernels L=perseus.examples.sana.layout M=perseus.examples.sana.model "
+        "R=perseus.examples.sana.ref argparse=argparse contextlib=contextlib hf=perseus.examples.sana.hf "
+        "json=json np=numpy time=time types=types",
+    "examples.sana.model": "KN=perseus.examples.sana.kernels",
+    "examples.sana.nl": "np=numpy os=os",
+    "examples.sana.planned": "hashlib=hashlib json=json np=numpy os=os time=time",
+    "examples.sana.text": "KN=perseus.examples.sana.kernels",
+    "examples.vit.planned": "np=numpy",
+    "examples.vit.prefill": "BL=perseus.impl.blocked V=perseus.examples.vit.weights np=numpy",
+    "examples.vit.refit_norm": "importlib=importlib",
+    "examples.vit.weights": "json=json os=os types=types",
+    "examples.whisper.decoder": "GW=perseus.examples.gpt2.weights",
+    "examples.whisper.encoder": "BL=perseus.impl.blocked GW=perseus.examples.gpt2.weights",
+    "impl.attention": 
+        "contextlib=contextlib kv_homes=perseus.impl.kv_homes math=math np=numpy os=os re=re "
+        "smcheb=perseus.impl.smcheb",
+    "impl.driver": 
+        "collections=collections functools=functools json=json kv_homes=perseus.impl.kv_homes np=numpy os=os "
+        "resource=resource settings=perseus.settings shutil=shutil threading=threading time=time",
+    "impl.mconv": "cached_property=functools:cached_property dataclasses=dataclasses np=numpy",
+    "impl.prefill": 
+        "dataclasses=dataclasses math=math np=numpy os=os settings=perseus.settings "
+        "smcheb=perseus.impl.smcheb",
+}
 
 
 def _table(name):
@@ -307,34 +400,116 @@ def _table(name):
     return {k: "perseus." + new for new, names in NAMES.get(name.removeprefix("perseus."), {}).items() for k in names.split()}
 
 
+def _imported(name):
+    """{name: where} of what an old module had imported."""
+    return dict(x.split("=") for x in IMPORTED.get(name.removeprefix("perseus."), "").split())
+
+
+def _homes(module):
+    """The modules that hold an old module's code, imported."""
+    if "__path__" in vars(module):
+        import pkgutil
+        names = [i.name for i in pkgutil.iter_modules(module.__path__, module.__name__ + ".")]
+    else:
+        names = ["perseus." + n for n in HOMES.get(module.__name__.removeprefix("perseus."), "").split()]
+    return [importlib.import_module(n) for n in names]
+
+
+def _holders(module, attr, old):
+    """The modules in which `attr` is `old`, the value the old module shows: its homes; and for a name that came from one of
+    them, not from elsewhere, the modules beside that one which import it."""
+    homes = _homes(module)
+    new = _table(module.__name__).get(attr, "")
+    if new in [m.__name__ for m in homes]:
+        beside = new.rpartition(".")[0] + "."
+        homes += [m for n, m in list(sys.modules.items()) if n.startswith(beside) and m not in homes and m is not module]
+    return [m for m in homes if vars(m).get(attr, _set) is old]
+
+
+_set = {}       # (old module, name): (the value set, the value before, the modules it was set in, whether the old one held it)
+
+
 class _Module(types.ModuleType):
-    """An old module: a name set on it (a test's switch) is set where the code now reads it: in the module it moved to, and
-    for a module that became a package in every module of it that holds the name."""
+    """An old module: a name set on it (a test's switch, a replaced function) is set in the modules that hold its code now
+    and nowhere else; setting the earlier value again, or deleting the name, undoes that."""
 
     def __setattr__(self, attr, value):
-        new = None if isinstance(value, types.ModuleType) else _table(self.__name__).get(attr)
-        if new is None or new.startswith("perseus.compat."):
-            super().__setattr__(attr, value)
-            if "__path__" in vars(self) and not isinstance(value, types.ModuleType):
-                for name, m in list(sys.modules.items()):
-                    if name.startswith(self.__name__ + ".") and attr in vars(m):
-                        setattr(m, attr, value)
-            return
-        old = getattr(importlib.import_module(new), attr)
-        for name, m in list(sys.modules.items()):       # the new module, and its package's `from new import attr`
-            if name == new or name.startswith(new.rpartition(".")[0] + ".") and vars(m).get(attr, _Module) is old:
-                setattr(m, attr, value)
+        if attr.startswith("__") or isinstance(value, types.ModuleType):
+            return super().__setattr__(attr, value)
+        own = self._undo(attr)
+        new = _table(self.__name__).get(attr)
+        if attr in vars(self):
+            old = vars(self)[attr]
+        elif new is not None:
+            old = getattr(importlib.import_module(new), attr)
+        else:
+            return super().__setattr__(attr, value)
+        if own is None:
+            own = attr in vars(self)
+        if value is not old:
+            _set[self.__name__, attr] = value, old, (held := _holders(self, attr, old)), own
+            for m in (self, *held):
+                vars(m)[attr] = value
+
+    def __delattr__(self, attr):
+        if self._undo(attr) is not False:
+            super().__delattr__(attr)
+
+    def _undo(self, attr):
+        """Whether the module itself held the name, None when it was not set."""
+        if (self.__name__, attr) not in _set:
+            return None
+        value, old, held, own = _set.pop((self.__name__, attr))
+        for m in held:
+            if vars(m).get(attr, _set) is value:
+                vars(m)[attr] = old
+        if own:
+            vars(self)[attr] = old
+        else:
+            vars(self).pop(attr, None)
+        return own
+
+
+def _reread(module):
+    """importlib.reload of an old module: the constants its homes read from the environment, read again."""
+    import ast
+    import inspect
+    changed, homes = {}, _homes(module)
+    for _ in range(2):              # a constant may follow from one of a later module
+        for m in homes:
+            for node in ast.parse(inspect.getsource(m)).body:
+                if not (isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)):
+                    continue
+                k, used = node.targets[0].id, {n.id for n in ast.walk(node.value) if isinstance(n, ast.Name)}
+                if not used & {"switch", "switch_on", "os", *changed} or k in changed:
+                    continue
+                old, value = vars(m)[k], eval(compile(ast.Expression(node.value), m.__name__, "eval"), vars(m))
+                if type(value) in (bool, int, float, str, tuple, type(None)) and value != old:
+                    changed[k] = value
+                    for h in (m, module, *homes):
+                        if vars(h).get(k, _set) is old:
+                            vars(h)[k] = value
 
 
 def moved(name):
     """The `__getattr__` of module `name`: its earlier names, looked up where they are now (and set there: _Module)."""
-    table = _table(name)
+    table, imported = _table(name), _imported(name)
     if name in sys.modules:         # not when it runs as a command
-        sys.modules[name].__class__ = _Module
+        module = sys.modules[name]
+        if isinstance(module, _Module):
+            _reread(module)
+        module.__class__ = _Module
+        own = {k for k, v in vars(module).items() if getattr(v, "__name__", None) == f"{name}.{k}"}   # a package's modules
+        public = sorted({*vars(module), *table} - own - {"moved"})
+        module.__dir__ = lambda: public
+        module.__all__ = [n for n in public if n[0] != "_"]
 
     def __getattr__(attr):
         if attr in table:
             return getattr(importlib.import_module(table[attr]), attr)
+        if attr in imported:
+            where, _, cls = imported[attr].partition(":")
+            return getattr(importlib.import_module(where), cls) if cls else importlib.import_module(where)
         raise AttributeError(f"module {name!r} has no attribute {attr!r}")
     return __getattr__
 
@@ -353,17 +528,8 @@ def earlier_first(old):
     return wrap
 
 
-class _Finder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
-    """Last on sys.meta_path: asked only for modules that no file provides."""
-
-    def find_spec(self, name, path=None, target=None):
-        old = name.removeprefix("perseus.")
-        if old == name or old not in MODULES and old not in NAMES and old not in PACKAGES:
-            return None
-        return importlib.util.spec_from_loader(name, self, is_package=old in PACKAGES)
-
-    def create_module(self, spec):
-        return None
+class Loader:
+    """Fills the module of an old path that no file provides (perseus/__init__.py finds it)."""
 
     def exec_module(self, module):
         name = module.__name__
@@ -371,7 +537,7 @@ class _Finder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
         if old in MODULES:      # the import system takes what sys.modules holds after this call
             sys.modules[name] = importlib.import_module("perseus." + MODULES[old])
             return
-        module.__getattr__, module.__all__ = moved(name), sorted(n for n in _table(name) if n[0] != "_")
+        module.__getattr__ = moved(name)
         module.__doc__ = "Kept for earlier code; see perseus/compat."
 
     def get_code(self, name):
@@ -382,8 +548,3 @@ class _Finder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
             raise ImportError(f"{name} is not a command", name=name)
         prog = name.rpartition(".")[2] + ".py"              # argparse's; there is no file to name it after
         return compile(f"import sys\nfrom {new} import main\nsys.argv[0] = {prog!r}\nsys.exit(main())", name, "exec")
-
-
-def install():
-    if not any(isinstance(f, _Finder) for f in sys.meta_path):
-        sys.meta_path.append(_Finder())

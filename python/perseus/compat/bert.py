@@ -53,7 +53,10 @@ class BertPrefill(BertEncoder):
     """BertEncoder with the earlier methods beside its own (`prefill`, on flat lists)."""
 
     def weights(self, b):
-        return self.diag_weights(b)
+        return super().diag_weights(b)
+
+    def diag_weights(self, b):
+        return self.weights(b)
 
     def preload(self):
         self.preload_prefill()

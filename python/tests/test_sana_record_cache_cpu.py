@@ -82,3 +82,12 @@ def test_key(tmp_path, monkeypatch):
     assert record_key(87, [str(f)]) != ka
     f.write_text('{"x": 1}')
     assert record_key(87, [str(f)]) != ka
+
+
+def test_every_plan_switch_is_in_the_key(monkeypatch):
+    from perseus.runner.record_cache import record_key
+    key = record_key(3)
+    for name in ("LADDER_RADIX_BITS", "CHAIN_PRESET", "SM_FOLD", "SPARSE_LEVEL_BUDGET", "IMPL_WSUM"):
+        with monkeypatch.context() as m:
+            m.setenv(name, "77")
+            assert record_key(3) != key, name

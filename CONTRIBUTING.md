@@ -9,7 +9,7 @@ uv venv --python 3.12 .venv && uv pip install --python .venv/bin/python -e ".[hf
 .venv/bin/maturin develop --release        # the Rust + CUDA extension perseus._pc (README: Install)
 ```
 
-`perseus.plan`, `perseus.calibrate`, `perseus.hub` and `perseus.export` run without the extension; the models, the
+`perseus.calibrate`, `perseus.hub` and `perseus.export` run without the extension; the planner, the models, the
 recorder and the runtime need it.
 
 ## Tests
