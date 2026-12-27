@@ -48,7 +48,7 @@ class Gpt2Handler:
         from perseus.transformer import weights
         self.a, self._pc = a, _pc
         plan = resolve(a.plan)
-        over = token_decode.arm(plan, a.packing, device=3, chain=a.chain)
+        over = token_decode.arm(plan, a.packing, chain=a.chain)
         configs = env.plan_configs(plan, a.chain, env.CONFIGS_N32)
         d = Dims.gpt2()
         inf = token_decode.twin(d, over, a.chain)
