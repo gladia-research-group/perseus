@@ -14,7 +14,7 @@ from __future__ import annotations
 import numpy as np
 
 from perseus.settings import switch_on
-from perseus.impl.attention import ComplexKVCache, KVCache, Rope, attention_step_masks, \
+from perseus.impl.attention import ComplexKVCache, KVCache, Rope, attention_step_masks, v_fold, \
     complex_attention_step_masks, rope_step_masks
 from perseus.impl.driver import ImplModel
 from perseus.impl.linear import apply_linear, prepare_linear_input
@@ -24,6 +24,7 @@ from perseus.impl.stream import StreamRows, stream_sum_recorder
 from . import argmax as AM
 from . import prefix as P
 from perseus.decoder.block import llama_block
+from perseus.decoder.weights import gateup_entry
 
 
 # LLAMA_LMHEAD_BOTTOM=1: the LM head runs at the bottom of the chain (its logits are only decrypted)
@@ -53,7 +54,7 @@ class LlamaModel(ImplModel):
         # a softmax centred on key 0 (ref_keys): its block's K cache holds every key minus key 0, unless an attention
         # soft-cap sits between the scores and the softmax (cap tanh(s / cap) is not shift-invariant): the cache stays
         # raw and the softmax centres after the cap (attention._centre_mapped)
-        self.kv = [ComplexKVCache(self.rt.dims.d_head, centre=self._centred(b), shift=self._shift(b)) if Cache is ComplexKVCache
+        self.kv = [ComplexKVCache(self.rt.dims.d_head, centre=self._centred(b), shift=self._shift(b), fold=v_fold(self.rt.dims)) if Cache is ComplexKVCache
                    else Cache(self.rt.dims.d_head) for b in range(self.n_layers)]
         # LLAMA_GQA=1: K / V caches hold each KV head once (attention.mha_gqa on self.sub)
         self.G = self.H // self.H_kv if switch_on("LLAMA_GQA") else 1
@@ -95,9 +96,12 @@ class LlamaModel(ImplModel):
     def block_weights(self, b):
         if b not in self._bw:
             w = self.w.block(b)
-            for f in ("q", "k", "v", "out", "kv") + (() if w.mlp else ("gate", "up", "down")):
+            for f in ("q", "k", "v", "out", "kv") + (() if w.mlp else ("down",) if w.gateup is not None
+                                                      else ("gate", "up", "down")):
                 if getattr(w, f) is not None:
-                    self._attach(getattr(w, f), f"b{b}.{w.kv_entry if f == 'kv' else f}")
+                    self._attach(getattr(w, f), f"b{b}.{dict(kv=w.kv_entry, out=w.out_entry).get(f, f)}")
+            if w.gateup is not None:    # LLAMA_GATEUP_STACK: the stacked entry in place of gate and up
+                self._attach(w.gateup, f"b{b}.{gateup_entry(w.gateup_c)}")
             for prt in w.mlp:           # LLAMA_MLP_SPLIT: each slice's own entries
                 for f in ("gate", "up", "down"):
                     self._attach(getattr(prt, f), f"b{b}.{f}.{prt.tag}")
@@ -225,10 +229,13 @@ class LlamaModel(ImplModel):
         RoPE masks of position `pos` (shared by every block)."""
         art = self.sub if self.G > 1 else self.rt
         d = art.dims
-        step = complex_attention_step_masks if self.packing == "cachemir_complex" else attention_step_masks
+        cx = self.packing == "cachemir_complex"
         items = []
         for b in range(self.n_layers):
-            items += step(art, self.cfgs.block(b)[2], pos + 1, pos % d.t)
+            if cx:      # the V selectors of the cache's own fold (an adopted cache keeps the one it was filled with)
+                items += complex_attention_step_masks(art, self.cfgs.block(b)[2], pos + 1, pos % d.t, fold=self.kv[b].v_fold)
+            else:
+                items += attention_step_masks(art, self.cfgs.block(b)[2], pos + 1, pos % d.t)
         kind = self.packing if self.rt.ops.complex_payload else "real"
         items += rope_step_masks(art, self.rope, pos, kind)
         if self.G > 1:
@@ -364,6 +371,8 @@ class LlamaModel(ImplModel):
     def adopt_cache(self, i, src):
         """Block i starts from a handed-off cache (handoff.to_decode_cache) instead of the BOS prefix."""
         kv = self.kv[i]
+        if src.v_fold != kv.v_fold:
+            raise ValueError(f"the handed V cache is summed over period {src.v_fold}, the model's over {kv.v_fold} (KV_V_FOLD)")
         kv.k_buckets, kv.k_pend, kv.v_buckets, kv.k_ref = src.k_buckets, src.k_pend, src.v_buckets, src.k_ref
         kv.k_count, kv.v_count = src.k_count, src.v_count
         if self.kv_offload:

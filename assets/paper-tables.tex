@@ -24,7 +24,7 @@
 % Llama-3.1-8B decode on the degree-47 EvalMod windows (llama31_8b_decode_ctx512_w*, 2026-11-23, GPU 3 alone,
 % scripts/repro/llama_decode.sh PP=500, 2 rounds: medians 6.117 / 6.110 s, 12/12 top-1; its 16-token memory run
 % PC_PT_CACHE=0 peaks at 54497 MiB used, both rounds)
-\newcommand{\llamapf}{45.2}\newcommand{\llamadec}{3.33}\newcommand{\gptpf}{5.62}\newcommand{\gptdec}{1.34}
+\newcommand{\llamapf}{45.2}\newcommand{\llamadec}{2.97}\newcommand{\gptpf}{5.62}\newcommand{\gptdec}{1.34}
 \newcommand{\vitimg}{15.1}\newcommand{\bertin}{6.86}
 % Llama-3-8B decode with the encrypted argmax (llama_decode.sh --argmax, PP=500, 2026-12-22): 4.907 s, 9/9 top-1.
 % ResNet-18 on ImageNet (resnet18.sh, 2026-12-22): 0.997 s median of 64 images, encryption and decryption included;
@@ -54,7 +54,7 @@
 % the first forward after setup); the decode rows at a short context (the repro scripts' 16 tokens), without the
 % optional position cache (PC_PT_CACHE=0), Llama's and Gemma's the GPU's peak used memory over the run (their runner reports no free
 % memory)
-\newcommand{\llamapfmem}{82.6}\newcommand{\llamadecmem}{48.9}\newcommand{\gptpfmem}{59.5}\newcommand{\gptdecmem}{71.0}
+\newcommand{\llamapfmem}{82.6}\newcommand{\llamadecmem}{48.3}\newcommand{\gptpfmem}{59.5}\newcommand{\gptdecmem}{71.0}
 \newcommand{\vitmem}{59.9}\newcommand{\bertmem}{58.1}
 % Two GPUs (PC_REMOTE_DEVICE; GPUs 4+5 alone, PCIe Gen5 on one switch, no NVLink): scripts/repro/* with and without
 % REMOTE=5, Gemma by PERSEUS_DECODER=gemma2_2b llama run_prefill, the Whisper encoder by whisper.run_encoder (4 clips,
@@ -119,7 +119,7 @@
 % prefill 26.69 s (a second forward 26.13), KL 8.7e-5; decode with the encrypted argmax 3.07 s, 5/5 choices; GPT-2 prefill
 % 3.60 / 3.57 s, KL 1.1e-5; BERT 4.16 / 4.11 s, KL 2.4e-10; ViT 9.59 / 9.59 s, 4/4, largest KL 3.5e-5. ViT's new plan (vit_b16_224_n) on one GPU: 15.13 / 15.14 s,
 % 9/9 and 4/4, largest KL 1.6e-5, 35.04 GiB free (7654). Whisper encoder 13.36 s over 8 clips, 13.63 with the older kernels (7689). These replace the two-GPU values above and ViT's.
-\newcommand{\llamadectwo}{3.07}\newcommand{\llamadecx}{1.08}
+\newcommand{\llamadectwo}{3.07}
 \newcommand{\oursrow}{\rowcolor{ours}}
 \newcommand{\oc}{\cellcolor{ours}}
 \newcommand{\yes}{\textcolor{yescol}{\ding{51}}}
@@ -141,7 +141,7 @@
 \textbf{Model} & \textbf{Task} & \textbf{Peak memory} & \textbf{1 GPU} & \textbf{2 GPUs} & \textbf{Speedup} & \textbf{1 B200} \\
 \midrule
 Llama-3-8B & prefill, 128-token prompt & \llamapfmem\ GiB & \textbf{\tgllamaone\ s} & \tgllamatwo\ s & \tgllamax$\times$ & \textbf{31.1\ s} \\
-Llama-3-8B & decode, one token & \llamadecmem\ GiB\nt{\dagger} & \textbf{\llamadec\ s} & \llamadectwo\ s & \llamadecx$\times$ & \textbf{\llamadecbtwo\ s} \\
+Llama-3-8B & decode, one token & \llamadecmem\ GiB\nt{\dagger} & \textbf{\llamadec\ s} & \llamadectwo\ s & -- & \textbf{\llamadecbtwo\ s} \\
 Gemma-2-2B & prefill, 128-token prompt & \gemmapfmem\ GiB & \textbf{\tggemmaone\ s} & \tggemmatwo\ s & \tggemmax$\times$ & -- \\
 Gemma-2-2B & decode, one token & \gemmadecmem\ GiB\nt{\dagger} & \textbf{\gemmadec\ s} & \tggemmadectwo\ s & \tggemmadecx$\times$ & -- \\
 GPT-2 small & prefill, 128-token prompt & \gptpfmem\ GiB & \textbf{\tggptone\ s} & \tggpttwo\ s & \tggptx$\times$ & \textbf{3.86\ s} \\
@@ -155,7 +155,21 @@ SANA-Sprint 0.6B & one $768\times768$ image & \sanamem\ GiB & \textbf{\tgsanaone
 \end{tabularx}
 \tcap{Transformers on one and two NVIDIA RTX PRO 6000 (PCIe) and one NVIDIA B200, 128-bit security. Llama, Gemma and GPT-2 decode
 at a 512-token context. Decode includes the encrypted argmax, except for Gemma. Peak memory is on one RTX PRO 6000, $^\dagger$when
-decoding 16 tokens.}
+decoding 16 tokens. Llama decode uses different plans on one and two GPUs.}
+\par\vspace{10pt}
+\begin{tabularx}{\linewidth}{lL{1}rrPr}
+\toprule
+\textbf{Trial model} & \textbf{Task} & \textbf{Pairs} & \textbf{Baseline} & \textbf{Trial} & \textbf{Time saved} \\
+\midrule
+Llama-3.1-8B & 128-token prefill & 1 & 45.264\ s & \textbf{45.200\ s} & 0.14\% \\
+Llama-3.1-8B & decode per token & 2 & 3.331\ s & \textbf{2.971\ s} & 10.81\% \\
+GPT-2 small & 128-token prefill & 2 & 5.611\ s & \textbf{5.551\ s} & 1.07\% \\
+GPT-2 small & decode per token & 2 & 1.354\ s & \textbf{1.251\ s} & 7.65\% \\
+ViT-B/16 & one image & 2 & 15.182\ s & \textbf{15.047\ s} & 0.89\% \\
+BERT-base & 128 tokens & 2 & 6.865\ s & \textbf{6.793\ s} & 1.05\% \\
+\bottomrule
+\end{tabularx}
+\tcap{\textbf{Single-GPU trials on RTX PRO 6000.} Each pair uses the same input and GPU. Two pairs cover both run orders. Only the Llama decode trial became the default. In a separate 16-token Llama decode with the position cache off, peak memory fell from 48.91 to 48.34 GiB.}
 \end{tbl}
 
 \begin{tbl}
@@ -202,7 +216,7 @@ decode (s / token) & AR-HE (Kanpak and Unat, 2026) & 32 & 1569.0\nt{\dagger} & H
 \bottomrule
 \end{tabularx}
 \tcap{Tokens: the prompt (prefill) or the context (decode). $^\dagger$Composed from partial timings, not run end to end.
-$^*$Amortized over a batch. $^\S$Replicated on our GPU. $^\ddagger$From the company's website. \semi\ Partly released.}
+$^*$Amortized over a batch. $^\S$Replicated on our GPU. $^\ddagger$From the company's website. \semi\ Partly released.\par RTX PRO 6000 trials. Prefill 45.264\,s $\to$ 45.200\,s, decode per token 3.331\,s $\to$ 2.971\,s. In a separate 16-token Llama decode with the position cache off, peak memory fell from 48.91 to 48.34 GiB.}
 \end{tbl}
 
 \begin{tbl}
@@ -232,7 +246,7 @@ decode (s / token) & AR-HE (Kanpak and Unat, 2026) & 33 & 544.0 & H100 & \no \\
  & \oc\textbf{Perseus (ours)} & \oc 512 & \oc\textbf{\gptdec} & \oc RTX PRO 6000 & \oc\yes \\
 \bottomrule
 \end{tabularx}
-\tcap{Tokens: the prompt (prefill) or the context (decode). $^\dagger$Composed from partial timings. \semi\ Partly released.}
+\tcap{Tokens: the prompt (prefill) or the context (decode). $^\dagger$Composed from partial timings. \semi\ Partly released.\par RTX PRO 6000 experiment. prefill 5.611\,s $\to$ 5.551\,s, decode per token 1.354\,s $\to$ 1.251\,s.}
 \end{tbl}
 
 \begin{tbl}
@@ -245,7 +259,7 @@ ATLAS (Xie et al., 2026) & ViT-B/16 & 2259.0 & RTX 4090 48GB & \yes \\
 \oursrow\textbf{Perseus (ours)} & ViT-B/16 & \textbf{\vitimg} & RTX PRO 6000 & \yes \\
 \bottomrule
 \end{tabularx}
-\tcap{One $224\times224$ image. $^*$Amortized over a batch of 32, retrained model.}
+\tcap{One $224\times224$ image. $^*$Amortized over a batch of 32, retrained model.\par RTX PRO 6000 experiment. per image 15.182\,s $\to$ 15.047\,s.}
 \end{tbl}
 
 \begin{tbl}
@@ -259,7 +273,7 @@ Cerium (Jayashankar et al., 2025) & BERT-base & 128 & 43.6\nt{\S} & RTX PRO 6000
 \oursrow\textbf{Perseus (ours)} & BERT-base & 128 & \textbf{\bertin} & RTX PRO 6000 & \yes \\
 \bottomrule
 \end{tabularx}
-\tcap{One sentence. $^\S$Replicated on our GPU. \semi\ Partly released.}
+\tcap{One sentence. $^\S$Replicated on our GPU. \semi\ Partly released.\par RTX PRO 6000 experiment. per sentence 6.865\,s $\to$ 6.793\,s.}
 \end{tbl}
 
 \begin{tbl}

@@ -9,7 +9,7 @@ import numpy as np
 
 from perseus.settings import switch_on
 
-from .attention import ComplexKVCache
+from .attention import ComplexKVCache, v_fold
 from .poly import im_cleanse
 
 
@@ -81,6 +81,13 @@ def refresh_kv(ops, K, V, bootstrap, scale=(1.0, 1.0)):
     return K2, V2
 
 
+def _doubled(ops, x, f: int):
+    """x times the power of two f, by additions."""
+    while f > 1:
+        x, f = ops.add(x, x), f // 2
+    return x
+
+
 def to_decode_cache(rt, K, V, T: int, bos_k, bos_v, t_src: int = 64, hg: int = 4, G: int = 4, keys=None,
                     tag: str = "ho", layer: int = 0, cleanse: bool = False, bases=None, scale=(1.0, 1.0), k_ref=None,
                     refresh=None):
@@ -150,7 +157,7 @@ def to_decode_cache(rt, K, V, T: int, bos_k, bos_v, t_src: int = 64, hg: int = 4
     one = ops.sub(x0, x0)
     ops.realize(one)
     one = rt.add_mask(one, (tag + ".one",), lambda: np.ones(N))
-    kv = ComplexKVCache(dh, centre=k_ref is not None)
+    kv = ComplexKVCache(dh, centre=k_ref is not None, fold=v_fold(d))
     GK = groups(K, bos_k, "k", scale[0])
     bk, pend = k_pairing(n, t)
     kv.k_buckets = [ops.add(GK[a], ops.mult_i(GK[b])) for a, b in bk]
@@ -164,11 +171,22 @@ def to_decode_cache(rt, K, V, T: int, bos_k, bos_v, t_src: int = 64, hg: int = 4
         re = GV[g] if g >= 0 else None
         im = ops.mult_i(GV[g + 1]) if g + 1 < ng else None
         C[g] = re if im is None else (im if re is None else ops.add(re, im))
-    for p in range(dh // 2):
+    P = kv.v_fold
+    if P:           # summed V buckets: F blocks a selector, on C times F (push._vfold_item)
+        if n > P * t:
+            raise ValueError(f"KV_V_FOLD={P} holds {P * t} keys")
+        F = dh // P
+        # doubled behind the groups' pending rescale (the selector product pays it either way): a rescale of the double
+        # rounds differently, and every residue of a summed bucket is the sum of the buckets it replaces
+        C = {g: _doubled(ops, ops.realize(cg), F) for g, cg in C.items()}
+    for p in range(len(kv.v_buckets)):
         acc = None
         for g, cg in C.items():
-            j = (g - 2 * p) % dh
-            y = rt.mult_mask(cg, (tag + ".vdiag", j), lambda j=j: (blk == j).astype(float))
+            j = (g - 2 * p) % (P or dh)
+            if P:
+                y = rt.mult_mask(cg, (tag + ".vdiagf", j, P), lambda j=j: (blk % P == j).astype(float) / F)
+            else:
+                y = rt.mult_mask(cg, (tag + ".vdiag", j), lambda j=j: (blk == j).astype(float))
             acc = y if acc is None else ops.add(acc, y)
         kv.v_buckets[p] = acc
     kv.k_count = kv.v_count = n

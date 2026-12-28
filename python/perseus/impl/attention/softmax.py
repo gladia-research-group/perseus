@@ -156,6 +156,9 @@ def softmax_thor(rt, scores, cfg: SoftmaxCfg, kc: int, folded: bool = False, bes
     q.K^T scaled by sm_fold_affine's alpha (SM_FOLD), the exp's input map rides the score mask. `beside`:
     _softmax_recip's (SM_PV_BESIDE)."""
     ops = rt.ops
+    if cfg.single_refresh:
+        from .single_refresh import single_refresh
+        return single_refresh(rt, scores, cfg, kc, folded, beside)
     z = _thor_exp(rt, scores, cfg, kc, folded)
     if cfg.half_first:
         return _softmax_half(rt, *z, cfg, kc, beside)

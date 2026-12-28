@@ -10,13 +10,13 @@
 //!
 //! `stcf<d>` (not in the default list): `stcf` at raise drop d, CF 9, every such drop a variant of the one route;
 //! PC_BENCH_CTS_ALT=5: the plans' five CtS stages at drops >= 1; PC_EM_LOW (`EmLow::parse`): the second EvalMod series
-//! of the cut variants. `--grid` prints the error beside the exact sine too (`bend-free`); PC_BENCH_GRID_TOO=1: the grid,
+//! of the cut variants. `--grid` reports slot-domain sine error only on StC-first routes; PC_BENCH_GRID_TOO=1: the grid,
 //! then the timing.
 //!
 //! One setup per K; every route's tables and `BtsWork` are carved between aligned arena offsets and must equal the
 //! MemPlan prediction. Per route and K, on K fresh inputs: `ref` (each alone), `eager` (one K-batch `Ct`), `batched`
 //! (`BtsBatch`), `graph` (`BtsGraphs`); device ms median of `reps` after 2 warm-ups; every output must equal its input's
-//! reference words. Keys fresh, generated on the device. `--pair-members` (route stcf, K = 2): every ordered pair of
+//! reference words. Keys fresh, generated on the device. `--pair-members` (route stcf or stcf<d>, K = 2): every ordered pair of
 //! the members as one complex refresh (`run_pair`, `StcFirstSetup::pair_cf_max` = their largest CF) against each
 //! member's single real refresh on the same input, over `--seeds` seeds: max-error and rms bits.
 use pc_core::encode::{Complex, Encoder, Payload};
@@ -321,6 +321,30 @@ fn stcf_level_bytes(plan: &StcFirstPlan, setup: &BtsSetup, st: &pc_core::scale::
     Ok(b)
 }
 
+/// Per-seed metrics for matched off/on runs. Hash only the input's live rows, never the unused arena tail.
+fn grid_sample(cell: &str, seed: usize, cf: Option<u32>, input: &[Complex], output: &[Complex], meta: CtMeta, words: u64, imag: bool) {
+    let component = |z: &Complex| if imag { z.im } else { z.re };
+    // SparseB applies the sine in the coefficient domain. No slotwise reference there.
+    let p = cf.map(|c| (c as f64).exp2() / std::f64::consts::TAU);
+    let (mut peak, mut sq, mut bend_peak, mut bend_sq, mut bias) = (0f64, 0f64, 0f64, 0f64, 0f64);
+    for (x, y) in input.iter().zip(output) {
+        let (x, y) = (component(x), component(y));
+        let e = y - x;
+        let f = p.map_or(e, |p| y - p * (x / p).sin());
+        peak = peak.max(e.abs());
+        sq += e * e;
+        bend_peak = bend_peak.max(f.abs());
+        bend_sq += f * f;
+        bias += f;
+    }
+    let n = input.len() as f64;
+    let slot0 = component(&output[0]) - component(&input[0]);
+    let imax = output.iter().map(|z| z.im.abs()).fold(0f64, f64::max);
+    let bend = if p.is_some() { format!("{bend_peak:e} {:e}", (bend_sq / n).sqrt()) } else { "- -".into() };
+    println!("[grid-sample] {cell} {seed} {words:016x} {} {} {} {peak:e} {:e} {bend} {:e} {slot0:e} {imax:e}",
+        meta.level, meta.deg, meta.nf, (sq / n).sqrt(), bias / n);
+}
+
 fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(String, usize, &'static str, usize, usize)>) -> Res<()> {
     let t0 = Instant::now();
     let chain = Chain::generate(&bench_spec()?)?;
@@ -358,10 +382,17 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
     sf.cache_slots = if setup.raise_drops.len() > 1 { 8 * setup.raise_drops.len() } else { 4 };
     // --pair-members: pairs up to the members' largest CF (above the reference CF: the pair's last stage at CF + 1)
     sf.pair_cf_max = o.pair_members.iter().map(|m| m.0).max();
-    let plan = StcFirstPlan::new(&chain, &setup, &sf)?;
-    for v in &plan.dense.variants {
-        let (_, da) = plan.dense.em_of(v);
-        println!("[bts-all] variant drop {}: raise top {}, {} CtS stages, EvalMod {} ({da} double angles) top {} -> {} deg {}, nf 2^{:.9}", v.drop, v.raise_top, v.cts.len(), if v.low { "em_low" } else { "main" }, v.em_in.top, v.em_out.top, v.em_out.nl, v.em_out.nf.log2());
+    // Sparse-only benchmarks need neither dense rotation keys nor any dense transform tables.
+    let sparse_only = o.routes.iter().all(|r| matches!(r.as_str(), "1" | "256" | "512"));
+    let plan = if sparse_only { None } else { Some(StcFirstPlan::new(&chain, &setup, &sf)?) };
+    if let Some(plan) = &plan {
+        for v in &plan.dense.variants {
+            let (ps, da) = plan.dense.em_of(v);
+            let even = pc_shadow::evalmod::even3::table(ps, da as i32);
+            let da = if even.is_some() { 3 } else { da };
+            let table = if let Some(c) = even { if c[15] != 0.0 { "E30" } else { "E28" } } else if v.low { "em_low" } else { "main" };
+            println!("[bts-all] variant drop {}: raise top {}, {} CtS stages, EvalMod {} ({da} double angles) top {} -> {} deg {}, nf 2^{:.9}", v.drop, v.raise_top, v.cts.len(), table, v.em_in.top, v.em_out.top, v.em_out.nl, v.em_out.nf.log2());
+        }
     }
     let plain = if o.routes.iter().any(|r| r.starts_with("plain")) {
         let mut ps = BtsSetup { merge_s2d: false, stc_ps: 0, cts_alt_budget: 5, ..setup.clone() };
@@ -374,11 +405,13 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
     for v in plain.iter().flat_map(|p| &p.variants) {
         geoms.extend(v.cts.iter().chain(&v.stc).chain(v.stc_real0.iter()).map(|h| h.geom));
     }
-    for v in &plan.dense.variants {
-        geoms.extend(v.cts.iter().chain(&v.stc).map(|h| h.geom));
+    if let Some(plan) = &plan {
+        for v in &plan.dense.variants {
+            geoms.extend(v.cts.iter().chain(&v.stc).map(|h| h.geom));
+        }
+        geoms.extend(plan.input.iter().map(|h| h.geom));
+        geoms.extend(plan.sources.iter().flatten().map(|s| s.geom));
     }
-    geoms.extend(plan.input.iter().map(|h| h.geom));
-    geoms.extend(plan.sources.iter().flatten().map(|s| s.geom));
     let mut steps = rot_steps(&geoms, n);
     let sbs: Vec<u32> = [512u32, 256].into_iter().filter(|s| want(&s.to_string())).collect();
     // PC_BENCH_DROP_SPARSE / PC_BENCH_DROP_SPRU: the routes' raise drops (default 1 / 0); PC_BENCH_SPARSE_B_K:
@@ -411,15 +444,20 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
     let mut extra = ExtraKeySpec::default();
     let full = KskShape::full(&chain);
     if merge {
-        extra.sparse_rots.extend(plan.dense.s0_steps().into_iter().map(|st| (st, full)));
+        if let Some(plan) = &plan {
+            extra.sparse_rots.extend(plan.dense.s0_steps().into_iter().map(|st| (st, full)));
+        }
         for c in &sb_cfgs {
             extra.sparse_rots.extend(pc_gpu::bts::sparse_b::sparse_rot_steps(n, c)?.into_iter().map(|st| (st, full)));
         }
     }
-    extra.ps_kp = plan.input_kp();
-    if stc_ps != 0 {
-        extra.rots_ps.extend(plan.input_steps().into_iter().map(|st| (st, plan.entry_top)));
+    if let Some(plan) = &plan {
+        extra.ps_kp = plan.input_kp();
+        if stc_ps != 0 {
+            extra.rots_ps.extend(plan.input_steps().into_iter().map(|st| (st, plan.entry_top)));
+        }
     }
+
     let nextra = extra.keys(&chain)?.len();
 
     let dev = Device::open()?;
@@ -456,10 +494,15 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
     // the session's fused relinearization-rescale tables (pc-py session.rs), which SPRU's product uses
     mp.reserve("relin.rr", pc_gpu::relin::RelinRescaler::<W>::bytes(&chain, &lay, mp.cfg.k_max)?);
     // predictions: route tables and each route's own work shape
-    let (sf_req, sf_shape) = plan.mem::<W>()?;
+    let sf_mem = plan.as_ref().map(|p| p.mem::<W>()).transpose()?;
     let mut pred: Vec<(String, &'static str, usize)> = Vec::new();
-    pred.push(("dense+stcf".into(), "tables", sf_req.total() + stcf_level_bytes(&plan, &setup, &st_tab, &levels)?));
-    pred.push(("dense+stcf".into(), "bts.work", BtsWork::<W>::bytes(&lay, sf_shape)));
+    if let (Some(plan), Some((req, shape))) = (&plan, &sf_mem) {
+        pred.push(("dense+stcf".into(), "tables", req.total() + stcf_level_bytes(plan, &setup, &st_tab, &levels)?));
+        pred.push(("dense+stcf".into(), "bts.work", BtsWork::<W>::bytes(&lay, *shape)));
+        if o.memdiag {
+            mp.reserve("bench.memdiag", 2 * req.total());
+        }
+    }
     let mut sb_shapes = Vec::new();
     pred.push(("sparse".into(), "tails", SparseBPrecomp::<W>::tails_bytes(&chain, &st_tab, &lay, &sb_cfgs)?));
     for c in &sb_cfgs {
@@ -485,9 +528,6 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
     // inputs: pristine (k = 1 each), separate working cts, one contiguous K-batch
     let ctb = Arena::bytes_for::<W>(CtBuf::<Compute, W>::words(&lay, 1));
     mp.reserve("bench.cts", (2 * kb + 1) * ctb);
-    if o.memdiag {
-        mp.reserve("bench.memdiag", 2 * sf_req.total());
-    }
     println!("[bts-all] K={kb}: {} rotation keys, {nextra} extra (merge {merge}, stc_ps {stc_ps}); MemPlan {}", steps.len(), mp.report());
     let arena = mp.allocate(&dev)?;
     let mut ex = Executor::<W>::new(&dev, &arena, &mp)?;
@@ -536,29 +576,34 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
     let mut carved: Vec<usize> = Vec::new();
     let stage = ex.ks.stage_ptrs();
     // carve in prediction order
-    let u = mark(&arena);
-    let sfr = plan.build(&arena, &dev, &ex.compute, &ctx, &keys, stage)?;
-    carved.push(mark(&arena) - u);
-    if o.memdiag {
-        // where the dense/StC-first prediction is off: every LT stage carved again on its own, measured vs predicted
-        use pc_gpu::bts::cts::{LtPts, LtStage, PtSource};
-        let hosts: Vec<_> = plan.dense.variants.iter().flat_map(|v| v.cts.iter().chain(&v.stc).chain(v.stc_real0.iter())).chain(plan.input.iter()).collect();
-        for h in hosts {
-            let u = mark(&arena);
-            let pts = LtPts::new(&arena, &ex.compute, &ctx, h.top, PtSource::Coeffs(&h.coeffs))?;
-            let _st = LtStage::new(&arena, &ex.compute, &ctx, h.geom, h.top, h.end, h.nf, pts, &keys, stage, kb)?;
-            let c = mark(&arena) - u;
-            let p = LtPts::<W>::coeffs_bytes(h.coeffs.len(), h.top + 1 + lay.kp, h.width, n) + LtStage::<W>::plan_bytes(&lay, &chain.primes(), &h.geom, h.top, h.end, kb)?;
-            println!("[bts-all]   LT top {} width {} geom {:?}: carved {c} predicted {p} {}", h.top, h.width, h.geom, if c == p { "" } else { "<-" });
+    let mut dense = if let (Some(plan), Some((_, shape))) = (&plan, sf_mem) {
+        let u = mark(&arena);
+        let sfr = plan.build(&arena, &dev, &ex.compute, &ctx, &keys, stage)?;
+        carved.push(mark(&arena) - u);
+        if o.memdiag {
+            // where the dense/StC-first prediction is off: every LT stage carved again on its own, measured vs predicted
+            use pc_gpu::bts::cts::{LtPts, LtStage, PtSource};
+            let hosts: Vec<_> = plan.dense.variants.iter().flat_map(|v| v.cts.iter().chain(&v.stc).chain(v.stc_real0.iter())).chain(plan.input.iter()).collect();
+            for h in hosts {
+                let u = mark(&arena);
+                let pts = LtPts::new(&arena, &ex.compute, &ctx, h.top, PtSource::Coeffs(&h.coeffs))?;
+                let _st = LtStage::new(&arena, &ex.compute, &ctx, h.geom, h.top, h.end, h.nf, pts, &keys, stage, kb)?;
+                let c = mark(&arena) - u;
+                let p = LtPts::<W>::coeffs_bytes(h.coeffs.len(), h.top + 1 + lay.kp, h.width, n) + LtStage::<W>::plan_bytes(&lay, &chain.primes(), &h.geom, h.top, h.end, kb)?;
+                println!("[bts-all]   LT top {} width {} geom {:?}: carved {c} predicted {p} {}", h.top, h.width, h.geom, if c == p { "" } else { "<-" });
+            }
+            for (v, h) in sfr.variants.iter().zip(&plan.dense.variants) {
+                let em_p = pc_gpu::bts::evalmod::EvalModPlan::<W>::table_bytes(&st_tab, &lay, h.em_in, plan.dense.em_of(h).0, plan.dense.em_of(h).1, kb)?;
+                println!("[bts-all]   drop {}: EvalMod carved {} / real {:?} vs predicted {em_p}", h.drop, v.em.bytes(), v.em_real.as_ref().map(|e| e.bytes()));
+            }
         }
-        for (v, h) in sfr.variants.iter().zip(&plan.dense.variants) {
-            let em_p = pc_gpu::bts::evalmod::EvalModPlan::<W>::table_bytes(&st_tab, &lay, h.em_in, plan.dense.em_of(h).0, plan.dense.em_of(h).1, kb)?;
-            println!("[bts-all]   drop {}: EvalMod carved {} / real {:?} vs predicted {em_p}", h.drop, v.em.bytes(), v.em_real.as_ref().map(|e| e.bytes()));
-        }
-    }
-    let u = mark(&arena);
-    let mut sf_work = BtsWork::<W>::new(&arena, lay, sf_shape)?;
-    carved.push(mark(&arena) - u);
+        let u = mark(&arena);
+        let work = BtsWork::<W>::new(&arena, lay, shape)?;
+        carved.push(mark(&arena) - u);
+        Some((sfr, work))
+    } else {
+        None
+    };
     let mut sb_routes = Vec::new();
     let mut sb_works = Vec::new();
     let u = mark(&arena);
@@ -613,10 +658,17 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
     let enc = Encoder::new(&chain);
     let (ev0, ev1) = (Event::timing(&dev)?, Event::timing(&dev)?);
     let ctw = lay.ct_words();
+    let (sfr, mut sf_work) = match &mut dense {
+        Some((r, w)) => (Some(&*r), Some(w)),
+        None => (None, None),
+    };
     for name in &o.routes {
         let c = case(name, n, nq, chain.lone_top().is_some(), ctx.shape)?;
         let (route, work, locks): (&dyn BtsRoute<'_, W, M>, &mut BtsWork<'_, W>, Vec<&dyn CaptureLock>) = match name.as_str() {
-            r if matches!(r, "dense" | "stcf") || stcf_drop(r).is_some() => (&sfr, &mut sf_work, sfr.last.iter().map(|l| l as &dyn CaptureLock).collect()),
+            r if matches!(r, "dense" | "stcf") || stcf_drop(r).is_some() => {
+                let sfr = sfr.ok_or("StC-first plan not built")?;
+                (sfr, sf_work.as_deref_mut().ok_or("StC-first workspace not built")?, sfr.last.iter().map(|l| l as &dyn CaptureLock).collect())
+            }
             "512" | "256" => {
                 let i = sbs.iter().position(|&s| s.to_string() == *name).ok_or("route not built")?;
                 (&sb_routes[i], &mut sb_works[i], vec![])
@@ -630,7 +682,18 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
         };
         let top = ctx.top_of(c.level)?;
         let sf_ = ctx.scale.sf(top as i32)?;
+        let detail = std::env::var("PC_BENCH_GRID_DETAIL").is_ok_and(|v| v == "1");
+        let fingerprint = |i: usize, src: &[Ct<'_, W>], ex: &Executor<'_, W>| -> Res<u64> {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut h = DefaultHasher::new();
+            let rows: Vec<_> = (0..=top).collect();
+            for part in 0..2 {
+                src[i].buf.download_rows(&ex.compute, 0, part, &rows)?.hash(&mut h);
+            }
+            Ok(h.finish())
+        };
         if let Some((cfs, amps)) = &o.grid {
+            let complex = std::env::var("PC_BENCH_GRID_COMPLEX").is_ok_and(|v| v == "1");
             // precision grid: one refresh per amplitude, CF and seed; bits = -log2 of the worst real-part error
             // relative to the input's max; rms: of the real-part error; min and mean over the seeds
             for &amp in amps {
@@ -643,11 +706,16 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
                     for seed in 0..o.seeds {
                         let mut meta = CtMeta::new(c.level, 1).with_nf(sf_);
                         meta.slots = c.slots;
-                        let v: Vec<Complex> = rand_vals(31 + seed as u64, n / 2, c.period).into_iter().map(|z| Complex::new(amp * z.re, 0.0)).collect();
+                        let mut v: Vec<Complex> = rand_vals(31 + seed as u64, n / 2, c.period).into_iter().map(|z| Complex::new(amp * z.re, 0.0)).collect();
+                        if complex {
+                            for (z, w) in v.iter_mut().zip(rand_vals(931 + seed as u64, n / 2, c.period)) {
+                                z.im = amp * w.re;
+                            }
+                        }
                         let msg = enc.encode_slots(&v, n / 2, top, Payload::Complex, sf_)?;
                         encr.encrypt_sk(&ctx, &ex.compute, &sec, &[msg], meta, &mut src[0], &mut prng)?;
                         let a = v.iter().map(|z| z.re.abs()).fold(0.0, f64::max);
-                        let r = Route { cf: Some(cf), ..c.route };
+                        let r = Route { cf: Some(cf), real: c.route.real && !complex, ..c.route };
                         sep[0].buf.buf.copy_from(&ex.compute, &src[0].buf.buf, ctw)?;
                         sep[0].meta = src[0].meta;
                         let mut cx = BtsCx { ctx: &ctx, ex: &mut ex, sh: &sh, ks: &kplans, ops: &mut ops, work: &mut *work };
@@ -657,18 +725,29 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
                         probe.meta = CtMeta { slots: 0, ..sep[0].meta };
                         ops.realize(&ctx, &mut ex, &sh, std::slice::from_mut(&mut probe))?;
                         let out = dec.decrypt_slots(&ctx, &ex.compute, &enc, &probe, Payload::Complex, Which::Dense)?.remove(0);
+                        if detail {
+                            let words = fingerprint(0, &src, &ex)?;
+                            grid_sample(&format!("{name}/{cf}/{amp}/re"), seed, r.stc_first.then_some(cf), &v, &out, sep[0].meta, words, false);
+                            if complex {
+                                grid_sample(&format!("{name}/{cf}/{amp}/im"), seed, r.stc_first.then_some(cf), &v, &out, sep[0].meta, words, true);
+                            }
+                        }
                         let e = out.iter().zip(&v).map(|(x, y)| (x.re - y.re).abs()).fold(0.0, f64::max) / a;
                         let er = (out.iter().zip(&v).map(|(x, y)| (x.re - y.re).powi(2)).sum::<f64>() / v.len() as f64).sqrt() / a;
                         bits.push(-e.log2());
                         bits_r.push(-er.log2());
-                        let p = (cf as f64).exp2() / std::f64::consts::TAU;
-                        for (x, y) in out.iter().zip(&v) {
-                            let d = x.re - p * (y.re / p).sin();
-                            (fmax, fsq, fbad) = (fmax.max(d.abs()), fsq + d * d, fbad + d);
+                        if r.stc_first {
+                            let p = (cf as f64).exp2() / std::f64::consts::TAU;
+                            for (x, y) in out.iter().zip(&v) {
+                                let d = x.re - p * (y.re / p).sin();
+                                (fmax, fsq, fbad) = (fmax.max(d.abs()), fsq + d * d, fbad + d);
+                            }
                         }
                     }
-                    let nv = (o.seeds * n / 2) as f64;
-                    println!("[bts-all] free {name} cf {cf} A {amp}: beside the exact sine, over {nv} values: max {:.3e} rms {:.3e} mean {:+.2e} (relative to A: max 2^{:.2} rms 2^{:.2})", fmax, (fsq / nv).sqrt(), fbad / nv, (fmax / amp).log2(), ((fsq / nv).sqrt() / amp).log2());
+                    if c.route.stc_first {
+                        let nv = (o.seeds * n / 2) as f64;
+                        println!("[bts-all] free {name} cf {cf} A {amp}: beside the exact sine, over {nv} values: max {:.3e} rms {:.3e} mean {:+.2e} (relative to A: max 2^{:.2} rms 2^{:.2})", fmax, (fsq / nv).sqrt(), fbad / nv, (fmax / amp).log2(), ((fsq / nv).sqrt() / amp).log2());
+                    }
                     let stat = |b: &[f64]| (b.iter().copied().fold(f64::INFINITY, f64::min), b.iter().sum::<f64>() / b.len() as f64);
                     let ((mn, me), (_, mer)) = (stat(&bits), stat(&bits_r));
                     println!("[bts-all] grid {name} cf {cf} A {amp}: bits min {mn:.2} mean {me:.2}; rms {mer:.2} ({} seeds), out level {lv}", o.seeds);
@@ -678,7 +757,7 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
                 continue;
             }
         }
-        if !o.pair_members.is_empty() && name == "stcf" {
+        if !o.pair_members.is_empty() && (name == "stcf" || stcf_drop(name).is_some()) {
             if kb < 2 {
                 return Err("--pair-members takes --k 2".into());
             }
@@ -731,6 +810,11 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
                         }
                         let ox = out(&sep[0], &mut ex, &mut ops, &mut probe)?;
                         let oy = out(&sep[1], &mut ex, &mut ops, &mut probe)?;
+                        if detail {
+                            let pair = format!("{name}/{cfx}:{ax}+{cfy}:{ay}");
+                            grid_sample(&format!("{pair}/x"), seed, Some(cfx), &vs[0], &ox, sep[0].meta, fingerprint(0, &src, &ex)?, false);
+                            grid_sample(&format!("{pair}/y"), seed, Some(cfy), &vs[1], &oy, sep[1].meta, fingerprint(1, &src, &ex)?, false);
+                        }
                         let (bx, by) = (bits(&ox, &vs[0]), bits(&oy, &vs[1]));
                         println!(
                             "[bts-all] pair seed {seed} x {cfx}:{ax} y {cfy}:{ay}: x {:.2} (rms {:.2}) vs single {:.2} ({:.2}); y {:.2} ({:.2}) vs single {:.2} ({:.2})",
@@ -989,7 +1073,7 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
                         restore(&ex, &mut sep[i], &src[i])?;
                     }
                     let mut cx = BtsCx { ctx: &ctx, ex: &mut ex, sh: &sh, ks: &kplans, ops: &mut ops, work: &mut *work };
-                    let mut call = BtsCall::begin(StagedRef::StcFirst(&sfr), &cx, &sep[..kb], &c.route, CallOpts::default())?;
+                    let mut call = BtsCall::begin(StagedRef::StcFirst(sfr.ok_or("StC-first plan not built")?), &cx, &sep[..kb], &c.route, CallOpts::default())?;
                     call.stc_first_input(&mut cx, &mut sep[..kb])?;
                     cx.ex.join_aux()?;
                     ev0.record(&cx.ex.compute)?;
@@ -1038,7 +1122,7 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
                     ev0.record(&ex.compute)?;
                     for x in sep[..kb].chunks_mut(step) {
                         let mut cx = BtsCx { ctx: &ctx, ex: &mut ex, sh: &sh, ks: &kplans, ops: &mut ops, work: &mut *work };
-                        BtsCall::begin(StagedRef::StcFirst(&sfr), &cx, x, &c.route, CallOpts::default())?.stc_first_input(&mut cx, x)?;
+                        BtsCall::begin(StagedRef::StcFirst(sfr.ok_or("StC-first plan not built")?), &cx, x, &c.route, CallOpts::default())?.stc_first_input(&mut cx, x)?;
                     }
                     ev1.record(&ex.compute)?;
                     ev1.sync()?;
@@ -1070,7 +1154,8 @@ fn bench_k(o: &Opts, kb: usize, out_rows: &mut Vec<Row>, mem_rows: &mut Vec<(Str
         out_rows.push(row);
     }
     {
-        let mut cx = BtsCx { ctx: &ctx, ex: &mut ex, sh: &sh, ks: &kplans, ops: &mut ops, work: &mut sf_work };
+        let work = sf_work.or_else(|| sb_works.first_mut()).or(spru_work.as_mut()).ok_or("no route workspace")?;
+        let mut cx = BtsCx { ctx: &ctx, ex: &mut ex, sh: &sh, ks: &kplans, ops: &mut ops, work };
         println!("[bts-all] K={kb}: {} key dots rode beside a conversion", pc_gpu::ks::ridden());
         println!("[bts-all] K={kb}: {} graphs, {} constant slots leased; stats {:?}", graphs.len(), cx.ops.ring.leased(), graphs.stats);
         graphs.clear(&mut cx)?;

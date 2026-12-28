@@ -22,6 +22,10 @@ ENV = {**gpt2_env.ENV,
        "LLAMA_LMHEAD_BOTTOM": "0",
        "LLAMA_MLP_SPLIT": "0",
        "LLAMA_MLP_MERGE": "0",
+       "LLAMA_GATEUP_STACK": "0",
+       "LLAMA_QKV_FUSE": "0",
+       "LLAMA_OUT_FOLD": "0",
+       "LLAMA_OUT_FOLD_SKIP": "0,-1",
        "SM_QKT_SHARE": "0",
        "SM_HEAD_PACK": "0",
        "SM_KDIAG": "0",
@@ -76,6 +80,8 @@ def rot_steps(dims: Dims) -> list[int]:
     from .weights import q_pad_heads
     if q_pad_heads(dims):
         steps.add(q_pad_heads(dims) * dims.t)      # Q off K's padding heads (the K / V push)
+    from .weights import fused_rot_steps
+    steps |= fused_rot_steps(dims)                 # LLAMA_QKV_FUSE, LLAMA_OUT_FOLD
     if any(switch_on(k) for k in ("SM_QKT_SHARE", "SM_HEAD_PACK")) \
             and 0 < dims.H_real and 2 * dims.H_real <= dims.H:
         steps |= {dims.H_real * dims.t, N - dims.H_real * dims.t}   # attention._qkt_share's shift down and back up

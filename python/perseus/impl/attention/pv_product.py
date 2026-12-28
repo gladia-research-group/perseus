@@ -24,8 +24,10 @@ def complex_softmax_v(rt, kv: ComplexKVCache, probs, lanes: int = 0, pair: bool 
     `recip` (SM_PV_BESIDE): `probs` are the scores before their division and this the reciprocal of their sum times the
     tok0 half mask: it takes the mask's place in the last product."""
     ops, d = rt.ops, rt.dims
-    n_pairs = d.d_head_real // 2
+    n_pairs = len(kv.v_buckets) if kv.v_fold else d.d_head_real // 2
     per = sm_periodic(rt, kv.k_count)
+    if kv.v_fold and not 1 <= per <= kv.v_fold:
+        raise ValueError(f"KV_V_FOLD={kv.v_fold}: V summed over that period, the scores' is {per or 'none'} (SM_PERIODIC=2)")
     if pair and per != 1:
         raise ValueError("pair_heads needs tH-periodic scores of one group")
     # SM_PERIODIC=2 at Gp = 1 is the one-group layout: with a key window or paired heads it takes that path (the
@@ -33,7 +35,7 @@ def complex_softmax_v(rt, kv: ComplexKVCache, probs, lanes: int = 0, pair: bool 
     narrowed = per == 1 and (pair or 0 < int(lanes or 0) < d.t)
     if per and _general(rt) and not narrowed:
         # SM_PERIODIC=2 (every Gp, 1 included): pair j's rotation 2j tH only matters mod Gp, so the buckets of each
-        # class are summed and each class takes one product
+        # class are summed and each class takes one product (KV_V_FOLD: the pushes did the sums of the widest period)
         scores_b = ops.copy(probs)
         rot1 = ops.rotate(scores_b, d.tH)
         conj_S_all = ops.sub(scores_b, ops.mult_i(rot1))   # s_2j - i s_2j+1 (monomial)

@@ -228,6 +228,8 @@ def main(argv=None):
     ap.add_argument("--structure-only", action="store_true",
                     help="capture without the per-node magnitude decrypts; fill them with capture_mags.py")
     ap.add_argument("--plan", default=None, help="plan dir: run under block_<b>_placement.json")
+    ap.add_argument("--legacy-plan", action="store_true",
+                    help="keep the previous Llama decode plan on one RTX PRO 6000 Blackwell Server Edition")
     ap.add_argument("--plan-windows", default=None, metavar="B1:DIR1,B2:DIR2,...",
                     help="planned: a plan per position window (DIRi serves the positions below Bi), the plans sharing "
                          "one runtime (only their magnitudes differ); --plan defaults to the first window's")
@@ -271,7 +273,7 @@ def main(argv=None):
     hf.select(a.model)
     entry = model_entry(hf.NAME)
     from perseus._paths import resolve
-    from perseus.defaults import apply_card, apply_env, default_windows, on_few_gpus
+    from perseus.defaults import apply_card, apply_env, decode_windows, LLAMA_SINGLE_REFRESH
     apply_env(entry.windows if entry else "llama_decode")
     apply_card(entry.windows if entry else "llama_decode", a)
     a.windows = None
@@ -279,10 +281,15 @@ def main(argv=None):
         from perseus.impl.driver import parse_plan_windows
         a.windows = [(b, resolve(d)) for b, d in parse_plan_windows(a.plan_windows)]
     elif a.plan is None and not (a.fake or a.capture):
-        # up to a 512-token context: a plan per 128-position window, or the model's one plan on one GPU and on two
-        a.windows = [(b, resolve(d)) for b, d in (default_windows(entry.windows, few_gpus=on_few_gpus()) if entry else None) or []] or None
+        a.windows = [(b, resolve(d)) for b, d in (decode_windows(entry.windows, a) if entry else None) or []] or None
     if a.windows and a.plan is None:
         a.plan = a.windows[0][1]
+    if a.plan:
+        plans = {os.path.realpath(resolve(d)) for d in [a.plan, *(d for _, d in a.windows or [])]}
+        if os.path.realpath(resolve(LLAMA_SINGLE_REFRESH)) in plans:
+            if len(plans) != 1:
+                ap.error("the single-refresh plan cannot share a V cache with other plans")
+            print("[llama] single-refresh decode, folded V cache", flush=True)
     if not a.configs:
         if entry is None:
             print(f"{hf.NAME}: no shipped configs (arch.MODELS); pass --configs", file=sys.stderr)

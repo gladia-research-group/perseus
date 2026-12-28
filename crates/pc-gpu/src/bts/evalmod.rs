@@ -3458,14 +3458,20 @@ mod tests {
         let chain = pc_core::params::Chain::generate(&pc_core::params::ChainSpec::preset("n32sph").expect("preset")).expect("chain");
         let st = pc_core::scale::ScaleTables::precompute(&chain).expect("tables");
         let shipped = crate::bts::BtsSetup::n32_shipped();
-        let series = [("47:2", pc_shadow::evalmod::sine_base(16.0, 2, 47), 2u32, 1), ("w14", pc_core::bts_setup::SPARSE_B_K16_W14.to_vec(), shipped.evalmod_da_its, 0)];
+        // A second K exercises the PS tail even when the K16 program already accumulates the last pair.
+        let series = [
+            ("47:2", pc_shadow::evalmod::sine_base(16.0, 2, 47), 2u32),
+            ("47:2 K15", pc_shadow::evalmod::sine_base(15.0, 2, 47), 2),
+            ("w14", pc_core::bts_setup::SPARSE_B_K16_W14.to_vec(), shipped.evalmod_da_its),
+        ];
         let relins = |ops: &[EmOp]| ops.iter().filter(|o| matches!(o, EmOp::Mult { .. } | EmOp::MultAcc { .. })).count();
-        for (name, coeffs, da, fewer) in series {
+        for (name, coeffs, da) in series {
             let mut setup = shipped.clone();
             setup.boot_k = 16.0;
             setup.raise_drops = (0..=if da == 2 { 5 } else { 3 }).collect();
             (setup.evalmod_coeffs, setup.evalmod_da_its) = (coeffs, da);
             let plan = crate::bts::dense::DensePlan::new(&chain, &setup).expect("dense plan");
+            let fewer = usize::from(da == 2 && pc_shadow::evalmod::even3::table(&plan.ps, 2).is_none());
             for v in &plan.variants {
                 for (g, r) in [(1, 1), (3, 4)] {
                     let (one, m1, b1) = EvalModPlan::<u32>::program_opts(&st, v.em_in, &plan.ps, da, g, r, false, false).expect("program");
@@ -3520,7 +3526,12 @@ mod tests {
         let chain = pc_core::params::Chain::generate(&pc_core::params::ChainSpec::preset("n32a4").expect("preset")).expect("chain");
         let st = pc_core::scale::ScaleTables::precompute(&chain).expect("tables");
         let shipped = crate::bts::BtsSetup::n32_shipped();
-        let series = [("47:2", pc_shadow::evalmod::sine_base(16.0, 2, 47), 2u32), ("w14", pc_core::bts_setup::SPARSE_B_K16_W14.to_vec(), shipped.evalmod_da_its)];
+        // The short programs have no deferred transforms. Keep a general PS series in the check.
+        let series = [
+            ("47:2", pc_shadow::evalmod::sine_base(16.0, 2, 47), 2u32),
+            ("47:2 K15", pc_shadow::evalmod::sine_base(15.0, 2, 47), 2),
+            ("w14", pc_core::bts_setup::SPARSE_B_K16_W14.to_vec(), shipped.evalmod_da_its),
+        ];
         let mut most = 0;
         for (name, coeffs, da) in series {
             let mut setup = shipped.clone();

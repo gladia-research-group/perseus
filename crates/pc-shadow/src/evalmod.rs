@@ -13,6 +13,26 @@ use crate::fides::{FMeta, Fx, Step};
 use pc_core::scale::ScaleTables;
 use serde::{Deserialize, Serialize};
 
+pub mod c1;
+pub mod even3;
+
+/// `PC_EM_C1=1`: only the plain SPARSE_B_K16_W14 table through `c1::build`, one level
+/// and one relinearization less than the Paterson-Stockmeyer program; off (default): unchanged.
+pub fn c1_on() -> bool {
+    matches!(std::env::var("PC_EM_C1").as_deref(), Ok("1"))
+}
+
+/// The series `build_evalmod_opts` hands to `c1::build` with the switch on.
+fn c1_takes(ps: &PsPlan) -> bool {
+    ps.trig.is_none() && !ps.paired && ps.coeffs.as_slice() == pc_core::bts_setup::SPARSE_B_K16_W14 && ps.amp == 0.0 && ps.post.is_empty()
+}
+
+/// Levels (of the chain's level unit) `PC_EM_C1` saves on the series `ps`: 1 where it takes it, else 0. A route that
+/// raises to a fixed drop (SparseB) raises this much lower to keep the landing.
+pub fn c1_levels_saved(ps: &PsPlan) -> u32 {
+    (c1_on() && c1_takes(ps)) as u32
+}
+
 /// Relinearization epilogue folded from the following ops: x2 (Add(d, d, d)) and + constant (AddConst(d)).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Epi {
@@ -441,6 +461,22 @@ impl<'s> Builder<'s> {
         self.prog.ops.push(EmOp::MultAcc { dst: acc, pairs: aa.into_iter().zip(bb).collect(), n, epi: Epi::default() });
         Ok(true)
     }
+}
+
+/// Weighted sum plus constant at the product's top, degree 2. Earlier sources keep their own scales.
+fn lin(b: &mut Builder, level: usize, src: &[usize], w: &[f64], c: f64) -> Result<usize> {
+    let v = b.fresh();
+    b.metas[v].top = b.metas[level].top;
+    b.wsum(v, src, w)?;
+    b.add_scalar(v, c)?;
+    Ok(v)
+}
+
+fn accumulate(b: &mut Builder, dst: usize, left: &[usize], right: &[usize]) -> Result<()> {
+    if !b.mult_acc_checked(dst, left, right)? {
+        return Err(rule("evalmod", "unaligned product operands"));
+    }
+    Ok(())
 }
 
 /// OpenFHE Degree (index of the last non-zero coefficient)
@@ -1488,7 +1524,18 @@ pub fn build_evalmod_opts(st: &ScaleTables, input: FMeta, ps: &PsPlan, double_an
         };
         return build_trig_opts(st, input, ps, double_angle_its, lean, exps);
     }
-    build_chebyshev(&mut b, x, ps)?;
+    if c1_on() && c1_takes(ps) {
+        c1::build(&mut b, x)?;
+    } else if let Some(c) = even3::table(ps, double_angle_its) {
+        even3::build(&mut b, x, *c)?;
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| eprintln!("[stack] even EvalMod built with PC_EM_EVEN={}", std::env::var("PC_EM_EVEN").unwrap_or_default()));
+        build_double_angle(&mut b, x, 3)?;
+        let out = b.metas[x];
+        return Ok((b.prog, out));
+    } else {
+        build_chebyshev(&mut b, x, ps)?;
+    }
     build_double_angle_amp(&mut b, x, double_angle_its, ps.amp)?;
     if !ps.post.is_empty() {
         build_chebyshev_general(&mut b, x, &ps.post)?;

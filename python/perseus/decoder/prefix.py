@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from perseus.impl.attention import ComplexKVCache, KVCache, cache_k_push, cache_kv_push_pair, cache_kv_push_packed_complex, cache_v_push
+from perseus.impl.attention import ComplexKVCache, KVCache, cache_k_push, cache_kv_push_pair, cache_kv_push_packed_complex, cache_v_push, v_fold
 from perseus.impl.layout import encode_linear_input, rearrange_qkv_biases
 from perseus.impl.ops import NumpyOps
 from perseus.impl.rt import Rt
@@ -93,7 +93,7 @@ def plain_cache(dims, k_feat, v_feat, packing: str, rope=None, centre=False, shi
     N, hid = dims.N, dims.hid
     lin = lambda f: encode_linear_input(f, N, hid, hid)      # a linear's output layout: f[r] at r t
     if packing == "cachemir_complex":
-        kv = ComplexKVCache(dims.d_head, centre=centre, shift=shift)
+        kv = ComplexKVCache(dims.d_head, centre=centre, shift=shift, fold=v_fold(dims))
         cache_kv_push_packed_complex(rt, kv, lin(k_feat) + 1j * lin(v_feat), rope=rope, pos=0)
     else:
         kv = KVCache(dims.d_head)
@@ -114,7 +114,7 @@ def plain_cache_n(dims, k_feats, v_feats, packing: str, rope=None, centre=False,
     lin = lambda f: encode_linear_input(f, N, hid, hid)
     if packing != "cachemir_complex":
         raise ValueError("plain_cache_n: cachemir_complex only")
-    kv = ComplexKVCache(dims.d_head, centre=centre, shift=shift)
+    kv = ComplexKVCache(dims.d_head, centre=centre, shift=shift, fold=v_fold(dims))
     for p, (kf, vf) in enumerate(zip(k_feats, v_feats)):
         cache_kv_push_packed_complex(rt, kv, lin(kf) + 1j * lin(vf), rope=rope, pos=p)
     return kv

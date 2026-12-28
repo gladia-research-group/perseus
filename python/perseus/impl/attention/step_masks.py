@@ -3,20 +3,23 @@ from __future__ import annotations
 
 from ..config import SoftmaxCfg
 from ..layout import complex_vlane_mask, vlane_mask
+from .caches import v_fold
 from .diagonal import _KDIAG_FROM, _kdiag_mask_items, kdiag_at
 from .head_pack import _hp, _hp_group_item
 from .pair_heads import _pack_items, _pair
-from .push import _vpair_item
+from .push import _v_items
 from .reference import _ref_step_items
 from .score_layout import _group_mask_item, _odd_mask_item, sm_periodic
 from .softmax_masks import _fold_mask_items, _softmax_mask_items, sm_fold_affine
 
 
-def complex_attention_step_masks(rt, cfg: SoftmaxCfg, kc: int, pos_in_group: int | None, buckets: int | None = None):
+def complex_attention_step_masks(rt, cfg: SoftmaxCfg, kc: int, pos_in_group: int | None, buckets: int | None = None,
+                                 fold: int | None = None):
     """The per-step masks of the cachemir_complex attention at cache count `kc`: the softmax
     masks, the even / odd group masks of the complete K buckets plus the pending groups',
     and the V pair masks of the push at `pos_in_group` (None: no push, a cache filled once). `buckets`: the cache's
-    K buckets (default: a pushed cache's, kc // 2t; a filled cache pairs every group, impl.cross_attention)."""
+    K buckets (default: a pushed cache's, kc // 2t; a filled cache pairs every group, impl.cross_attention). `fold`: the
+    period the pushed cache sums its V buckets over (its v_fold; default: the switch's, caches.v_fold)."""
     d = rt.dims
     per = sm_periodic(rt, kc)
     affine = sm_fold_affine(rt, cfg)
@@ -24,6 +27,9 @@ def complex_attention_step_masks(rt, cfg: SoftmaxCfg, kc: int, pos_in_group: int
     hp = _hp(rt)
     items = (_softmax_mask_items(d, cfg, kc, per, affine, pair, hp) + _fold_mask_items(rt, cfg, kc)
              + _ref_step_items(d, cfg, kc, affine[0], pair))
+    if cfg.single_refresh:
+        from .single_refresh import active_items
+        items = [items[0]] + active_items(d, cfg, kc, per)
     if hp:      # SM_HEAD_PACK: the packed groups' masks (the V masks are built at the push)
         Gp_ = -(-kc // (2 * d.t))
         for pg in range(Gp_):
@@ -55,11 +61,7 @@ def complex_attention_step_masks(rt, cfg: SoftmaxCfg, kc: int, pos_in_group: int
         return items
     rr = pos_in_group
     c = (kc - 1) // d.t                     # the push's v_count // t
-    for p in range(d.d_head_real // 2):
-        i_re = ((c - 2 * p) % d.d_head + d.d_head) % d.d_head
-        i_im = ((c - 2 * p - 1) % d.d_head + d.d_head) % d.d_head
-        items.append(_vpair_item(d, i_re, i_im, rr, getattr(rt.ops, "kv_lanes", False)))
-    return items
+    return items + _v_items(d, c, rr, getattr(rt.ops, "kv_lanes", False), v_fold(d) if fold is None else fold)
 
 
 def attention_step_masks(rt, cfg: SoftmaxCfg, kc: int, pos_in_group: int):

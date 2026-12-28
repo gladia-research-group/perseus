@@ -3,7 +3,7 @@ and the attention layers with their bootstrap hints. One module per concept; eve
 # ruff: noqa: F401
 from ..config import REF_SINK
 from ..poly import rotsum
-from .caches import ComplexKVCache, KVCache
+from .caches import ComplexKVCache, KVCache, v_fold
 from .diagonal import (
                        _KDIAG_B,
                        _KDIAG_FROM,
@@ -23,6 +23,7 @@ from .head_pack import _hp, _hp_counts, _hp_group_item, _hp_slots
 from .layers import attend, mha
 from .pair_heads import _pack, _pack_items, _pack_rots, _pair, _pair_item, _pair_v, _unpair_items, _unpair_out
 from .push import (
+                       QAxis,
                        QPad,
                        _kv_bts_scope,
                        _kv_push,

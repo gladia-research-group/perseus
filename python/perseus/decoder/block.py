@@ -5,11 +5,13 @@ the rotary folded into the q / K selection masks; the logit soft-cap on the scor
 [-> post RMSNorm] -> residual. A post norm's gamma rides rms_norm's input product (no level)."""
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 
 from perseus.impl.activation import activation, gelu
 from perseus.impl.attention import mha, mha_gqa
-from perseus.impl.linear import linear, linear_multi
+from perseus.impl.linear import apply_linear_outputpack_late, linear, linear_multi, prepare_linear_input
 from perseus.impl.norm import rms_norm, rms_norm_late
 from perseus.impl.poly import eval_chebyshev, eval_chebyshev_masked
 
@@ -85,6 +87,24 @@ def _merged_glu(rt, gu, parts, act):
     return a, hs
 
 
+def _stacked_glu(rt, z, w, act, act_step):
+    """LLAMA_GATEUP_STACK (weights.gateup_stack): act(gate) * up from one ciphertext and one refresh. z holds gate / xmax in the
+    even slots and up / c in the odd ones; it has no other content, so no mask stands before its refresh (the plan's) and the
+    projection runs right above that refresh's input level. The series runs on every slot with c xmax in its coefficients
+    and its lane mask zeroes the odd slots; rot(z, 1) brings up / c to the even ones: c act(gate) up / c. After the refresh
+    up waits as it did before it, at the level of its product."""
+    ops = rt.ops
+    with rt.step(act_step):
+        a = gelu(rt, z, dataclasses.replace(act, xmax=act.xmax * w.gateup_c))
+    with rt.step("glu"):
+        # a copy of z dropped to the product's level first, so that the rotation runs there and not where the refresh
+        # lands: four units under the limit leave the glu, the down projection and the exit refresh's entry
+        u = ops.rotate(ops.level_drop(ops.copy(z), ops.headroom(4)), 1)
+        h = ops.mult(a, u)
+    _tap(rt, "gate", z); _tap(rt, act_step, a); _tap(rt, "up", u)
+    return h
+
+
 def _late_scale(ops, g, u, inv):
     """RMS_LATE: the projections of the unnormalised residual refreshed (hints that always fire: the plan sizes them; the
     compile pairs the two real refreshes on one device), then times the inverse root."""
@@ -120,6 +140,8 @@ def llama_block(rt, x, w, kv, cfgs, pos: int, rope, last: bool = False, gqa=None
     _tap(rt, "attn_res", x)
     skip = x
     late = getattr(ops, "rms_late", False)
+    if late and w.gateup is not None:
+        raise ValueError("LLAMA_GATEUP_STACK with RMS_LATE: not built")
     with rt.step("ln_2"):
         if late:        # RMS_LATE: the inverse root joins after the projections
             x, inv = rms_norm_late(rt, x, ln2, pos)
@@ -131,14 +153,19 @@ def llama_block(rt, x, w, kv, cfgs, pos: int, rope, last: bool = False, gqa=None
         pre = _bottom(rt, "gate_up")
         if pre is not None:
             x = pre(x)
-        if w.mlp:       # LLAMA_MLP_SPLIT: each power-of-two slice of the MLP its own projections (weights.mlp_parts)
+        if w.gateup is not None:
+            gu = []
+            z = apply_linear_outputpack_late(rt, prepare_linear_input(rt, x, w.gateup.d_in, w.gateup.d_out), w.gateup)
+        elif w.mlp:     # LLAMA_MLP_SPLIT: each power-of-two slice of the MLP its own projections (weights.mlp_parts)
             gu = [linear_multi(rt, x, [prt.gate, prt.up]) for prt in w.mlp]
         else:
             gu = [linear_multi(rt, x, [w.gate, w.up])]
         if late:
             gu = [_late_scale(ops, g, u, inv) for g, u in gu]
     merged = bool(w.mlp) and mlp_merged(rt.dims)
-    if merged:
+    if w.gateup is not None:
+        hs = [_stacked_glu(rt, z, w, act, act_step)]
+    elif merged:
         a, hs = _merged_glu(rt, gu, w.mlp, (act_step, act))
         acts = [a]
     else:
@@ -150,8 +177,9 @@ def llama_block(rt, x, w, kv, cfgs, pos: int, rope, last: bool = False, gqa=None
                         for prt, (g, _u) in zip(w.mlp, gu)]
             else:
                 acts = [gelu(rt, gu[0][0], act)]
-    _tap(rt, "gate", gu[0][0]); _tap(rt, act_step, acts[0]); _tap(rt, "up", gu[0][1])
-    if not merged:
+    if gu:
+        _tap(rt, "gate", gu[0][0]); _tap(rt, act_step, acts[0]); _tap(rt, "up", gu[0][1])
+    if gu and not merged:
         with rt.step("glu"):
             hs = [ops.mult(a, u) for a, (_g, u) in zip(acts, gu)]
     _tap(rt, "glu", hs[0])

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 
 from perseus.impl.config import CutMaxCfg, NormCfg, parse_cutmax, parse_gelu, parse_softmax
 
@@ -65,8 +66,13 @@ def load_configs(path: str) -> LlamaConfigs:
     act = next(j[k] for k in ("act", "silu", "gelu") if k in j)
     sc = [SoftcapCfg(float(c["cap"]), float(c["lo"]), float(c["hi"]), tuple(float(v) for v in c["coeffs"]))
           for c in (j["softcap"][f"layers.{b}.attn"] for b in range(L))] if j.get("softcap") else []
+    acts = [parse_gelu(act[f"layers.{b}.mlp.act"]) for b in range(L)]
+    side = os.path.join(os.path.dirname(resolve(path)), "gateup_c.json")    # read by LLAMA_GATEUP_STACK alone
+    if os.path.exists(side):
+        with open(side) as f:
+            acts = [dataclasses.replace(a, stack_c=float(c)) for a, c in zip(acts, json.load(f)["stack_c"], strict=True)]
     return LlamaConfigs(model=j["model"],
                         norm={k: parse_rmsnorm(v) for k, v in j["norm"].items()},
-                        act=[parse_gelu(act[f"layers.{b}.mlp.act"]) for b in range(L)],
+                        act=acts,
                         softmax=[parse_softmax(j["softmax"][f"layers.{b}.attn"]) for b in range(L)],
                         cutmax=parse_cutmax(j["cutmax"]) if "cutmax" in j else None, softcaps=sc)

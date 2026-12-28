@@ -6,7 +6,7 @@
 //! used (one rounding; FIDESlib re-levels from the top, two), so device words differ from FIDESlib's by that
 //! rounding. Details: docs/ARCHITECTURE.md "pc-gpu SparseB".
 use super::cts::{tail_steps, KeyTails, LtEnd, LtGeom, LtPts, LtStage, PtSource, LT_REGEN_DIGITS, TAIL_MIN_DIGITS_SPARSE};
-use super::evalmod::{em_work, EmMode, EvalModPlan};
+use super::evalmod::{em_drop, em_work, EmMode, EvalModPlan};
 use super::raise::RaisePlan;
 use super::{BtsKeyRing, BtsWorkShape};
 use crate::context::{Context, DevStrategy, DevWord};
@@ -275,14 +275,23 @@ impl<'a, W: DevWord> SparseBPrecomp<'a, W> {
     }
 
     /// (CtS top, EvalMod input meta, StC top) of the variant.
-    fn tops(chain: &Chain, st: &ScaleTables, cfg: &SparseBCfg) -> Result<(usize, FMeta, usize)> {
+    pub fn tops(chain: &Chain, st: &ScaleTables, cfg: &SparseBCfg) -> Result<(usize, FMeta, usize)> {
         let d = chain.level_unit;
-        let top = chain.q.len() - 1 - d * cfg.raise_drop as usize;
+        // PC_EM_C1: the series is a level shallower, the raise a level lower for the same landing
+        let series = cfg.em_series()?;
+        let saved = pc_shadow::evalmod::c1_levels_saved(&series);
+        let top = cfg.raise_drop.checked_add(saved)
+            .and_then(|levels| d.checked_mul(levels as usize))
+            .and_then(|limbs| chain.q.len().checked_sub(limbs)?.checked_sub(1))
+            .ok_or_else(|| shape("sparse_b", format!("raise drop {} exceeds the chain", cfg.raise_drop)))?;
         let raised_nf = st.sf(top as i32)? * (cfg.cts0_t as f64).exp2();
         let pt_nf = st.sf(top as i32)? * (-(cfg.cts0_t as f64)).exp2();
         let em_in = FMeta { top: top as i32, nl: 2, nf: raised_nf * pt_nf };
-        let (_, out, _) = EvalModPlan::<W>::program(st, em_in, &cfg.em_series()?, cfg.em_da)?;
-        let stc_top = if out.nl == 2 { out.top as usize - d } else { out.top as usize };
+        let (_, out, _) = EvalModPlan::<W>::program(st, em_in, &series, cfg.em_da)?;
+        let end = usize::try_from(out.top).map_err(|_| shape("sparse_b", "negative EvalMod top"))?;
+        let drop = if out.nl == 2 { em_drop(st, end) } else { 0 };
+        let stc_top = end.checked_sub(drop).ok_or_else(|| shape("sparse_b", "no level for StC"))?;
+        st.sf(stc_top as i32)?;
         Ok((top, em_in, stc_top))
     }
 

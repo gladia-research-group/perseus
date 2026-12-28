@@ -12,7 +12,7 @@ import time
 
 import numpy as np
 
-from perseus.impl.attention import (ComplexKVCache, KVCache, attention_step_masks,
+from perseus.impl.attention import (ComplexKVCache, KVCache, attention_step_masks, v_fold,
                                     complex_attention_step_masks)
 from perseus.impl.config import Configs
 from perseus.impl.driver import ImplModel
@@ -56,7 +56,8 @@ class DecodeModel(ImplModel):
         self.complex = bool(self.rt.ops.complex_payload)
         if self.complex_packing:
             # a layer whose softmax is centred on reference keys pushes its keys minus key 0 (attention._ref_*)
-            self.kv = [ComplexKVCache(self.rt.dims.d_head, centre=bool(cfgs.block(b)[2].ref_keys))
+            self.kv = [ComplexKVCache(self.rt.dims.d_head, centre=bool(cfgs.block(b)[2].ref_keys),
+                                      fold=v_fold(self.rt.dims))
                        for b in range(self.n_layers)]
         else:
             self.kv = [KVCache(self.rt.dims.d_head) for _ in range(self.n_layers)]
@@ -159,8 +160,10 @@ class DecodeModel(ImplModel):
         items = []
         for b in range(self.n_layers):
             ln1, ln2, sm, _ge = self.cfgs.block(b)
-            step_masks = complex_attention_step_masks if self.complex_packing else attention_step_masks
-            items += step_masks(self.rt, sm, pos + 1, pos % self.rt.dims.t)
+            if self.complex_packing:
+                items += complex_attention_step_masks(self.rt, sm, pos + 1, pos % self.rt.dims.t, fold=self.kv[b].v_fold)
+            else:
+                items += attention_step_masks(self.rt, sm, pos + 1, pos % self.rt.dims.t)
             for cfg in (ln1, ln2):
                 if cfg.center_scale_sq:
                     items += norm_step_masks(self.rt, cfg, pos)

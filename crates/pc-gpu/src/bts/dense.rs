@@ -687,7 +687,7 @@ mod em_low_tests {
         DensePlan::new(&chain, &setup).expect("dense plan")
     }
 
-    /// The second series (w14 on the decode's 47:2): the variants it takes raise two levels higher and leave the refresh
+    /// The second series (w14 on the decode's 47:2): it needs one (C1) or two extra levels and leaves the refresh
     /// at the drop's own landing (level, degree, the scale to rounding); every other variant is the one built without it; the
     /// rotations are the same set.
     #[test]
@@ -696,12 +696,18 @@ mod em_low_tests {
         let base = plan(None, &drops);
         let low = plan(super::super::EmLow::parse("w14@2,3,4,5"), &drops);
         let st = ScaleTables::precompute(&base.chain).expect("tables");
+        let up = if pc_shadow::evalmod::c1_on() { 1 } else { 2 };
         let steps = |p: &DensePlan| p.variants.iter().flat_map(|v| v.cts.iter().chain(&v.stc)).flat_map(|h| (1..h.geom.b).map(|i| i * h.geom.stride).chain([h.geom.b * h.geom.stride * (h.geom.g > 1) as usize])).collect::<std::collections::BTreeSet<usize>>();
         assert_eq!(steps(&base), steps(&low));
         assert_eq!((base.s0_steps(), base.tail_steps(), base.tail_steps_s0()), (low.s0_steps(), low.tail_steps(), low.tail_steps_s0()));
         for (a, b) in base.variants.iter().zip(&low.variants) {
             assert_eq!((b.drop, b.low), (a.drop, a.drop >= 2));
-            assert_eq!(b.raise_top, a.raise_top + if b.low { if a.drop == 2 { 2 } else { 4 } } else { 0 });
+            // The four-stage CtS at effective drop zero consumes one fewer level than the five-stage CtS.
+            let extra = if b.low { up } else { 0 };
+            let effective = a.drop - extra;
+            assert_eq!(b.cts.len(), if effective == 0 { 4 } else { 5 });
+            assert_eq!(b.raise_top, base.chain.q.len() - 1 - base.chain.level_unit * effective.saturating_sub(1) as usize);
+            assert_eq!(b.em_in.top, a.em_in.top + (base.chain.level_unit * extra as usize) as i32);
             for (x, y) in [(a.em_out, b.em_out), (a.out, b.out)] {
                 println!("drop {}: nf ratio - 1 = {:.1e}", a.drop, y.nf / x.nf - 1.0);
                 assert_eq!((x.top, x.nl), (y.top, y.nl), "drop {}", a.drop);
@@ -718,10 +724,16 @@ mod em_low_tests {
             let cts = |v: &VariantHost| v.cts.iter().map(|h| (h.top + 1, h.coeffs.len(), h.geom.b, h.geom.g)).collect::<Vec<_>>();
             println!("drop {}: products {} rows {:?} -> {} rows {:?}; rescales {} (sum {}) -> {} (sum {}); cost {ca:.0} -> {cb:.0}", a.drop, ka.len(), ka, kb.len(), kb, ra.len(), ra.iter().sum::<usize>(), rb.len(), rb.iter().sum::<usize>());
             println!("   CtS (rows, diagonals, b, g) {:?} -> {:?}", cts(a), cts(b));
-            assert!(!b.low || kb.len() < ka.len());
+            if b.low {
+                assert_eq!(kb.len(), if pc_shadow::evalmod::c1_on() { 10 } else { 11 });
+                if pc_shadow::evalmod::even3::table(&base.ps, 2).is_none() {
+                    assert!(kb.len() < ka.len());
+                }
+            }
         }
         // named drops only; a drop the series does not fit keeps the main one
         let some = plan(super::super::EmLow::parse("w14@1,3"), &drops);
-        assert_eq!(some.variants.iter().filter(|v| v.low).map(|v| v.drop).collect::<Vec<_>>(), [3]);
+        let expected = [1, 3].into_iter().filter(|&drop| drop >= up).collect::<Vec<_>>();
+        assert_eq!(some.variants.iter().filter(|v| v.low).map(|v| v.drop).collect::<Vec<_>>(), expected);
     }
 }

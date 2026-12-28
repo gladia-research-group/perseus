@@ -77,7 +77,16 @@ def _shared_candidates(g: Graph, sim: SimResult, hint_outs, placed) -> set:
     """Deg-2 values read only by products and key switches, at least two of them: every product rescales its own
     copy of a deg-2 operand (FIDESlib mult / multPt / multScalar / square) and a key switch carries its 2 extra limbs,
     so realizing the pending rescale once serves them all (the generic form of IMPL_REALIZE_SHARED). Effective levels
-    are unchanged; the planner's own simulation tracks the degrees, so the plan's degree pins stay exact."""
+    are unchanged; the planner's own simulation tracks the degrees, so the plan's degree pins stay exact.
+    PLAN_SHARED_FOLD=1 (default off): the sum of an input fold, v + i rot(v) (impl/linear.linear_folded), counts with
+    them, so that its rotation runs on the rescaled v."""
+    fold_on = switch_on("PLAN_SHARED_FOLD")
+
+    def folds(v, n):
+        m = [g.producer_of.get(x) for x in n.cipher_inputs if x != v] if n.op == "add" else []
+        r = g.producer_of.get(m[0].cipher_inputs[0]) if len(m) == 1 and m[0] is not None and m[0].op == "mult_i" else None
+        return r is not None and r.op == "rotate" and v in r.cipher_inputs
+
     consumers = {}
     for n in g.nodes:
         if n.is_deliberate_bts or n.hint_level is not None:
@@ -90,7 +99,7 @@ def _shared_candidates(g: Graph, sim: SimResult, hint_outs, placed) -> set:
             continue
         if g.producer_of.get(v) is None or len(cs) < 2:
             continue
-        if all(n.op in MULT_FAMILY or n.op in KS_OPS for n in cs):
+        if all(n.op in MULT_FAMILY or n.op in KS_OPS or (fold_on and folds(v, n)) for n in cs):
             out.add(v)
     return out
 

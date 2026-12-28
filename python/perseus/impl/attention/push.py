@@ -9,6 +9,7 @@ import numpy as np
 
 from ..layout import (
     complex_vlane_mask,
+    qkv_axis_mask,
     real_head_half_mask,
     real_head_tok0_mask,
     stride_mask,
@@ -31,11 +32,82 @@ def _vpair_item(d, i_re: int, i_im: int, rr: int, kv_lanes: bool):
     return ("v.cpc", i_re, i_im, rr), lambda: vpair_mask_complex(d, i_re, i_im, rr)
 
 
+def _vfold_item(d, c: int, p: int, rr: int, P: int, kv_lanes: bool):
+    """The selector of the summed V bucket p (caches.v_fold): the pair selectors of p, p + P / 2, .. as one mask over their
+    number F = d_head / P, on V times F (_vfold_in). Their blocks are N / F slots apart, so the encodings of the pair
+    selectors agree on every F-th coefficient and cancel, rounded, on the others: F times the encoding of this mask is the sum of
+    theirs, word for word."""
+    F = d.d_head // P
+
+    def build():
+        i = c - 2 * p
+        return sum(_vpair_item(d, (i - f * P) % d.d_head, (i - 1 - f * P) % d.d_head, rr, kv_lanes)[1]() for f in range(F)) / F
+    return ("v.cpf.l" if kv_lanes else "v.cpf", (c - 2 * p) % P, P, rr), build
+
+
+def _v_items(d, c: int, rr: int, kv_lanes: bool, fold: int):
+    """The selectors of a push into group c on lane rr, one a V bucket (`fold`: caches.v_fold's period)."""
+    if fold:
+        return [_vfold_item(d, c, p, rr, fold, kv_lanes) for p in range(fold // 2)]
+    return [_vpair_item(d, (c - 2 * p) % d.d_head, (c - 2 * p - 1) % d.d_head, rr, kv_lanes)
+            for p in range(d.d_head_real // 2)]
+
+
+def _vfold_in(rt, v, P: int):
+    """V (the push's own ciphertext) times F = d_head / P by doublings (no level), in a step of its own: the push's other
+    names stay the plan's. A pending rescale is paid first (the selector products pay it either way): the rescale of a
+    double rounds differently, and every residue of a summed bucket is the sum of the buckets it replaces. The refresh
+    lands with one (a deliberate refresh is not realized); a planned V level (level_to) pays it before, and nothing is
+    added there."""
+    ops, F = rt.ops, rt.dims.d_head // P
+    with rt.step("vfold") if hasattr(ops, "inf") else contextlib.nullcontext():
+        if getattr(ops, "noise_deg", lambda a: 1)(v) == 2:
+            # Capture must record the level change. Eager backends pay it directly.
+            v = ops.level_to(v, ops.level(v) + ops.unit) if hasattr(ops.fhe, "level_to") else ops.realize(v)
+        while F > 1:
+            v, F = ops.add(v, v), F // 2
+    return v
+
+
 class QPad:
     """mha's Q when it rides K's padding heads in the fused K + iV linear (weights.q_pad_heads): the push takes it out
     of the refreshed payload, `heads` head slots down."""
     def __init__(self, heads: int):
         self.heads = int(heads)
+
+
+class QAxis:
+    """mha's Q when it is the real axis of one fused Q + i (K, V) linear (weights.fuse_qkv), K on the odd and V on the even
+    ones of every group of `G` query heads that share a K / V head."""
+    def __init__(self, G: int):
+        self.G = int(G)
+
+
+def _split_qkv(rt, P):
+    """The fused Q + i (K, V) output as the push's real payload: K on token lane 0, V on 1, Q on 2, K and V on every query
+    head. -i P / 2 = (K, V) / 2 - i Q / 2 is masked to its odd heads (K) and its even ones (V); K comes up from head h + 1,
+    V goes down to it, and Q is what the imaginary axes of both hold. ONE conjugation at the end takes twice the real part:
+    every imaginary leftover goes there, right before the refresh. One level, as the unfused split, and only rotations the
+    push and the linears already have: V's move by a head and a lane, -t - 1, is -2 (which Q needs too) then -(t - 1)."""
+    ops, d = rt.ops, rt.dims
+    K, V = rt.mult_masks(ops.mult_i(P), [("kv.axis", 1), ("kv.axis", 0)],
+                         [lambda: qkv_axis_mask(d, True, -0.5), lambda: qkv_axis_mask(d, False, -0.5)])
+    K_up, K2 = ops.rotate_many(K, [d.t, -2])
+    V1, V2 = ops.rotate_many(V, [-1, -2])
+    X = ops.add(K, K_up)
+    X = ops.add(X, V1)
+    X = ops.add(X, ops.rotate(V2, 1 - d.t))
+    X = ops.add(X, ops.mult_i(ops.add(K2, V2)))
+    return ops.add(X, ops.conjugate(X))
+
+
+def _split_kv(rt, P):
+    """The fused K + iV output as the push's real payload: K on token lane 0, V on lane 1."""
+    ops, d = rt.ops, rt.dims
+    conj = ops.conjugate(P)
+    Kc = rt.mult_mask(ops.add(P, conj), "kv.lane0", lambda: stride_mask(d.N, d.hid, d.t, 0.5))   # K_raw
+    Vc = rt.mult_mask(ops.mult_i(ops.sub(conj, P)), "kv.lane0", lambda: stride_mask(d.N, d.hid, d.t, 0.5))
+    return ops.add(Kc, ops.rotate(Vc, -1))
 
 
 def _kv_bts_scope():
@@ -53,12 +125,17 @@ def cache_kv_push_packed_complex(rt, kv: ComplexKVCache, P_in, q=None, rope=None
     masked and bucketed (odd groups packed by the monomial i), V realified (times i, the
     monomial: no level) and scattered into the pair buckets.
     `q` (KV_LANES + QKV_LANES): the Q linear output rides the same real payload on token lane
-    2 and comes back refreshed, on lane 0 (the one refresh serves Q, K and V).
+    2 and comes back refreshed, on lane 0 (the one refresh serves Q, K and V). A QAxis: `P_in` holds Q too (_split_qkv).
     A centred cache (kv.centre) takes K minus key 0, held in kv.k_ref from the first token."""
     ops, d = rt.ops, rt.dims
     kvl = getattr(ops, "kv_lanes", False)
     kd = kdiag_at(rt, kv.k_count + 1)
     q_out = None
+    axis = q if isinstance(q, QAxis) else None
+    if axis is not None:
+        if not kvl:
+            raise ValueError("Q on the real axis of the K, V linear needs KV_LANES (one refresh for K, V and Q)")
+        q = None
     qpad = q if isinstance(q, QPad) else None
     if qpad is not None:
         if not kvl:
@@ -69,10 +146,10 @@ def cache_kv_push_packed_complex(rt, kv: ComplexKVCache, P_in, q=None, rope=None
     if kvl:
         # KV_LANES: realify first (both halves fill every token lane), keep K on lane 0 and V on lane 1, and refresh
         # that real payload by the real route; the K mask and the V pair masks below select the two lanes
-        conj = ops.conjugate(P_in)
-        Kc = rt.mult_mask(ops.add(P_in, conj), "kv.lane0", lambda: stride_mask(d.N, d.hid, d.t, 0.5))   # K_raw
-        Vc = rt.mult_mask(ops.mult_i(ops.sub(conj, P_in)), "kv.lane0", lambda: stride_mask(d.N, d.hid, d.t, 0.5))
-        X = ops.add(Kc, ops.rotate(Vc, -1))
+        if axis is not None:
+            X = _split_qkv(rt, P_in)
+        else:
+            X = _split_kv(rt, P_in)
         qs = None if q is None else (q if isinstance(q, list) else [q])
         if qs is not None:
             # QKV_LANES: Q (real; 2 Re by its conjugate, the lane mask's 0.5) on lane 2 of the same payload. The
@@ -95,6 +172,8 @@ def cache_kv_push_packed_complex(rt, kv: ComplexKVCache, P_in, q=None, rope=None
             q_out = [ops.rotate(X, 2 + i) for i in range(len(qs))]
             if not isinstance(q, list):
                 q_out = q_out[0]
+        if axis is not None:
+            q_out = ops.rotate(X, 2)
         K = rope_mask(rt, X, "kpush.tok0", lambda: real_head_tok0_mask(d), rope, pos)
         if kv.centre:
             K = _ref_push(rt, kv, X, K)
@@ -158,11 +237,15 @@ def cache_kv_push_packed_complex(rt, kv: ComplexKVCache, P_in, q=None, rope=None
     # bucket_v_complex
     if hp:      # packed group c // 2; an odd group's masks on the upper head slots
         c //= 2
-    keys, builds, lanes = [], [], []
-    for p in range(d.d_head_real // 2):
-        i_re = ((c - 2 * p) % d.d_head + d.d_head) % d.d_head
-        i_im = ((c - 2 * p - 1) % d.d_head + d.d_head) % d.d_head
-        key, build = _vpair_item(d, i_re, i_im, rr, kvl)
+    keys, builds = [], []
+    if kv.v_fold:
+        # the fold's period counts the groups a bucket index walks: packed ones under SM_HEAD_PACK (c // 2 above, two groups
+        # each on their own head slots), whose scores' period (sm_periodic over the even half) reaches it at twice the keys
+        cap = kv.v_fold * d.t * (2 if hp else 1)
+        if kv.v_count >= cap:
+            raise ValueError(f"KV_V_FOLD={kv.v_fold} holds {cap} keys")
+        v = _vfold_in(rt, v, kv.v_fold)
+    for key, build in _v_items(d, c, rr, kvl, kv.v_fold):
         if half:
             key, build = key + ("hp",), (lambda b=build: np.roll(b(), hp))
         keys.append(key); builds.append(build)
@@ -275,6 +358,8 @@ def _kv_push(rt, kv, payload, q=None, rope=None, pos=None):
     ops = rt.ops
     log = getattr(kv, "payload_log", None)
     if log is not None:
+        if isinstance(q, QAxis):
+            raise ValueError("a replayed push has no Q: not from a fused Q + i (K, V) payload")
         import numpy as np
         vec = lambda c: np.array(getattr(c, "vec", c))
         log.append(vec(payload) if isinstance(kv, ComplexKVCache) else tuple(vec(c) for c in payload))

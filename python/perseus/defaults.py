@@ -73,6 +73,32 @@ def default_plan(model: str, tokens: int | None = None, one_gpu: bool = True) ->
     return table.get(tokens, table.get(None))
 
 
+# A single placement and V-cache layout for the entire standalone Llama decode.
+LLAMA_SINGLE_REFRESH = "bootstrap_placements/llama31_8b_decode_ctx512_single_refresh"
+
+
+def decode_windows(model: str, a) -> list[tuple[int, str]] | None:
+    """Choose one complete plan before recording the first token. Handoff uses default_windows directly."""
+    if (model == "llama_decode" and on_one_gpu() and a.argmax and a.window_tokens == 512
+            and 0 < a.tokens < 512 and a.key_layout == "packed" and a.packing == "cachemir_complex"
+            and not (a.legacy_plan or a.cpu or a.fake or a.compile_only or a.capture or a.graphs
+                     or a.configs or a.set or a.layers is not None or a.no_coeff_rows)
+            and os.environ.get("PERSEUS_DEVICE") != "cpu" and _rtx_pro_6000_server(a.device)):
+        return [(512, LLAMA_SINGLE_REFRESH)]
+    return default_windows(model, few_gpus=on_few_gpus())
+
+
+def _rtx_pro_6000_server(device) -> bool:
+    # Query the same physical GPU as card(), without initializing a CUDA context.
+    from perseus.runner.env import physical_device
+    try:
+        result = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader",
+                                 "-i", physical_device(device)], capture_output=True, text=True, timeout=20, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.stdout.strip() == "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+
+
 def default_windows(model: str, tokens: int | None = None, few_gpus: bool = False) -> list[tuple[int, str]] | None:
     """The default window plans of `model` for a `tokens`-token context (None past the last window); `few_gpus`: the
     run has one GPU or two."""

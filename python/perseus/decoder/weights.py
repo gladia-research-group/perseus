@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 
 from perseus.settings import switch, switch_on
-from perseus.impl.layout import Dims, rearrange_qkv_weights, rearrange_wo_weights
+from perseus.impl.layout import Dims, fold_split, rearrange_qkv_weights, rearrange_wo_weights
 from perseus.impl.linear import EncodedLinear
 from perseus.impl.stream import pt_tag_fields
 
@@ -135,17 +135,21 @@ class BlockWeights:
     k: EncodedLinear | None
     v: EncodedLinear | None
     out: EncodedLinear
-    gate: EncodedLinear
-    up: EncodedLinear
+    gate: EncodedLinear | None
+    up: EncodedLinear | None
     down: EncodedLinear
     tag: str = ""
     kv: EncodedLinear | None = None   # cachemir_complex: the fused K + iV linear (k, v unused)
     post1: np.ndarray | None = None   # Arch.post_norms: the attention output norm's gamma / inv_out_scale, (dim,)
     post2: np.ndarray | None = None   # the MLP output norm's
     q_pad: int = 0                    # Q's head slots in `kv`: its heads moved this many slots up (q_pad_heads)
-    kv_entry: str = "kv"              # the slot cache entry of `kv` ("kvq" with Q on it)
+    kv_entry: str = "kv"              # the slot cache entry of `kv` ("kvq" with Q on it, "qkvoe" with Q on its real axis)
     qkv_bias: np.ndarray | None = None    # Arch.qkv_bias: push_bias's slot vector
     mlp: tuple = ()                   # LLAMA_MLP_SPLIT: the MLP's parts (MlpPart), gate / up / down = part 0's
+    gateup: EncodedLinear | None = None   # LLAMA_GATEUP_STACK: gate | up / gateup_c as one linear (gate, up: None)
+    gateup_c: float = 0.0
+    q_axis: int = 0                   # LLAMA_QKV_FUSE: `kv` is Q + i (K, V), this many query heads a K / V head (fuse_qkv)
+    out_entry: str = "out"            # the slot cache entry of `out` (LLAMA_OUT_FOLD: its folded plaintexts)
 
 
 @dataclasses.dataclass
@@ -192,6 +196,40 @@ def mlp_merged(dims: Dims) -> bool:
     parts = mlp_parts(dims)
     return (switch_on("LLAMA_MLP_MERGE") and len(parts) > 1
             and dims.N // max(dims.hid, parts[0][1]) >= len(parts))
+
+
+def gateup_stack(dims: Dims, act) -> float:
+    """LLAMA_GATEUP_STACK=1 (default 0): gate and up as ONE hid -> 2E linear, gate in the even slots of one real ciphertext
+    and up / c in the odd ones (stacked_gate_up), so the gate's refresh covers both and the projection runs as low as that
+    refresh's input may lie. The SiLU series runs on every slot; its lane mask zeroes the odd ones; up comes back by one
+    rotation. Returns c, the layer's scale of up (GeluCfg.stack_c), or 0.0 when off or where the file gives the layer 0
+    (it keeps its two linears)."""
+    if not switch_on("LLAMA_GATEUP_STACK") or act.stack_c == 0.0:
+        return 0.0
+    if 2 * dims.E != dims.N or mlp_parts(dims):
+        raise ValueError(f"LLAMA_GATEUP_STACK needs an unsplit MLP with 2E = N (E {dims.E}, N {dims.N})")
+    if act.method != "chebyshev" or act.stack_c is None:
+        raise ValueError("LLAMA_GATEUP_STACK needs a Chebyshev activation and gateup_c.json next to the configs")
+    return act.stack_c
+
+
+def stacked_gate_up(Gate, Up, c: float, N: int, hid: int, E: int):
+    """The (hid, 2E) matrix of the stacked linear. Its output slot m holds column interleave_idx(m, hid, 2E) (tp = 1), so
+    slot 2m gets the gate feature today's gate has there, interleave_idx(m, hid, E), and slot 2m + 1 that up feature / c."""
+    from perseus.impl.layout import interleave_idx
+    if 2 * E != N:
+        raise ValueError(f"stacked gate | up needs 2E = N (E {E}, N {N})")
+    m = np.arange(E)
+    f = interleave_idx(m, hid, E)
+    S = np.zeros((hid, N), dtype=np.result_type(Gate, Up))
+    S[:, interleave_idx(2 * m, hid, N)] = Gate[:, f]
+    S[:, interleave_idx(2 * m + 1, hid, N)] = Up[:, f] / c
+    return S
+
+
+def gateup_entry(c: float) -> str:
+    """The slot cache entry of a stacked linear: its c in the name (_folded_config, the cache's key, does not hold it)."""
+    return f"gateup.c{float(c)!r}"
 
 
 def interleave_rows(W, d: int):
@@ -245,6 +283,57 @@ def pad_q(Q, dims: Dims, off: int):
     out = np.zeros_like(Q)
     out[:, src + off] = Q[:, src]
     return out
+
+
+def qkv_axis(dims: Dims) -> int:
+    """LLAMA_QKV_FUSE=<G>: Q and the distinct K and V in one complex linear (fuse_qkv) for a model of G query heads per K / V
+    head (Llama-3-8B: 4); a power of two, no padded head slots. 0 (default): two linears."""
+    G = int(switch("LLAMA_QKV_FUSE", "0") or 0)
+    if not G:
+        return 0
+    if G < 2 or G & (G - 1) or dims.H % G or dims.H != dims.H_real:
+        raise ValueError(f"LLAMA_QKV_FUSE={G}: 2, 4, ... query heads per K / V head and unpadded heads, got {dims}")
+    if switch_on("LLAMA_GQA"):
+        raise ValueError("LLAMA_QKV_FUSE holds the expanded K / V cache: not with LLAMA_GQA")
+    return G
+
+
+def fuse_qkv(Q, K, V, H: int, G: int):
+    """Q + i M (rearranged columns r = h + H i): the G query heads of a group read one K / V head, so half of their
+    expanded K columns and half of their V columns are enough: M has K on the odd heads and V on the even ones. The copy
+    each lacks is one head away (attention._split_qkv), up for K and down for V, inside the group for every even G."""
+    if G % 2 or H % G:
+        raise ValueError(f"fuse_qkv: an even number of query heads per K / V head, got {G} of {H}")
+    odd = (np.arange(Q.shape[1]) % H) % 2 == 1
+    return Q + 1j * np.where(odd[None, :], K, V)
+
+
+def out_fold(dims: Dims) -> int:
+    """LLAMA_OUT_FOLD: 0 off (default); 1 the out projection on a folded input (linear.linear_folded), as many baby steps as
+    giant steps (16 x 16 for Llama-3-8B); another value: that many baby steps (32: the unfolded linear's, half its giants)."""
+    v = int(switch("LLAMA_OUT_FOLD", "0") or 0)
+    return fold_split(dims.N, dims.hid, dims.hid, 0 if v == 1 else v)[0] if v else 0
+
+
+def out_fold_at(dims: Dims, b: int, n_layers: int) -> int:
+    """out_fold for block b: LLAMA_OUT_FOLD_SKIP lists the blocks that stay unfolded (negative from the end, `none`: every
+    block folds). Default 0,-1: there the out projection reads a fresh refresh at 25 limbs instead of 6, and a card that
+    stores weight rows keeps real (mirrored) ones at any limb count but complex ones up to its limit only."""
+    s = switch("LLAMA_OUT_FOLD_SKIP", "0,-1") or "none"
+    skip = () if s == "none" else [int(x) % n_layers for x in s.split(",")]
+    return 0 if b in skip else out_fold(dims)
+
+
+def fused_rot_steps(dims: Dims) -> set[int]:
+    """The rotations LLAMA_QKV_FUSE and LLAMA_OUT_FOLD use (for Llama-3-8B all are the port's already: no new key)."""
+    steps = set()
+    if qkv_axis(dims):
+        steps |= {dims.t, -1, -2, 1 - dims.t}
+    b = out_fold(dims)
+    if b:
+        g = fold_split(dims.N, dims.hid, dims.hid, b)[1]
+        steps |= {dims.N // 2} | {k * dims.t ** 2 for k in range(1, b)} | {k * b * dims.t ** 2 for k in range(1, g)}
+    return steps
 
 
 @dataclasses.dataclass
@@ -360,6 +449,26 @@ class LlamaWeights:
                                                                outputpack=outputpack).pts)
         return EncodedLinear(d_in, d_out, pts, None, None, outputpack)
 
+    @property
+    def q_axis(self) -> int:
+        c = self.store.config
+        G, H, H_kv = qkv_axis(self.dims), int(c["num_attention_heads"]), int(c["num_key_value_heads"])
+        if G and G * H_kv != H:
+            raise ValueError(f"LLAMA_QKV_FUSE={G}: this model has {H} query heads on {H_kv} K / V heads")
+        return G
+
+    def out_fold(self, b: int) -> int:
+        return out_fold_at(self.dims, b, int(self.store.config["num_hidden_layers"])) if self.packing == "cachemir_complex" else 0
+
+    def out_entry(self, b: int) -> str:
+        """Block b's out projection's slot cache entry: its folded plaintexts depend on their baby steps."""
+        n = self.out_fold(b)
+        return f"outf{n}" if n else "out"
+
+    def _folded(self, name, W_build, d: int, bstep: int):
+        pts = self._cached(name, lambda: EncodedLinear.encode_folded(W_build(), self.dims.N, d, d, bstep).pts)
+        return EncodedLinear(d, d, pts, fold=bstep)
+
     def attach_coeffs(self, lin: EncodedLinear, name: str):
         """Give `lin` (the slot cache entry `name`) its coefficient rows and tags (see _coeffs) when pinned memory
         is configured. Separate from _linear, whose source keys the slot cache."""
@@ -416,23 +525,35 @@ class LlamaWeights:
         pre = f"b{b}."
         lin = lambda n, f, i, o, op=False: self._linear(pre + n, f, i, o, op)
         cplx = self.packing == "cachemir_complex"
+        c = gateup_stack(d, self.cfgs.block(b)[3])
+        pair = not mlp_parts(d) and not c       # gate and up as two linears of the whole MLP
         post = [None, None]
         if self.arch.post_norms:
             post = [np.asarray(v, dtype=np.float64)
                     for v in self._cached(pre + "post", lambda: np.stack([mats().post1, mats().post2]))]
         off = q_pad_heads(d) if cplx else 0
+        G = self.q_axis if cplx else 0
+        b_out = self.out_fold(b)
         w = BlockWeights(
-            q=None if off else lin("q", lambda: mats().Q, hid, hid),
+            q=None if off or G else lin("q", lambda: mats().Q, hid, hid),
             k=None if cplx else lin("k", lambda: mats().K, hid, hid),
             v=None if cplx else lin("v", lambda: mats().V, hid, hid),
-            out=lin("out", lambda: mats().O, hid, hid),
-            gate=None if mlp_parts(d) else lin("gate", lambda: mats().Gate, hid, E, cplx),
-            up=None if mlp_parts(d) else lin("up", lambda: mats().Up, hid, E, cplx),
+            out=(self._folded(pre + self.out_entry(b), lambda: mats().O, hid, b_out) if b_out
+                 else lin("out", lambda: mats().O, hid, hid)),
+            gate=lin("gate", lambda: mats().Gate, hid, E, cplx) if pair else None,
+            up=lin("up", lambda: mats().Up, hid, E, cplx) if pair else None,
             down=None if mlp_parts(d) else lin("down", lambda: mats().Down, E, hid, cplx),
             tag=pre,
-            kv=(lin("kvq", lambda: mats().K + pad_q(mats().Q, d, off) + 1j * mats().V, hid, hid) if off
+            kv=(lin("qkvoe", lambda: fuse_qkv(mats().Q, mats().K, mats().V, d.H, G), hid, hid) if G
+                else lin("kvq", lambda: mats().K + pad_q(mats().Q, d, off) + 1j * mats().V, hid, hid) if off
                 else lin("kv", lambda: mats().K + 1j * mats().V, hid, hid)) if cplx else None,
-            post1=post[0], post2=post[1], q_pad=off, kv_entry="kvq" if off else "kv")
+            post1=post[0], post2=post[1], q_pad=off, kv_entry="qkvoe" if G else "kvq" if off else "kv",
+            q_axis=G, out_entry=self.out_entry(b))
+        if c:
+            if not cplx:
+                raise ValueError("LLAMA_GATEUP_STACK needs the cachemir_complex packing")
+            w.gateup_c = c
+            w.gateup = lin(gateup_entry(c), lambda: stacked_gate_up(mats().Gate, mats().Up, c, d.N, hid, E), hid, 2 * E, True)
         if self.arch.qkv_bias:
             w.qkv_bias = push_bias(*block_biases(self.store, b, d), d, off if cplx else 0)
         parts = mlp_parts(d)
@@ -485,12 +606,16 @@ class LlamaWeights:
     def linear_names(self, n_layers: int):
         """The slot cache entries of every linear the model uses."""
         cplx = self.packing == "cachemir_complex"
-        qkv = (("kvq",) if q_pad_heads(self.dims) else ("q", "kv")) if cplx else ("q", "k", "v")
+        qkv = (("kvq",) if q_pad_heads(self.dims) else ("qkvoe",) if self.q_axis else ("q", "kv")) if cplx else ("q", "k", "v")
         mlp = [f"{f}.s{o}x{w}" for o, w, _ in mlp_parts(self.dims) for f in ("gate", "up", "down")]
-        per = qkv + ("out",) + (tuple(mlp) or ("gate", "up", "down"))
+        mlp = tuple(mlp) or ("gate", "up", "down")
         K = (int(self.store.config["vocab_size"]) + self.dims.N - 1) // self.dims.N
         lm = [f"lm.c{j}" for j in range((K + 1) // 2)] if self.packing == "cachemir_complex" else [f"lm.{k}" for k in range(K)]
-        return [f"b{b}.{n}" for b in range(n_layers) for n in per] + lm
+
+        def names(b):
+            c = gateup_stack(self.dims, self.cfgs.block(b)[3])
+            return qkv + (self.out_entry(b),) + ((gateup_entry(c), "down") if c else mlp)
+        return [f"b{b}.{n}" for b in range(n_layers) for n in names(b)] + lm
 
     def build_coeff_caches(self, names, workers: int = 8):
         """The coefficient rows of these (already built) slot cache entries, in parallel processes."""

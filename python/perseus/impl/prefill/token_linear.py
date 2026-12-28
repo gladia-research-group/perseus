@@ -43,6 +43,8 @@ def dense_linear(rt, Xs, ws, ch: Chunks, in_stride: int, out_stride: int, in_sca
                  headroom=3):
     """Decode linears `ws` on every token pair of dense Xs (layout in_stride); per weight, dense outputs (out_stride).
     Inputs are refreshed when fewer than `headroom` units are left."""
+    if any(w is None or getattr(w, "fold", 0) for w in ws):
+        raise ValueError("dense_linear: a decode's fused weights (LLAMA_QKV_FUSE, LLAMA_OUT_FOLD) do not serve the prefill")
     ops = rt.ops
     P = ch.n_pairs
     pairs = []

@@ -6,7 +6,7 @@ from ..linear import linear, linear_multi
 from .caches import ComplexKVCache
 from .diagonal import _KDIAG_B, kdiag_at
 from .pair_heads import _pair
-from .push import QPad, kv_push
+from .push import QAxis, QPad, kv_push
 from .pv_product import complex_softmax_v, softmax_v
 from .reference import _centre_mapped, _map_in_scale, _ref0_score, _ref_check, _ref_sink_only, uncentred_only
 from .rope import Rope
@@ -47,15 +47,15 @@ def mha(rt, x, w, kv, sm_cfg: SoftmaxCfg, rope: Rope | None = None, pos: int | N
         ops.bootstrap_hint(x, ops.headroom(0 if qkvl else 1), True)
         if pre_linear is not None:
             x = pre_linear(x)
-        if cplx and w.q is None:          # Q rides K's padding heads (weights.q_pad_heads): one linear
-            if not qkvl:
-                raise ValueError("mha: Q on K's padding heads needs KV_LANES + QKV_LANES")
-            P, q = linear(rt, x, w.kv), QPad(w.q_pad)
+        if cplx and w.q is None:          # one linear: Q on K's padding heads (weights.q_pad_heads) or on the real axis
+            if not qkvl:                  # of i (K, V) (weights.fuse_qkv)
+                raise ValueError("mha: Q in the K / V linear needs KV_LANES + QKV_LANES")
+            P, q = linear(rt, x, w.kv), QAxis(w.q_axis) if w.q_axis else QPad(w.q_pad)
         elif cplx:
             P, q = linear_multi(rt, x, [w.kv, w.q])
         else:
             k, v, q = linear_multi(rt, x, [w.k, w.v, w.q])
-    if not isinstance(q, QPad):
+    if not isinstance(q, (QPad, QAxis)):
         tap("attn.q", q)
     tap("attn.kv", P if cplx else k)
     with rt.step("kv_push"):

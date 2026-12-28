@@ -238,6 +238,49 @@ def encode_weight_matrix_fast(W, N: int, d_in: int, d_out: int, outputpack: bool
     return flat.astype(np.complex128 if np.iscomplexobj(W) else np.float64, copy=False).take(idx)
 
 
+@functools.lru_cache(maxsize=None)
+def fold_split(N: int, d_in: int, d_out: int, bstep: int = 0) -> tuple[int, int]:
+    """(baby, giant) steps of a folded square linear (encode_weight_matrix_folded): r_i / 2 complex diagonals. `bstep` 0:
+    as many babies as giants (Llama 16 x 16, the fewest rotations)."""
+    p = cm_params(N, d_in, d_out)
+    if p.alpha != 1 or p.r_o != 1 or p.r_i < 2 or p.r_i * p.t * p.t != N:
+        raise ValueError(f"an input fold needs a square linear with one output block and r_i t^2 = N, got {p}")
+    half = p.r_i // 2
+    b = int(bstep) or 1 << (half.bit_length() - 1) // 2
+    if half % b:
+        raise ValueError(f"{b} baby steps do not divide the {half} folded diagonals")
+    return b, half // b
+
+
+def encode_weight_matrix_folded(W, N: int, d_in: int, d_out: int, bstep: int = 0) -> np.ndarray:
+    """A real square W for an input folded onto the imaginary axis, u = x + i rot(x, N/2): diagonals j and j + r_i / 2 read
+    inputs N/2 slots apart, so (D_j - i D_(j + r_i/2)) / 2 on u gives both on the real axis, and z + conj z of the sum is
+    x @ W (linear.linear_folded): r_i / 2 complex plaintexts for r_i real ones. The 1/2 is in the weights. The two
+    diagonals are taken in output coordinates and then moved back by the folded linear's own giant step."""
+    W = np.asarray(W)
+    if np.iscomplexobj(W) or W.shape != (d_in, d_out):
+        raise ValueError(f"a real ({d_in}, {d_out}) weight, got {W.dtype} {W.shape}")
+    p = cm_params(N, d_in, d_out)
+    b, _g = fold_split(N, d_in, d_out, bstep)
+    half, i = p.r_i // 2, np.arange(N)
+    out = np.empty((half, N), dtype=np.complex128)
+    for j in range(half):
+        ip = (i - (j // b) * b * p.t * p.t) % N
+        col = ip // p.t
+        out[j].real = 0.5 * W[(col + j * p.t + ip % p.t) % p.d, col]
+        out[j].imag = -0.5 * W[(col + (j + half) * p.t + ip % p.t) % p.d, col]
+    return out
+
+
+def qkv_axis_mask(dims: Dims, odd: bool, scale: float) -> np.ndarray:
+    """Token lane 0 of the odd (K) or even (V) query heads: where a fused Q + i (K, V) linear (weights.fuse_qkv) holds K and V
+    on its imaginary axis."""
+    r = np.arange(dims.hid)
+    out = np.zeros(dims.N)
+    out[r[(r % dims.H) % 2 == int(odd)] * dims.t] = scale
+    return out
+
+
 def encode_bias_vector(b, N: int, d_in: int, d_out: int, fill: bool = True) -> np.ndarray:
     """encode_bias_vector (cachemir_linear_utils.cu)."""
     b = np.asarray(b).ravel()

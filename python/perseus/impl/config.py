@@ -136,6 +136,7 @@ class SoftmaxCfg:
     # by a sum near the noise. half_gain (a power of two): they are scaled up by it, so a flat row's squares stay above it too.
     # The paged CCMM prefill takes 2 centred on key 0 (ref_keys, no shift_vec; ccmm_paged._half_softmax)
     half_first: int = 0
+    single_refresh: tuple = ()  # Static constants for the experimental one-refresh softmax.
     half_mu: float = 1.0
     half_gain: float = 1.0
     # probs_refresh: a deliberate real refresh of the softmax's output (attention.attend)
@@ -197,6 +198,11 @@ class GeluCfg:
     # into its columns). Empty: this config on every block.
     perm: tuple = ()
     blocks: tuple = ()
+    # LLAMA_GATEUP_STACK (decoder/weights.gateup_stack): the up projection rides the gate's ciphertext as up / stack_c in
+    # the odd slots; stack_c puts it inside [cheb_a, cheb_b], where the series also runs on those slots before its mask
+    # zeroes them. From gateup_c.json next to the configs (decoder/config.load_configs); None: no such file, 0: this layer
+    # keeps two linears.
+    stack_c: float | None = None
 
     def block(self, m: int) -> "GeluCfg":
         """The approximation of the MLP's output block m."""
@@ -336,7 +342,7 @@ def parse_softmax(j: dict) -> SoftmaxCfg:
         gs_num_refresh=int(j.get("gs_num_refresh", 0)), gs_num_first=int(j.get("gs_num_first", 0)),
         cap_fold=int(j.get("cap_fold", 0)), shift_vec=_tup(j.get("shift_vec")), shift_quad=_tup(j.get("shift_quad")), shift_bias=_tup(j.get("shift_bias")),
         shift_lnkc=_tup(j.get("shift_lnkc")), probs_refresh=int(j.get("probs_refresh", 0)),
-        recip_mu=float(j.get("recip_mu", 1.0)), half_first=int(j.get("half_first", 0)), half_mu=float(j.get("half_mu", 1.0)), half_gain=float(j.get("half_gain", 1.0)))
+        recip_mu=float(j.get("recip_mu", 1.0)), half_first=int(j.get("half_first", 0)), single_refresh=tuple(j.get("single_refresh", ())), half_mu=float(j.get("half_mu", 1.0)), half_gain=float(j.get("half_gain", 1.0)))
 
 
 def parse_gelu(j: dict) -> GeluCfg:
