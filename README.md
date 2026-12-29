@@ -1,8 +1,7 @@
 > [!NOTE]
-> **News.** Llama-3.1-8B decode now defaults to one softmax refresh per layer on a single
-> RTX PRO 6000 Blackwell Server Edition with encrypted argmax. In two paired trials the plan took
-> **2.971 s per token**, **10.81% less time** than the previous 3.331 s. We timed the last ten
-> positions of a 512-token window. A second prompt saved 10.51% in one trial.
+> **News.** Perseus now decodes fully encrypted Llama-3.1-8B in **2.97 s per token** on one RTX PRO 6000.
+> On a single B200, our earlier result was **2.40 s per token**, compared with **1.39 s per token**
+> for [Belfort’s closed-source Bel-0](https://bel.belfortlabs.com/about/results).
 >
 > Perseus now supports multi-GPU inference! A 128-token Llama-3-8B prefill runs fully encrypted in 26.7 s
 > on two GPUs, 1.69× faster than on one ([Two GPUs](#two-gpus)).
