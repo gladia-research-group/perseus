@@ -156,20 +156,6 @@ SANA-Sprint 0.6B & one $768\times768$ image & \sanamem\ GiB & \textbf{\tgsanaone
 \tcap{Transformers on one and two NVIDIA RTX PRO 6000 (PCIe) and one NVIDIA B200, 128-bit security. Llama, Gemma and GPT-2 decode
 at a 512-token context. Decode includes the encrypted argmax, except for Gemma. Peak memory is on one RTX PRO 6000, $^\dagger$when
 decoding 16 tokens. Llama decode uses different plans on one and two GPUs.}
-\par\vspace{10pt}
-\begin{tabularx}{\linewidth}{lL{1}rrPr}
-\toprule
-\textbf{Trial model} & \textbf{Task} & \textbf{Pairs} & \textbf{Baseline} & \textbf{Trial} & \textbf{Time saved} \\
-\midrule
-Llama-3.1-8B & 128-token prefill & 1 & 45.264\ s & \textbf{45.200\ s} & 0.14\% \\
-Llama-3.1-8B & decode per token & 2 & 3.331\ s & \textbf{2.971\ s} & 10.81\% \\
-GPT-2 small & 128-token prefill & 2 & 5.611\ s & \textbf{5.551\ s} & 1.07\% \\
-GPT-2 small & decode per token & 2 & 1.354\ s & \textbf{1.251\ s} & 7.65\% \\
-ViT-B/16 & one image & 2 & 15.182\ s & \textbf{15.047\ s} & 0.89\% \\
-BERT-base & 128 tokens & 2 & 6.865\ s & \textbf{6.793\ s} & 1.05\% \\
-\bottomrule
-\end{tabularx}
-\tcap{\textbf{Single-GPU trials on RTX PRO 6000.} Each pair uses the same input and GPU. Two pairs cover both run orders. Only the Llama decode trial became the default. In a separate 16-token Llama decode with the position cache off, peak memory fell from 48.91 to 48.34 GiB.}
 \end{tbl}
 
 \begin{tbl}
@@ -216,7 +202,7 @@ decode (s / token) & AR-HE (Kanpak and Unat, 2026) & 32 & 1569.0\nt{\dagger} & H
 \bottomrule
 \end{tabularx}
 \tcap{Tokens: the prompt (prefill) or the context (decode). $^\dagger$Composed from partial timings, not run end to end.
-$^*$Amortized over a batch. $^\S$Replicated on our GPU. $^\ddagger$From the company's website. \semi\ Partly released.\par RTX PRO 6000 trials. Prefill 45.264\,s $\to$ 45.200\,s, decode per token 3.331\,s $\to$ 2.971\,s. In a separate 16-token Llama decode with the position cache off, peak memory fell from 48.91 to 48.34 GiB.}
+$^*$Amortized over a batch. $^\S$Replicated on our GPU. $^\ddagger$From the company's website. \semi\ Partly released.}
 \end{tbl}
 
 \begin{tbl}
@@ -246,7 +232,7 @@ decode (s / token) & AR-HE (Kanpak and Unat, 2026) & 33 & 544.0 & H100 & \no \\
  & \oc\textbf{Perseus (ours)} & \oc 512 & \oc\textbf{\gptdec} & \oc RTX PRO 6000 & \oc\yes \\
 \bottomrule
 \end{tabularx}
-\tcap{Tokens: the prompt (prefill) or the context (decode). $^\dagger$Composed from partial timings. \semi\ Partly released.\par RTX PRO 6000 experiment. prefill 5.611\,s $\to$ 5.551\,s, decode per token 1.354\,s $\to$ 1.251\,s.}
+\tcap{Tokens: the prompt (prefill) or the context (decode). $^\dagger$Composed from partial timings. \semi\ Partly released.}
 \end{tbl}
 
 \begin{tbl}
@@ -259,7 +245,7 @@ ATLAS (Xie et al., 2026) & ViT-B/16 & 2259.0 & RTX 4090 48GB & \yes \\
 \oursrow\textbf{Perseus (ours)} & ViT-B/16 & \textbf{\vitimg} & RTX PRO 6000 & \yes \\
 \bottomrule
 \end{tabularx}
-\tcap{One $224\times224$ image. $^*$Amortized over a batch of 32, retrained model.\par RTX PRO 6000 experiment. per image 15.182\,s $\to$ 15.047\,s.}
+\tcap{One $224\times224$ image. $^*$Amortized over a batch of 32, retrained model.}
 \end{tbl}
 
 \begin{tbl}
@@ -273,7 +259,7 @@ Cerium (Jayashankar et al., 2025) & BERT-base & 128 & 43.6\nt{\S} & RTX PRO 6000
 \oursrow\textbf{Perseus (ours)} & BERT-base & 128 & \textbf{\bertin} & RTX PRO 6000 & \yes \\
 \bottomrule
 \end{tabularx}
-\tcap{One sentence. $^\S$Replicated on our GPU. \semi\ Partly released.\par RTX PRO 6000 experiment. per sentence 6.865\,s $\to$ 6.793\,s.}
+\tcap{One sentence. $^\S$Replicated on our GPU. \semi\ Partly released.}
 \end{tbl}
 
 \begin{tbl}
