@@ -6,16 +6,17 @@
 //! the n / k coefficients of the subring, and b_j = e_j - a'_j t + P' s on the Q rows (e_j - a'_j t on the special
 //! ones). Then sum_j d_j a'_j has exponents = 0 mod k only, and
 //!   P' c0 + sum_j d_j b_j + (sum_j d_j a'_j) t = P' (c0 + c1 s) + sum_j d_j e_j   (mod Q P'),
-//! a ciphertext of the same plaintext under t after the division by P'. Each b_j's coefficient class i is an RLWE
-//! sample of the ring of n / k coefficients at Q P' under t's class i (t = sum_i X^i t_i(X^k), dense ternary).
+//! a ciphertext of the same plaintext under t after the division by P'. Class i of b_j is an RLWE sample of the
+//! ring of n / k coefficients at Q P' under t's class (i + j) mod k (t = sum_i X^i t_i(X^k), dense ternary).
 //!
 //! The client decrypts on the small ring: c1(X^k) t = sum_i X^i (c1 t_i)(X^k).
 use super::{mm, Client};
 use crate::error::{Error, Result};
 use crate::ntt::Ntt;
 use crate::wire::CtWire;
-use pc_core::keys::Prng;
-use pc_core::params::Chain;
+use pc_core::keys::{wide_err_max, wide_err_shift_of, Prng, WideErr};
+use pc_core::params::nbtheory::product_bits;
+use pc_core::params::{find_ring_dim, Chain, Security};
 use rayon::prelude::*;
 
 /// Row `r` (the `r`-th of the key's rows, prime `p`) of a'_j = X^-j a_j(X^k) in coefficient form: a_j's n / k
@@ -43,9 +44,7 @@ pub fn pack_row_ids(chain: &Chain) -> Vec<usize> {
 /// (the server's side of `pack_keygen`).
 pub fn pack_a_eval(chain: &Chain, k: usize, seed: &[u32; 8]) -> Result<Vec<u32>> {
     let n = chain.n;
-    if k < 2 || !k.is_power_of_two() || n % k != 0 || k > 256 {
-        return Err(Error::Params(format!("pack: subring stride {k} in a ring of {n}")));
-    }
+    check_stride_shape(n, k)?;
     let (primes, roots) = (chain.primes(), chain.roots());
     let ids = pack_row_ids(chain);
     let rows = ids.len();
@@ -227,8 +226,85 @@ pub(super) struct PackTabs {
     t: Vec<[Vec<f64>; 2]>,
 }
 
-/// The smallest ring degree N / k a pack key's coefficient classes may have (`Client::pack_keygen`).
+/// The smallest ring degree N / k a pack key's coefficient classes may have on any chain (smaller degrees are not
+/// analysed); `pack_min_degree` raises it to what the key's modulus needs.
 pub const PACK_MIN_DEGREE: usize = 8192;
+
+/// Bit length of the modulus a pack key is published at, the product of its rows' primes (`pack_row_ids`), measured
+/// as `Chain::generate` measures log QP.
+fn pack_modulus_bits(chain: &Chain) -> u32 {
+    let primes = chain.primes();
+    product_bits(&pack_row_ids(chain).iter().map(|&id| primes[id]).collect::<Vec<_>>())
+}
+
+/// Error shift t of a pack key: its error is `e = g 2^t + u - 2^(t-1)` (`pc_core::keys::WideErr`), sigma 2^t wide,
+/// with t from `pc_core::keys::wide_err_shift_of` over its rows, as for the sparse-secret keys of the same bottom
+/// shape. The switch adds sum_j d_j e_j / P' (digits below the bottom modulus q0, N terms over the k classes), which t
+/// keeps well below 1/2, the switch's own rounding (`pack_wide_error_stays_below_the_rounding`); 0 when P' leaves no
+/// room.
+fn pack_err_shift(chain: &Chain) -> u32 {
+    wide_err_shift_of(chain, chain.level_unit - 1, chain.p_sparse)
+}
+
+/// The HE standard's ring dimension for a key of a `bits`-bit modulus and an error `shift` bits wider than sigma, at
+/// `security`. The attacks see the modulus over the error, so the key reads as `bits - shift` bits (upstream's
+/// `security/results/summary.md`, "Wide error vs a smaller modulus"). None without a security level
+/// (`Security::NotSet`), whose log QP `Chain::generate` does not check either.
+fn standard_degree(security: Security, bits: u32, shift: u32) -> Option<usize> {
+    match security {
+        Security::NotSet => None,
+        level => Some(find_ring_dim(level, bits.saturating_sub(shift)) as usize),
+    }
+}
+
+fn pack_standard_degree(chain: &Chain) -> Option<usize> {
+    standard_degree(chain.spec.security, pack_modulus_bits(chain), pack_err_shift(chain))
+}
+
+/// The smallest degree N / k a pack key's coefficient classes may have on `chain`. Each class is an RLWE sample of
+/// that degree at the key's modulus under a dense ternary secret, with the key's error (`pack_err_shift`), so the
+/// degree meets the HE standard for that modulus over that error (`standard_degree`) and never falls below
+/// `PACK_MIN_DEGREE`. With every special prime in P' the modulus is about 300 bits, which a narrow error would need
+/// degree 16384 for; the wide error makes it read as about 127 bits on n32 (135 on n64), within degree 8192.
+fn pack_min_degree(chain: &Chain) -> usize {
+    pack_standard_degree(chain).map_or(PACK_MIN_DEGREE, |d| d.max(PACK_MIN_DEGREE))
+}
+
+/// The largest subring stride a pack key may have on `chain` (`pack_min_degree`, and at most 256): the default
+/// stride of the bindings' `pack_keygen` and of a session's pack key slots. Below 2 when no stride is safe.
+pub fn pack_max_stride(chain: &Chain) -> usize {
+    (chain.n / pack_min_degree(chain)).min(256)
+}
+
+/// A subring stride is a power of two in 2..=256 dividing N.
+fn check_stride_shape(n: usize, k: usize) -> Result<()> {
+    if k < 2 || !k.is_power_of_two() || !n.is_multiple_of(k) || k > 256 {
+        return Err(Error::Params(format!("pack: subring stride {k} in a ring of {n}")));
+    }
+    Ok(())
+}
+
+/// Refuses a stride that is not a power of two in 2..=256 dividing N, or whose coefficient classes would fall below
+/// `pack_min_degree`, and every stride on a ring too small for that degree; the key's generation
+/// (`Client::pack_keygen`) and a session's pack key slots run it.
+pub fn check_pack_stride(chain: &Chain, k: usize) -> Result<()> {
+    let (n, min) = (chain.n, pack_min_degree(chain));
+    if pack_max_stride(chain) < 2 {
+        return Err(Error::Params(format!("pack: no subring stride keeps degree {min} in a ring of {n}")));
+    }
+    check_stride_shape(n, k)?;
+    if n / k < min {
+        let floor = match pack_standard_degree(chain) {
+            Some(d) if d >= PACK_MIN_DEGREE => match pack_err_shift(chain) {
+                0 => format!("the HE standard's degree for the key's {}-bit modulus", pack_modulus_bits(chain)),
+                t => format!("the HE standard's degree for the key's {}-bit modulus over its 2^{t} wider error", pack_modulus_bits(chain)),
+            },
+            _ => "the smallest degree analysed".to_string(),
+        };
+        return Err(Error::Params(format!("pack: stride {k} leaves degree {} below {min}, {floor} (largest stride {})", n / k, pack_max_stride(chain))));
+    }
+    Ok(())
+}
 
 impl Client {
     /// Prime ids of a pack key's rows: the bottom level's Q ids, then the bottom key's special ids.
@@ -237,28 +313,28 @@ impl Client {
     }
 
     fn pack_secret(&self, k: usize) -> Result<&[i8]> {
-        let n = self.chain.n;
-        if k < 2 || !k.is_power_of_two() || n % k != 0 || k > 256 {
-            return Err(Error::Params(format!("pack: subring stride {k} in a ring of {n}")));
-        }
+        check_stride_shape(self.chain.n, k)?;
+        self.pack_t()
+    }
+
+    /// The pack secret t (module doc).
+    fn pack_t(&self) -> Result<&[i8]> {
         self.secret.pack.as_deref().ok_or_else(|| Error::Params("pack: the secret has no pack secret (ClientSecret::with_pack)".into()))
     }
 
     /// The pack key of stride `k` (module doc): `b`, `[k][row][N]` u32 words in eval form over `pack_ids`, its `a`
-    /// rows `pack_a_row(seed, ..)`.
-    /// Refused when the coefficient classes would fall below `PACK_MIN_DEGREE` (each class is an RLWE sample in
-    /// degree N / k under a dense ternary secret: ~262 bits at the 112-bit bottom key modulus for N / k = 8192;
-    /// smaller degrees are not analysed).
+    /// rows `pack_a_row(seed, ..)`, its errors sigma 2^t wide (`pack_err_shift`). Refused when `check_pack_stride`
+    /// refuses the stride: one that is not a power of two in 2..=256 dividing N, or whose coefficient classes would
+    /// fall below `pack_min_degree`.
     pub fn pack_keygen(&self, k: usize, seed: &[u32; 8], prng: &mut Prng) -> Result<Vec<u32>> {
-        if self.chain.n / k.max(1) < PACK_MIN_DEGREE {
-            return Err(Error::Params(format!("pack: stride {k} leaves degree {} below {PACK_MIN_DEGREE}", self.chain.n / k.max(1))));
-        }
-        let t: Vec<i64> = self.pack_secret(k)?.iter().map(|&x| x as i64).collect();
+        check_pack_stride(&self.chain, k)?;
+        let t: Vec<i64> = self.pack_t()?.iter().map(|&x| x as i64).collect();
         let (n, nq) = (self.chain.n, self.ring.nq);
         let ids = self.pack_ids();
         let rows = ids.len();
         let te: Vec<Vec<u32>> = ids.par_iter().map(|&id| self.ring.eval_row(&t, id)).collect();
-        let errs: Vec<Vec<i64>> = (0..k).map(|_| self.gauss.sample_vec(prng, n)).collect();
+        let shift = pack_err_shift(&self.chain);
+        let errs: Vec<WideErr> = (0..k).map(|_| WideErr::sample(&self.gauss, prng, n, shift)).collect();
         let pm = self.ring.gadget(self.ring.kps);
         let mut out = vec![0u32; k * rows * n];
         out.par_chunks_mut(n).enumerate().for_each(|(i, b)| {
@@ -268,7 +344,8 @@ impl Client {
             let mut a = vec![0u32; n];
             pack_a_row(seed, j, r, p, k, &mut a);
             self.ring.ntt[id].fwd(&mut a);
-            let e = self.ring.eval_row(&errs[j], id);
+            let mut e: Vec<u32> = errs[j].residues(p).into_iter().map(|x| x as u32).collect();
+            self.ring.ntt[id].fwd(&mut e);
             let s = &self.s_eval[id];
             for x in 0..n {
                 let mut v = e[x] as u64 + p - mm(a[x], te[r][x], p);
@@ -281,8 +358,8 @@ impl Client {
         Ok(out)
     }
 
-    /// Max |e| of a pack key's relation b_j + a'_j t - P' s (checks).
-    pub fn pack_relation_max_err(&self, k: usize, seed: &[u32; 8], words: &[u32]) -> Result<i64> {
+    /// The error rows of a pack key's relation e_j = b_j + a'_j t - P' s, in coefficient form, `[k][row]` (checks).
+    fn pack_relation_rows(&self, k: usize, seed: &[u32; 8], words: &[u32]) -> Result<Vec<Vec<u32>>> {
         let t: Vec<i64> = self.pack_secret(k)?.iter().map(|&x| x as i64).collect();
         let (n, nq) = (self.chain.n, self.ring.nq);
         let ids = self.pack_ids();
@@ -305,7 +382,26 @@ impl Client {
                 let s = &self.s_eval[id];
                 let mut e: Vec<u32> = (0..n).map(|x| ((b[x] as u64 + mm(a[x], te[r][x], p) + if id < nq { p - mm(pm[id], s[x], p) } else { 0 }) % p) as u32).collect();
                 self.ring.ntt[id].inv(&mut e);
-                e.iter().map(|&x| (x as i64).min(p as i64 - x as i64)).max().unwrap_or(0)
+                e
+            })
+            .collect())
+    }
+
+    /// Max |e| / 2^t of a pack key's relation b_j + a'_j t - P' s over its k parts, t = `pack_err_shift` (checks): from
+    /// the CRT of the rows for a wide error (`pc_core::keys::wide_err_max`), row by row for a narrow one.
+    pub fn pack_relation_max_err(&self, k: usize, seed: &[u32; 8], words: &[u32]) -> Result<i64> {
+        let erows = self.pack_relation_rows(k, seed, words)?;
+        let primes: Vec<u64> = self.pack_ids().iter().map(|&id| self.ring.primes[id]).collect();
+        let shift = pack_err_shift(&self.chain);
+        Ok(erows
+            .par_chunks(primes.len())
+            .map(|part| {
+                if shift > 0 {
+                    let rs: Vec<Vec<u64>> = part.iter().map(|r| r.iter().map(|&x| x as u64).collect()).collect();
+                    wide_err_max(&primes, &rs, shift).ceil() as i64
+                } else {
+                    part.iter().zip(&primes).map(|(r, &p)| r.iter().map(|&x| (x as i64).min(p as i64 - x as i64)).max().unwrap_or(0)).max().unwrap_or(0)
+                }
             })
             .max()
             .unwrap_or(0))
@@ -376,6 +472,7 @@ mod tests {
     use crate::wire::{pack_frame_part, CtHeader};
     use pc_core::encode::{Complex, Payload};
     use pc_core::modmul::{invmod, mulmod};
+    use pc_core::params::ChainSpec;
 
     /// x in [0, prod q) from its residues (mixed radix).
     fn crt(q: &[u64], inv: &[u64], v: &[u64]) -> u128 {
@@ -392,10 +489,21 @@ mod tests {
     /// subring coefficients: the frame decrypts under the pack secret to the plaintext, up to the frame's rounding.
     #[test]
     fn pack_switch_on_the_host() {
+        switch_on_the_host("n32/lp4b3/lp2b1");
+    }
+
+    /// The same switch through wide-error keys: n32 (P' is all nine special primes, t = 181) and n32/lp4b3 (t = 41).
+    #[test]
+    fn pack_switch_on_the_host_wide() {
+        switch_on_the_host("n32");
+        switch_on_the_host("n32/lp4b3");
+    }
+
+    fn switch_on_the_host(preset: &str) {
         let mut g = Prng::from_seed([21, 1, 2, 3, 4, 5, 6, 7], 0);
         let sec = ClientSecret::generate_h(&mut g, 1 << 16, 72).unwrap().with_pack(&mut g);
         let sec = ClientSecret::from_bytes(&sec.to_bytes()).unwrap();
-        let c = Client::new("n32/lp4b3/lp2b1", sec).unwrap();
+        let c = Client::new(preset, sec).unwrap();
         let (k, n, unit) = (8usize, c.chain.n, c.chain.level_unit);
         let seed = [9u32, 8, 7, 6, 5, 4, 3, 2];
         let key = c.pack_keygen(k, &seed, &mut g).unwrap();
@@ -403,7 +511,7 @@ mod tests {
         let ids = c.pack_ids();
         let rows = ids.len();
         let q: Vec<u64> = ids.iter().map(|&i| c.ring.primes[i]).collect();
-        let inv: Vec<u64> = (0..rows).map(|i| invmod(q[..i].iter().fold(1u64, |a, &p| mulmod(a, p % q[i], q[i])), q[i])).collect();
+        let inv: Vec<u64> = (0..unit).map(|i| invmod(q[..i].iter().fold(1u64, |a, &p| mulmod(a, p % q[i], q[i])), q[i])).collect();
         let level = (0..=64u32).rev().find(|&l| c.top_of(l).ok() == Some(unit - 1)).unwrap();
         let meta = c.fresh_meta(level, 1).unwrap();
         let v: Vec<Complex> = (0..n / 2).map(|i| Complex::new(((i * 37) % 101) as f64 / 50.0 - 1.0, ((i * 11) % 7) as f64 / 7.0)).collect();
@@ -450,12 +558,34 @@ mod tests {
                 })
             })
             .collect();
-        // exact division by P', rounded, mod Q
-        let big: u128 = q[..unit].iter().map(|&p| p as u128).product();
-        let ps: u128 = q[unit..].iter().map(|&p| p as u128).product();
+        // exact division by P', rounded, mod Q, in words at any width: x + (P' - 1) / 2 less its residue modulo P'
+        // (Garner's mixed-radix digits over P'), times P'^-1, on each Q row
+        let sp = &q[unit..];
+        let ginv: Vec<u64> = (0..sp.len()).map(|j| invmod(sp[..j].iter().fold(1u64, |a, &p| mulmod(a, p % sp[j], sp[j])), sp[j])).collect();
+        let pmod: Vec<u64> = (0..unit).map(|r| sp.iter().fold(1u64, |a, &p| mulmod(a, p % q[r], q[r]))).collect();
+        let half: Vec<u64> = (0..unit).map(|r| mulmod((pmod[r] + q[r] - 1) % q[r], q[r].div_ceil(2), q[r])).collect();
+        let pinv: Vec<u64> = (0..unit).map(|r| invmod(pmod[r], q[r])).collect();
+        let pre: Vec<Vec<u64>> = (0..unit).map(|r| sp.iter().scan(1u64, |a, &p| Some(std::mem::replace(a, mulmod(*a, p % q[r], q[r])))).collect()).collect();
         let down = |part: usize| -> Vec<Vec<u32>> {
-            let y: Vec<u128> = (0..n).map(|i| ((crt(&q, &inv, &(0..rows).map(|r| acc[r][part][i] as u64).collect::<Vec<_>>()) + ps / 2) / ps) % big).collect();
-            (0..unit).map(|r| y.iter().map(|&x| (x % q[r] as u128) as u32).collect()).collect()
+            let mut out = vec![vec![0u32; n]; unit];
+            for i in 0..n {
+                let mut dg = vec![0u64; sp.len()];
+                for j in 0..sp.len() {
+                    let x = (acc[unit + j][part][i] as u64 + (sp[j] - 1) / 2) % sp[j];
+                    let (mut sum, mut base) = (0u64, 1u64);
+                    for l in 0..j {
+                        sum = (sum + mulmod(dg[l], base, sp[j])) % sp[j];
+                        base = mulmod(base, sp[l] % sp[j], sp[j]);
+                    }
+                    dg[j] = mulmod((x + sp[j] - sum) % sp[j], ginv[j], sp[j]);
+                }
+                for r in 0..unit {
+                    let res = dg.iter().zip(&pre[r]).fold(0u64, |a, (&d, &w)| (a + mulmod(d % q[r], w, q[r])) % q[r]);
+                    let x = (acc[r][part][i] as u64 + half[r]) % q[r];
+                    out[r][i] = mulmod((x + q[r] - res) % q[r], pinv[r], q[r]) as u32;
+                }
+            }
+            out
         };
         let (o0, o1) = (down(0), down(1));
         assert!(o1.iter().all(|row| row.iter().enumerate().all(|(i, &x)| i % k == 0 || x == 0)), "c1 off the subring");
@@ -529,5 +659,145 @@ mod tests {
         time("sparse_centred 16/22", &mut || drop(c.sparse_centred(&sparse, 0, 16, 22)));
         time("decrypt packed", &mut || drop(c.decrypt(&packed, Payload::Complex).unwrap()));
         time("decrypt sparse", &mut || drop(c.decrypt(&sparse, Payload::Complex).unwrap()));
+    }
+
+    /// The floor follows the key's modulus over its error: with every special prime in P' the key's modulus is about
+    /// 300 bits, but its error is 2^t wider (t = 181 on the n32 family, 165 on n64), so it reads as about 127 bits and
+    /// keeps degree 8192 (stride 8). A low-P preset's smaller P' leaves less room (41 bits on n32/lp4b3, 127 bits
+    /// left) or none (n32/lp4b3/lp2b1, whose 112-bit modulus needs none). The full-P' moduli and shifts are those of
+    /// `security/results/moduli.txt` (columns q0P' and t).
+    #[test]
+    fn pack_floor_follows_the_key_modulus() {
+        for (preset, log_q, bits, shift, degree) in [
+            ("n32", 307.636, 308, 181, 8192),
+            ("n32a4", 307.636, 308, 181, 8192),
+            ("n32sp", 307.636, 308, 181, 8192),
+            ("n32sph", 307.636, 308, 181, 8192),
+            ("n64", 300.000, 300, 165, 8192),
+            ("n32/lp4b3", 167.871, 168, 41, 8192),
+            ("n32/lp4b3/lp2b1", 111.934, 112, 0, 8192),
+        ] {
+            let chain = Chain::generate(&ChainSpec::preset(preset).unwrap()).unwrap();
+            let primes = chain.primes();
+            let got: f64 = pack_row_ids(&chain).iter().map(|&id| (primes[id] as f64).log2()).sum();
+            assert!((got - log_q).abs() < 0.001, "{preset}: log2 q {got:.4}");
+            assert_eq!((pack_modulus_bits(&chain), pack_err_shift(&chain)), (bits, shift), "{preset}");
+            assert_eq!((pack_min_degree(&chain), pack_max_stride(&chain)), (degree, chain.n / degree), "{preset}");
+        }
+    }
+
+    /// The floor reads the error: a narrow key at n32's 308-bit pack modulus would need degree 16384, the wide one
+    /// (t = 181, 127 bits) degree 8192; at 192 bits it keeps 8192 (bound 152), at 256 bits it needs 16384 (bound 118);
+    /// without a security level there is no standard degree.
+    #[test]
+    fn pack_floor_reads_the_error_shift() {
+        assert_eq!(standard_degree(Security::Classic128, 308, 0), Some(16384));
+        assert_eq!(standard_degree(Security::Classic128, 308, 181), Some(8192));
+        assert_eq!(standard_degree(Security::Classic192, 308, 181), Some(8192));
+        assert_eq!(standard_degree(Security::Classic256, 308, 181), Some(16384));
+        assert_eq!(standard_degree(Security::NotSet, 308, 0), None);
+    }
+
+    /// On n32 the stride-8 key's error is wide: its relation holds within 64 in units of 2^181, and the error itself is
+    /// over 2^180. Stride 16 is refused before any key is drawn.
+    #[test]
+    fn pack_keygen_widens_the_error_on_n32() {
+        let mut g = Prng::from_seed([5, 4, 3, 2, 1, 0, 9, 8], 0);
+        let c = Client::new("n32", ClientSecret::generate(&mut g, 1 << 16).unwrap().with_pack(&mut g)).unwrap();
+        let seed = [1u32, 2, 3, 4, 5, 6, 7, 8];
+        let msg = c.pack_keygen(16, &seed, &mut g).unwrap_err().to_string();
+        assert!(msg.contains("stride 16 ") && msg.contains("308-bit modulus over its 2^181 wider error") && msg.contains("largest stride 8"), "{msg}");
+        let key = c.pack_keygen(8, &seed, &mut g).unwrap();
+        assert!(c.pack_relation_max_err(8, &seed, &key).unwrap() < 64);
+        let primes: Vec<u64> = c.pack_ids().iter().map(|&id| c.ring.primes[id]).collect();
+        let rows: Vec<Vec<u64>> = c.pack_relation_rows(8, &seed, &key).unwrap()[..primes.len()].iter().map(|r| r.iter().map(|&x| x as u64).collect()).collect();
+        assert!(wide_err_max(&primes, &rows, 0) > 180f64.exp2());
+    }
+
+    /// The wide error's cost: the switch adds sum_j d_j e_j / P' to a switched ciphertext (d_j: c1's coefficient
+    /// classes raised to integers below the bottom modulus q0), which the client decrypts as it is. Measured exactly on n32 at stride 8,
+    /// for a fresh bottom-level ciphertext and the key's own errors, it stays below 1/2, the rounding of the switch's
+    /// division by P', even doubled.
+    #[test]
+    fn pack_wide_error_stays_below_the_rounding() {
+        let mut g = Prng::from_seed([3, 1, 4, 1, 5, 9, 2, 6], 0);
+        let c = Client::new("n32", ClientSecret::generate(&mut g, 1 << 16).unwrap().with_pack(&mut g)).unwrap();
+        let (k, n, unit) = (8usize, c.chain.n, c.chain.level_unit);
+        let seed = [4u32, 4, 3, 3, 2, 2, 1, 1];
+        let key = c.pack_keygen(k, &seed, &mut g).unwrap();
+        let erows = c.pack_relation_rows(k, &seed, &key).unwrap();
+        let ids = c.pack_ids();
+        let rows = ids.len();
+        let q: Vec<u64> = ids.iter().map(|&i| c.ring.primes[i]).collect();
+        let level = (0..=64u32).rev().find(|&l| c.top_of(l).ok() == Some(unit - 1)).unwrap();
+        let meta = c.fresh_meta(level, 1).unwrap();
+        let ct = c.encrypt(&[vec![Complex::new(0.5, -0.25); n / 2]], &meta, Payload::Complex, &mut g).unwrap();
+        let inv: Vec<u64> = (0..unit).map(|i| invmod(q[..i].iter().fold(1u64, |a, &p| mulmod(a, p % q[i], q[i])), q[i])).collect();
+        let c1: Vec<Vec<u32>> = (0..unit)
+            .map(|r| {
+                let mut x = ct.row(0, 1, r).to_vec();
+                c.ring.ntt[r].inv(&mut x);
+                x
+            })
+            .collect();
+        let up: Vec<u128> = (0..n).map(|i| crt(&q[..unit], &inv, &(0..unit).map(|r| c1[r][i] as u64).collect::<Vec<_>>())).collect();
+        // sum_j d_j e_j row by row, then its size from the CRT of all the rows
+        let added: Vec<Vec<u64>> = (0..rows)
+            .into_par_iter()
+            .map(|r| {
+                let (id, p) = (ids[r], q[r]);
+                let mut acc = vec![0u64; n];
+                for j in 0..k {
+                    let mut d: Vec<u32> = (0..n).map(|i| if i % k == j { (up[i] % p as u128) as u32 } else { 0 }).collect();
+                    let mut e = erows[j * rows + r].clone();
+                    c.ring.ntt[id].fwd(&mut d);
+                    c.ring.ntt[id].fwd(&mut e);
+                    for i in 0..n {
+                        acc[i] = (acc[i] + mm(d[i], e[i], p)) % p;
+                    }
+                }
+                let mut x: Vec<u32> = acc.into_iter().map(|v| v as u32).collect();
+                c.ring.ntt[id].inv(&mut x);
+                x.into_iter().map(|v| v as u64).collect()
+            })
+            .collect();
+        let p_bits: f64 = q[unit..].iter().map(|&p| (p as f64).log2()).sum();
+        let worst = wide_err_max(&q, &added, 0) / p_bits.exp2();
+        eprintln!("n32, stride 8, shift {}: the wide error adds at most {worst:.4} to a switched coefficient", pack_err_shift(&c.chain));
+        // the device raises c1 on this level with a fast base conversion, which can leave a digit one q0 above its
+        // value: at most twice this term
+        assert!(2.0 * worst < 0.5, "{worst}");
+    }
+
+    /// The fixed floor binds where the standard asks less: on a chain without a security level (whose log QP
+    /// `Chain::generate` does not check either) and on n32/lp1b0, whose one-prime P' keeps the key at 84 bits (the
+    /// standard's degree 4096). A stride that is not a power of two in 2..=256 is refused on any chain, and every
+    /// stride on a ring too small for the floor; the largest stride stays within 256 on a ring big enough for more.
+    #[test]
+    fn pack_fixed_floor() {
+        let mut spec = ChainSpec::preset("n32").unwrap();
+        spec.security = Security::NotSet;
+        let unset = Chain::generate(&spec).unwrap();
+        let lp1 = Chain::generate(&ChainSpec::preset("n32/lp1b0").unwrap()).unwrap();
+        assert_eq!(pack_modulus_bits(&lp1), 84);
+        for chain in [&unset, &lp1] {
+            assert_eq!((pack_min_degree(chain), pack_max_stride(chain)), (PACK_MIN_DEGREE, chain.n / PACK_MIN_DEGREE));
+            assert!(check_pack_stride(chain, 8).is_ok());
+            let msg = check_pack_stride(chain, 16).unwrap_err().to_string();
+            assert!(msg.contains("the smallest degree analysed") && msg.contains("largest stride 8"), "{msg}");
+        }
+        for k in [0, 1, 3, 12, 512] {
+            let msg = check_pack_stride(&unset, k).unwrap_err().to_string();
+            assert!(msg.contains(&format!("subring stride {k} ")), "{msg}");
+        }
+        spec.logn = 13;
+        let small = Chain::generate(&spec).unwrap();
+        assert_eq!(pack_max_stride(&small), 1);
+        let msg = check_pack_stride(&small, 2).unwrap_err().to_string();
+        assert!(msg.contains("no subring stride keeps degree 8192 in a ring of 8192"), "{msg}");
+        let mut big = ChainSpec::preset("n64").unwrap();
+        big.security = Security::NotSet;
+        big.logn = 22;
+        assert_eq!(pack_max_stride(&Chain::generate(&big).unwrap()), 256);
     }
 }

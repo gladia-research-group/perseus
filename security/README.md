@@ -14,15 +14,20 @@ lattice attacks and the two 2026 ring-structure attacks, Ogilvie's rotation hybr
 | CKKS main key, n32sp / n32sph / n64 | ternary, 2^16, 1728.5 - 1731.0 | **129.3 - 129.6** (BDD) | ≥ 180.9 | n/a (dense) | ≥ 129.3 |
 | Sparse bootstrapping key, wide error | h = 32, 2^16, 307.6 | 170.5 | **160.5** | 163.5 | 160.5 |
 | SPRU key, wide error | 63 binary blocks of 1024, 2^16, 307.6 | 258.9 | **248.9** | 249.5 | 248.9 |
+| Pack key (stride 8), wide error | ternary, 2^13 per class, 307.6 | **228.4** (dual hybrid) | 333.9 | n/a (dense) | 228.4 |
 | TFHE LWE key, n 840 / 2^-18 | binary, n 840, 28.0 | **133.5** (dual hybrid) | – | – | 133.5 |
 | TFHE bootstrapping key | ternary, 2^11, 52.0 | **138.6** | 199.6 | n/a (dense) | 138.6 |
 | TFHE repack / ring switch | ternary, 2^11, 53.0 / 28.0 | **154.2** / **254.6** | 226.6 / 394.7 | n/a (dense) | 154.2 |
 | PCMM / CCMM | ternary, 2^12 / 2^13, 87.0 / 140.7 | **159.7** / **203.0** | 231.0 / 290.5 | n/a (dense) | 159.7 |
 
-Hou-Jiang on the two wide-error keys: their estimator at an equivalent modulus with a larger modulus-to-noise ratio
+Hou-Jiang on the sparse and SPRU keys: their estimator at an equivalent modulus with a larger modulus-to-noise ratio
 (conservative; see "How each table was produced"). The SPRU row uses the key's own block structure (the generic
 h = 64 model gives 265.7 / 255.5 / 255.4). The n64 chain's sparse key (300.0 bits, t = 165) is 158.5 under Ogilvie H2;
-Hou-Jiang was not run on it. Every column for every key is in the summary.
+Hou-Jiang was not run on it. The pack key row is one coefficient class at the default stride 8 (degree 2^13), with
+the class's samples from all 8 keys (m = 65536), priced in the attacker's favour: 8 is the largest stride the floor
+allows (the smallest class), and the P' s term on the Q rows is left out. The n64 key (300.0 bits, t = 165; the
+client does not pack 64-bit-word chains today) is 212.6. n32's key with sigma 3.19, before its wide error, was 88.7
+(uSVP). Every column for every key is in the summary.
 
 ## Layout
 
@@ -119,7 +124,9 @@ the client now samples (sd 3.203 * 2^t, t = 181 on the n32 family, 165 on n64); 
 key as a generic binary h = 64 secret; `spru_b63*` / `wt181_spru_b63*` the SPRU key's own structure (63 unknown blocks
 of 1024 with one 1 each, the known block removed: dimension 64512; guesses strided over the blocks; `_r65536` /
 `_r1024` with 65536 rotations, the attacker-favourable reading, or the 1024 that are distinct on a block-periodic
-guess); `tfhe_*`, `pcmm`, `ccmm` the small-ring keys; `w170_h32_n32` and `h32_kp3` the wide-error equivalence check.
+guess); `tfhe_*`, `pcmm`, `ccmm` the small-ring keys; `pack8_n32` / `wt181_pack8_n32` / `wt165_pack8_n64` one
+coefficient class of the pack key at the default stride 8 (degree 2^13 at q0 P', 8 samples), with sigma 3.19 and with
+the wide error; `w170_h32_n32` and `h32_kp3` the wide-error equivalence check.
 
 **Dense exhaustive scans** (`jobs/dense_scans.jobs` -> `results/dense_scans.jsonl`). The estimator's zeta search is a
 1-D minimisation that need not find the global minimum. For the dense CKKS keys we also evaluate every zeta from 0
@@ -161,6 +168,8 @@ than the shipped key's, so these numbers are conservative for it (`results/summa
 - Hou-Jiang: one cost evaluation at 2^16 takes 25-35 s; `SEARCH=fine` 3-6 min (egv) and ~1 h (ehg) with 4 workers
   per key; their own search on the Table 5.1 sets from seconds (usvp) to 4.3 h (ehg) per cell.
 - TFHE LWE: under a minute per attack. Small-ring keys: seconds to ~4 min.
+- Pack keys (degree 2^13): usvp / bdd / dual / dual_hybrid and arora-gb under a minute; bdd_hybrid, the plain
+  hybrid, Ogilvie's variants and the Hou-Jiang stand-ins 2-8 min; bdd_mitm_hybrid 4-10 min; bkw raises within 3 min.
 
 ## Known deviations
 
@@ -175,9 +184,9 @@ than the shipped key's, so these numbers are conservative for it (`results/summa
   1.45 and 1.69). Their published numbers come from a different machine and run; the difference is in their own
   search (zeta grid and d formula), which we run unchanged. For our keys we use the fuller search described above,
   which finds 0.1 - 1.0 bits less than their grid on the same cost function (`bits_grid` in `results/hj_keys.jsonl`).
-- **bkw** raises (no finite number of samples suffices) on the dense 2^16 keys and on CCMM; **arora-gb** returns no
-  finite cost on the dense keys and the TFHE keys. Neither is close to binding where it returns a cost (bkw >= 184
-  bits on the TFHE LWE keys and >= 385 elsewhere, arora-gb >= 540).
+- **bkw** raises (no finite number of samples suffices) on the dense 2^16 keys, on CCMM and on the pack keys;
+  **arora-gb** returns no finite cost on the dense keys, the TFHE keys and the pack keys. Neither is close to binding
+  where it returns a cost (bkw >= 184 bits on the TFHE LWE keys and >= 385 elsewhere, arora-gb >= 540).
 - **usvp at m = oo** returns ~271 bits on two n 840 TFHE rows (beta = d = 897); at m = n it gives 140.8. It is never
   the minimum.
 
@@ -192,6 +201,8 @@ that generates the keys (`results/moduli.txt`):
   first `p_sparse` special primes P' (the bottom shape): q0 P' = 307.636 bits on the n32 family, 300.000 on n64. Their
   error is `e = g 2^t + u - 2^(t-1)` (g ~ D_3.19, u uniform on t bits, sd 3.203 * 2^t) with
   t = `wide_err_shift_of(chain, q0, p_sparse)` = 181 (n32 family) and 165 (n64).
+- Pack keys (`Client::pack_keygen`): k keys over the same bottom shape q0 P', each coefficient class an RLWE sample of
+  degree N / k under the pack secret's class (2^13 at the default stride 8), with the same wide error (t = 181 / 165).
 - PCMM: the chain's two bottom primes and a 31-bit special prime (`find_prime`): 86.981 bits, ring 2^12.
   CCMM: the four bottom primes and its 31-bit special prime (`CcmmKeys::special_prime`): 140.705 bits, ring 2^13.
   Their error sigma is 3.2.

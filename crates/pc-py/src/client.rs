@@ -299,11 +299,21 @@ impl PyClient {
         Ok(PyBytes::new(py, &w))
     }
 
+    /// The largest pack key stride this client's chain allows (`pc_client::client::pack_max_stride`), `pack_keygen`'s
+    /// default.
+    fn pack_max_stride(&self) -> usize {
+        pc_client::client::pack_max_stride(&self.c.chain)
+    }
+
     /// The pack key of stride `sub` (this client's secret -> its pack secret, c1 in the subring Z[X^sub]; the secret
     /// needs `ClientSecret.with_pack`) into the bundle file `path`: `b` only, `a` from a seed. Returns {seconds, bytes}.
-    #[pyo3(signature = (path, sub=8, threads=8))]
-    fn pack_keygen<'py>(&mut self, py: Python<'py>, path: std::path::PathBuf, sub: usize, threads: usize) -> PyResult<Bound<'py, PyDict>> {
+    /// `sub` defaults to the chain's largest safe stride (`pack_max_stride`). A stride that is not a power of two in
+    /// 2..=256 dividing N, or is larger than that, is refused, and so is every stride on a ring too small for the
+    /// chain's floor (`pc_client::client::check_pack_stride`).
+    #[pyo3(signature = (path, sub=None, threads=8))]
+    fn pack_keygen<'py>(&mut self, py: Python<'py>, path: std::path::PathBuf, sub: Option<usize>, threads: usize) -> PyResult<Bound<'py, PyDict>> {
         let (c, g) = (&self.c, &mut self.prng);
+        let sub = sub.unwrap_or_else(|| pc_client::client::pack_max_stride(&c.chain));
         let t0 = std::time::Instant::now();
         let bytes = nogil(py, || -> pc_client::Result<u64> {
             let seed: [u32; 8] = std::array::from_fn(|_| g.next_u32());
@@ -319,7 +329,8 @@ impl PyClient {
         Ok(d)
     }
 
-    /// Max |e| of the relation of the pack key in the bundle file `path` (b_j + a'_j t - P' s).
+    /// Max |e| / 2^t of the relation of the pack key in the bundle file `path` (b_j + a'_j t - P' s), t being the
+    /// key's error shift (0 where its error is not widened).
     fn pack_key_error(&self, py: Python<'_>, path: std::path::PathBuf) -> PyResult<i64> {
         let c = &self.c;
         nogil(py, || -> pc_client::Result<i64> {
